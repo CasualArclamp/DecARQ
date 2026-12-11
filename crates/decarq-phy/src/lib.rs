@@ -4,6 +4,7 @@
 pub mod codes;
 pub mod dsss;
 pub mod fast;
+pub mod mfsk;
 pub mod probe;
 pub mod pulse;
 pub mod select;

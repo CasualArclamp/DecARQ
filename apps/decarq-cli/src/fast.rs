@@ -154,3 +154,77 @@ pub fn compare(model: &Model, frames: usize, clip: Option<f32>, only: Option<&st
         );
     }
 }
+
+/// The draft MFSK levels: tones, guard in samples, frame type, code bits.
+pub const MFSK_LEVELS: [(usize, usize, FrameType, usize); 3] =
+    [(32, 64, FrameType::Short, 1024), (16, 48, FrameType::Short, 1024), (16, 48, FrameType::Long, 2048)];
+
+/// `decarq mfsk`: frame error rate of the MFSK levels, one frame in a burst,
+/// with the burst timing given.
+pub fn mfsk(model: &Model, frames: usize) {
+    use decarq_phy::mfsk::Mfsk;
+    println!("{}, {frames} frames for each point", model.name);
+    println!("level  tones  interval Hz  symbol ms  frame  rate  bit/s  SNR for 10 % dB  Eb/N0 dB  points (SNR:FER)");
+    let rows: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = MFSK_LEVELS
+            .iter()
+            .enumerate()
+            .map(|(i, &(tones, guard, ty, n))| {
+                s.spawn(move || {
+                    let m = Mfsk { tones, guard };
+                    let frame = Frame::new(ty, n);
+                    let order = shuffle(n);
+                    let fer = |snr_db: f32| -> f64 {
+                        let bad = (0..frames)
+                            .filter(|&f| {
+                                let mut rng = Rng::new(300 + f as u64);
+                                let payload: Vec<u8> = (0..ty.payload_bytes()).map(|_| (rng.next_u64() >> 30) as u8).collect();
+                                let code = frame.encode(&payload);
+                                let bits: Vec<u8> = order.iter().map(|&j| code[j]).collect();
+                                let mut tx = m.modulate(&bits);
+                                let p = power(&tx);
+                                tx.extend(std::iter::repeat_n(C32::ZERO, 1200));
+                                let mut chan = Channel::new(model, 7000 + f as u64);
+                                chan.skip((Rng::new(f as u64 + 5).unit() * 2e6) as usize);
+                                let mut rx = chan.process(&tx);
+                                Noise::new(17 * f as u64 + (snr_db * 10.0) as i64 as u64, p, snr_db).add(&mut rx);
+                                let llr = m.demodulate(&rx[chan.latency()..], n);
+                                let mut plain = vec![0f32; n];
+                                order.iter().zip(&llr).for_each(|(&j, &v)| plain[j] = v);
+                                frame.decode(&plain).as_ref() != Some(&payload)
+                            })
+                            .count();
+                        bad as f64 / frames as f64
+                    };
+                    let mut points: Vec<(f32, f64)> = Vec::new();
+                    let mut snr = -14.0;
+                    while snr <= 12.0 {
+                        points.push((snr, fer(snr)));
+                        if points.last().unwrap().1 < 0.02 {
+                            break;
+                        }
+                        snr += 2.0;
+                    }
+                    let at = points.windows(2).find(|w| w[0].1 > 0.1 && w[1].1 <= 0.1).map(|w| {
+                        f64::from(w[0].0) + (w[0].1 - 0.1) / (w[0].1 - w[1].1) * f64::from(w[1].0 - w[0].0)
+                    });
+                    let rate = (ty.payload_bytes() * 8) as f64 / (n.div_ceil(m.bits()) as f64 / m.baud());
+                    let pts: Vec<String> = points.iter().map(|p| format!("{:.0}:{:.2}", p.0, p.1)).collect();
+                    format!(
+                        "F{}     {tones:5}  {:11.0}  {:9.1}  {:5}  {:4.2}  {rate:5.0}  {:>15}  {:>8}  {}",
+                        i + 1,
+                        m.spacing_hz(),
+                        m.symbol_len() as f64 / FS * 1e3,
+                        ty.name(),
+                        ty.k() as f64 / n as f64,
+                        at.map_or("-".into(), |v| format!("{v:.1}")),
+                        at.map_or("-".into(), |v| format!("{:.1}", v - 10.0 * (rate / SNR_BW_HZ).log10())),
+                        pts.join(" ")
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    rows.iter().for_each(|r| println!("{r}"));
+}

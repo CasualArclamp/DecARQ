@@ -320,6 +320,49 @@ Limits of this comparison:
 - The single carrier has no clip. A clip with a second filter pass was not
   tried.
 
+### Measured: the MFSK levels (M1.5)
+
+Module `decarq_phy::mfsk`, command `decarq mfsk --channel KEY`. One tone
+at a time, received by tone power only. The tones fill 2400 Hz. A symbol
+is a guard time and one tone period. The crest factor is 0 dB.
+
+| Level | Tones | Interval | Symbol | Frame | Code rate | Payload rate |
+|---|---|---|---|---|---|---|
+| F1 | 32 | 75 Hz | 18.7 ms | short | 1/4 | 61 bit/s |
+| F2 | 16 | 150 Hz | 10.7 ms | short | 1/4 | 85 bit/s |
+| F3 | 16 | 150 Hz | 10.7 ms | long | 1/2 | 182 bit/s |
+
+SNR in 2400 Hz for a frame error rate of 10 %, 100 frames, one frame in a
+burst, burst timing given:
+
+| Channel | F1 | F2 | F3 |
+|---|---|---|---|
+| AWGN | -8.3 dB | -6.2 dB | -4.2 dB |
+| Mid-latitude moderate (1 ms, 0.5 Hz) | -7.1 dB | -4.4 dB | -0.7 dB |
+| Auroral flutter (one path, 25 Hz) | -8.1 dB | -6.1 dB | -1.1 dB |
+| High-latitude moderate (3 ms, 10 Hz) | -8.1 dB | -6.1 dB | -1.7 dB |
+| High-latitude disturbed (7 ms, 30 Hz) | -6.5 dB | -2.8 dB | 2.6 dB |
+
+The coherent link for comparison (`decarq arq`, rate control, 300 s):
+
+| Channel | -10 dB | -4 dB | 2 dB | 8 dB |
+|---|---|---|---|---|
+| Auroral flutter | 1 bit/s | 12 bit/s | 39 bit/s | 55 bit/s |
+| High-latitude moderate | 10 bit/s | 60 bit/s | 222 bit/s | 573 bit/s |
+
+- On the flutter channel the coherent link almost fails: it does not
+  identify 19 to 36 bursts of about 40. MFSK is necessary there.
+- With a Doppler spread of 10 Hz the coherent DSSS levels still work.
+- The MFSK levels lose less than 2 dB from AWGN to the flutter channels,
+  except on the 7 ms channel.
+- The MFSK Eb/N0 is 7 to 8 dB on AWGN. The coherent levels are about 5 dB
+  better where they work. The constant envelope gets 4 to 6 dB of mean
+  power back on a peak-limited transmitter.
+
+Open for the MFSK levels: a preamble and an ACK that work by tone power
+(the PN preamble and the pilot ACK need a steady phase for 30 to 130 ms),
+then the place in the ladder and in the link.
+
 ## 5. FEC
 
 Three candidates go through the same test at each block length:
@@ -675,7 +718,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected, four OFDM levels in the ladder and the ARQ. |
-| M1.5 | MFSK levels | Open |
+| M1.5 | MFSK levels | Modem done and measured. Open: sync, ACK and the link for flutter paths. |
 | M1.6 | ARQ with incremental redundancy and rate control | Done on ten levels, one direction. See the open list in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |

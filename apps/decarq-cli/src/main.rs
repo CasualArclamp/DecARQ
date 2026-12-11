@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
   decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
                [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
   decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single]
+  decarq mfsk  --channel KEY [--frames N]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
   decarq ber   --channel KEY --snr DB --sf N [--qpsk] [--bits N] [--profile P] [--offset HZ] [--runs N]";
@@ -160,6 +161,7 @@ fn main() {
             }
         }
         Some("fast") => fast::compare(&model(), args.num("--frames", 100), args.get("--clip").and_then(|v| v.parse().ok()), args.get("--only")),
+        Some("mfsk") => fast::mfsk(&model(), args.num("--frames", 100)),
         Some("fec") => fec::compare(args.num("--max-k", 1024), args.get("--rate").and_then(|r| r.parse().ok())),
         Some("ldpc-search") => fec::search(args.num("--punct", 0), args.num("--tries", 12), args.num("--seed", 1), args.num("--rows", 60)),
         Some("ldpc-curve") => fec::curve(args.num("--z", 64), args.num("--inv", 4), args.num("--from", 0.0), args.num("--frames", 300)),
