@@ -15,7 +15,7 @@ const USAGE: &str = "usage:
   decarq levels
   decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
                [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
-  decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single]
+  decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single] [--top]
   decarq mfsk  --channel KEY [--frames N]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
@@ -139,7 +139,7 @@ fn main() {
             let level = args.get("--level").and_then(|v| v.parse::<usize>().ok()).map(|n| n - 1);
             let (to, step): (f32, f32) = (args.num("--to", snr), args.num("--step", 3.0));
             println!("{}, {} s for each line, level {}", model.name, args.num("--seconds", 300.0), level.map_or("by rate control".to_string(), |l| (l + 1).to_string()));
-            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  no burst  no ACK preamble  ACK not decoded  bursts at levels 1-10");
+            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  no burst  no ACK preamble  ACK not decoded  bursts at levels 1-13");
             let mut db = snr;
             while db <= to + 1e-3 {
                 let o = decarq_link::sim::run(&decarq_link::sim::Setup {
@@ -160,7 +160,7 @@ fn main() {
                 db += step;
             }
         }
-        Some("fast") => fast::compare(&model(), args.num("--frames", 100), args.get("--clip").and_then(|v| v.parse().ok()), args.get("--only")),
+        Some("fast") => fast::compare(&model(), args.num("--frames", 100), args.get("--clip").and_then(|v| v.parse().ok()), args.get("--only"), args.flag("--top")),
         Some("mfsk") => fast::mfsk(&model(), args.num("--frames", 100)),
         Some("fec") => fec::compare(args.num("--max-k", 1024), args.get("--rate").and_then(|r| r.parse().ok())),
         Some("ldpc-search") => fec::search(args.num("--punct", 0), args.num("--tries", 12), args.num("--seed", 1), args.num("--rows", 60)),

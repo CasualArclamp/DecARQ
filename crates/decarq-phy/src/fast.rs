@@ -72,6 +72,7 @@ pub enum Qam {
     Qpsk,
     Qam16,
     Qam64,
+    Qam256,
 }
 
 impl Qam {
@@ -84,6 +85,7 @@ impl Qam {
             Qam::Qpsk => "QPSK",
             Qam::Qam16 => "16QAM",
             Qam::Qam64 => "64QAM",
+            Qam::Qam256 => "256QAM",
         }
     }
 
@@ -93,6 +95,7 @@ impl Qam {
             Qam::Qpsk => (1, 1.0 / 2f32.sqrt()),
             Qam::Qam16 => (2, 1.0 / 10f32.sqrt()),
             Qam::Qam64 => (3, 1.0 / 42f32.sqrt()),
+            Qam::Qam256 => (4, 1.0 / 170f32.sqrt()),
         }
     }
 
@@ -127,7 +130,7 @@ impl Qam {
         let (b, scale) = self.axis();
         let nvar = nvar.max(1e-9);
         for v in [z.re, z.im] {
-            let mut best = [[f32::MAX; 2]; 3];
+            let mut best = [[f32::MAX; 2]; 4];
             for idx in 0..1usize << b {
                 let lvl = (2.0 * idx as f32 - ((1 << b) - 1) as f32) * scale;
                 let d = (v - lvl) * (v - lvl);
@@ -707,7 +710,7 @@ mod tests {
     #[test]
     fn qam_soft_bits_have_the_sign_of_the_bits() {
         let mut rng = Rng::new(4);
-        for qam in [Qam::Qpsk, Qam::Qam16, Qam::Qam64] {
+        for qam in [Qam::Qpsk, Qam::Qam16, Qam::Qam64, Qam::Qam256] {
             let mut power = 0.0;
             for _ in 0..2000 {
                 let bits: Vec<u8> = (0..qam.bits()).map(|_| rng.bit()).collect();

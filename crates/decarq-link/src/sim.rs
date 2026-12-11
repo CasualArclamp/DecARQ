@@ -142,10 +142,10 @@ mod tests {
     #[test]
     fn a_strong_steady_link_delivers_right_data_at_the_top_level() {
         let model = decarq_chan::model("awgn").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 22.0, seconds: 90.0, level: None, seed: 1, ramp_db: 0.0, record: false });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 32.0, seconds: 150.0, level: None, seed: 1, ramp_db: 0.0, record: false });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.at_level[LEVELS.len() - 1] > 3, "{o:?}");
-        assert!(o.throughput() > 3000.0, "{o:?}");
+        assert!(o.throughput() > 4000.0, "{o:?}");
     }
 
     #[test]

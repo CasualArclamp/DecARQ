@@ -541,9 +541,12 @@ of a burst is on the air.
 | 8 | OFDM 16QAM, clip 2 dB | 4 extra long | 1/2 | 3308 bit/s | 9.0 dB |
 | 9 | OFDM 64QAM, clip 4 dB | 6 extra long | 1/2 | 4961 bit/s | 13.0 dB |
 | 10 | OFDM 64QAM, clip 5 dB | 8 extra long | 2/3 | 6615 bit/s | 16.5 dB |
+| 11 | OFDM 64QAM, clip 6 dB | 10 extra long | 4/5 | 7942 bit/s | 19.5 dB |
+| 12 | OFDM 256QAM, clip 7 dB | 12 extra long | 2/3 | 8831 bit/s | 21.5 dB |
+| 13 | OFDM 256QAM, clip 8 dB | 14 extra long | 4/5 | 10 594 bit/s | 25.0 dB |
 
 An OFDM burst is the short preamble, a pilot-only header of 512 chips
-(0.26 s) and about 4.9 s of OFDM symbols. The scrambling sequence of the
+(0.26 s) and 4.9 to 5.5 s of OFDM symbols. The scrambling sequence of the
 header gives the level, the sequence number and the repeat number.
 
 The receiver of an OFDM burst is complete (no given values):
@@ -557,7 +560,7 @@ The receiver of an OFDM burst is complete (no given values):
 
 ### Measured: throughput with rate control
 
-Command: `decarq arq --channel KEY --snr -16 --to 29 --step 3 --seconds 600`.
+Command: `decarq arq --channel KEY --snr -16 --to 38 --step 3 --seconds 600`.
 The figure is payload bit/s with all overhead: preambles, headers, ACK
 bursts and 150 ms for each TX/RX switch. No run gave a wrong byte. The SNR
 is at the mean power; the crest factor of a level is not in it.
@@ -575,18 +578,24 @@ is at the mean power; the crest factor of a level is not in it.
 | 8 dB | 1232 | 990 | 1147 | 1047 |
 | 11 dB | 2288 | 1381 | 1277 | 1040 |
 | 14 dB | 3411 | 2039 | 2075 | 1742 |
-| 17 dB | 4630 | 2572 | 2614 | 1999 |
-| 20 dB | 4657 | 3525 | 3382 | 2809 |
-| 23 dB | 4657 | 4160 | 4042 | 3255 |
-| 26 dB | 4657 | 4538 | 4042 | 3552 |
-| 29 dB | 4657 | 4538 | 4042 | 3984 |
+| 17 dB | 4586 | 2572 | 2614 | 1999 |
+| 20 dB | 5534 | 3474 | 3682 | 2809 |
+| 23 dB | 6419 | 4509 | 4049 | 3530 |
+| 26 dB | 7322 | 5461 | 5300 | 5344 |
+| 29 dB | 7644 | 6452 | 6322 | 5441 |
+| 32 dB | 7644 | 7156 | 6157 | 5119 |
+| 35 dB | 7644 | 7344 | 6224 | 5872 |
+| 38 dB | 7644 | 7344 | 6421 | 5294 |
 
-- The top is 4657 bit/s on AWGN from 20 dB, and 4000 to 4500 bit/s on the
-  fading channels from 23 to 29 dB.
-- The top level gives 6615 bit/s in the burst and 4657 bit/s in the link:
-  the fixed parts of a cycle take 30 %.
-- The 10 kbps target needs a higher top level (a higher code rate, a
-  longer symbol, 256QAM) and less cycle overhead. Both are open.
+- The top is 7644 bit/s on AWGN from 29 dB, and 5300 to 7300 bit/s on the
+  fading channels from 29 to 35 dB.
+- The top level gives 10 594 bit/s in the burst and 7644 bit/s in the
+  link: the fixed parts of a cycle take 28 %.
+- The 10 kbps target in the link needs less cycle overhead: longer bursts
+  on steady channels, shorter gaps, or a repeat of only the failed frames.
+- The clip levels of levels 11 to 13 come from a sweep of 4 to 12 dB on
+  AWGN and on the quiet channel (`decarq fast --top --only ofdm --clip
+  DB`). Their crest factors are 6.8, 7.5 and 8.3 dB.
 
 History of the top figure on AWGN: 477 bit/s with the long preamble and a
 coded 2.6 s ACK, 685 bit/s with the short preamble and a coded fast ACK,

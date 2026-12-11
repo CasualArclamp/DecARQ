@@ -115,12 +115,18 @@ pub fn ofdm_clip(qam: Qam, n: usize) -> f32 {
     match (qam, n) {
         (Qam::Qpsk | Qam::Qam16, _) => 2.0,
         (Qam::Qam64, 8192..) => 4.0,
-        (Qam::Qam64, _) => 5.0,
+        (Qam::Qam64, 6144..) => 5.0,
+        (Qam::Qam64, _) => 6.0,
+        (Qam::Qam256, 6144..) => 7.0,
+        (Qam::Qam256, _) => 8.0,
     }
 }
 
-pub fn compare(model: &Model, frames: usize, clip: Option<f32>, only: Option<&str>) {
-    let modes = [(Qam::Qpsk, 8192, -1.0f32), (Qam::Qam16, 8192, 4.0), (Qam::Qam64, 8192, 9.0), (Qam::Qam64, 6144, 12.0)];
+pub fn compare(model: &Model, frames: usize, clip: Option<f32>, only: Option<&str>, top: bool) {
+    let mut modes = vec![(Qam::Qpsk, 8192, -1.0f32), (Qam::Qam16, 8192, 4.0), (Qam::Qam64, 8192, 9.0), (Qam::Qam64, 6144, 12.0)];
+    if top {
+        modes = vec![(Qam::Qam64, 5120, 17.0), (Qam::Qam256, 6144, 20.0), (Qam::Qam256, 5120, 24.0)];
+    }
     let mut configs = Vec::new();
     for (qam, n, start) in modes {
         for kind in [Kind::Ofdm, Kind::DftS, Kind::Single] {
