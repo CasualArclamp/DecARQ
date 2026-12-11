@@ -4,6 +4,8 @@
 //! Sign convention in all decoders: a positive soft bit means the bit is 0.
 
 pub mod bound;
+pub mod design;
+pub mod frame;
 pub mod ldpc;
 pub mod polar;
 

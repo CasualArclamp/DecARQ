@@ -245,46 +245,104 @@ data bursts are long blocks. One code family for each is the expected result.
 Existing code: `decdsss-fec` has a QC-IRA LDPC with a min-sum decoder.
 `decsat-fec` has the DVB-S2 short codes with BCH.
 
-### Measured: first comparison
+### Measured: the comparison
 
 Command: `decarq fec --max-k 4096`. The figure is the Eb/N0 in dB for a
 frame error rate of 1 %, on BPSK with white noise. The value in brackets is
 the distance to the bound. The bound is the normal approximation of
 Polyanskiy, Poor and Verdu; a code can be a little below it at short lengths.
-Each k includes a CRC-16.
+Each k includes a CRC-16. The LDPC decoder does 50 iterations.
 
-| Rate | k | n | Bound | Polar, list 8 | Polar, list 32 | LDPC, 50 iterations |
-|---|---|---|---|---|---|---|
-| 1/2 | 64 | 128 | 1.89 | 1.95 (+0.06) | 1.75 (-0.14) | 3.31 (+1.42) |
-| 1/2 | 128 | 256 | 1.47 | 1.79 (+0.32) | 1.48 (+0.00) | 2.84 (+1.37) |
-| 1/2 | 256 | 512 | 1.14 | 1.72 (+0.58) | 1.43 (+0.29) | 2.39 (+1.25) |
-| 1/2 | 512 | 1024 | 0.89 | 1.58 (+0.69) | 1.35 (+0.47) | 2.12 (+1.23) |
-| 1/2 | 1024 | 2048 | 0.69 | 1.47 (+0.77) | not run | 1.88 (+1.19) |
-| 1/2 | 4096 | 8192 | 0.45 | not run | not run | 1.75 (+1.30) |
-| 1/4 | 64 | 256 | 0.99 | 1.23 (+0.24) | 0.82 (-0.17) | 3.19 (+2.21) |
-| 1/4 | 128 | 512 | 0.52 | 1.07 (+0.55) | 0.72 (+0.20) | 2.77 (+2.24) |
-| 1/4 | 256 | 1024 | 0.17 | 1.00 (+0.83) | 0.71 (+0.54) | 2.17 (+2.00) |
-| 1/4 | 512 | 2048 | -0.09 | 0.79 (+0.88) | not run | 1.69 (+1.78) |
-| 1/4 | 1024 | 4096 | -0.29 | 0.76 (+1.05) | not run | 1.42 (+1.71) |
-| 1/4 | 4096 | 16384 | -0.53 | not run | not run | 1.25 (+1.78) |
+| Rate | k | n | Bound | Polar, list 8 | Polar, list 32 | LDPC, min-sum | LDPC, sum-product |
+|---|---|---|---|---|---|---|---|
+| 1/2 | 64 | 128 | 1.89 | 1.95 (+0.06) | 1.75 (-0.14) | 3.50 (+1.61) | 3.51 (+1.62) |
+| 1/2 | 128 | 256 | 1.47 | 1.79 (+0.32) | 1.48 (+0.00) | 2.82 (+1.35) | 2.74 (+1.27) |
+| 1/2 | 256 | 512 | 1.14 | 1.72 (+0.58) | 1.43 (+0.29) | 2.40 (+1.26) | 2.31 (+1.17) |
+| 1/2 | 512 | 1024 | 0.89 | 1.58 (+0.69) | 1.35 (+0.47) | 2.03 (+1.15) | 1.87 (+0.99) |
+| 1/2 | 1024 | 2048 | 0.69 | 1.47 (+0.77) | not run | 1.74 (+1.05) | 1.75 (+1.06) |
+| 1/2 | 4096 | 8192 | 0.45 | not run | not run | 1.50 (+1.05) | 1.25 (+0.80) |
+| 1/4 | 64 | 256 | 0.99 | 1.23 (+0.24) | 0.82 (-0.17) | 3.25 (+2.26) | 2.91 (+1.92) |
+| 1/4 | 128 | 512 | 0.52 | 1.07 (+0.55) | 0.72 (+0.20) | 2.62 (+2.10) | 2.25 (+1.73) |
+| 1/4 | 256 | 1024 | 0.17 | 1.00 (+0.83) | 0.71 (+0.54) | 2.27 (+2.10) | 1.65 (+1.48) |
+| 1/4 | 512 | 2048 | -0.09 | 0.79 (+0.88) | not run | 1.98 (+2.07) | 1.29 (+1.39) |
+| 1/4 | 1024 | 4096 | -0.29 | 0.76 (+1.05) | not run | 2.00 (+2.29) | 0.87 (+1.16) |
+| 1/4 | 4096 | 16384 | -0.53 | not run | not run | 1.45 (+1.99) | 0.45 (+0.99) |
 
 Results:
 
 - **Short blocks, k up to about 512: polar.** With a list of 32 it is at the
-  bound for k = 128 and 0.5 dB from it for k = 512. This is the code for the
-  ACK, the header and the bottom levels, where one burst holds few bits.
-- **The LDPC code is a first design and is not good.** It is 1.2 dB from the
-  bound at rate 1/2 and 1.7 dB to 2.2 dB at rate 1/4. The polar code is 0.4 dB
-  to 1.5 dB better at each length where the two were run.
-- The LDPC code is one mother code for the rates 4/5 to 1/5: a dense core and
-  less dense rows after it, with one zig-zag parity through all rows. The row
-  weights are the best of six patterns, not the result of a density
-  evolution search. That search is the next step for the long blocks.
-- At a low rate, the last parity bits of the LDPC code can stay wrong while
-  the information is right. The receiver thus accepts a block by its CRC.
+  bound for k = 128 and 0.5 dB from it for k = 512.
+- **Long blocks: LDPC with the sum-product decoder.** At k = 4096 it is 0.8 dB
+  from the bound at rate 1/2 and 1.0 dB at rate 1/4.
+- At k = 1024 the two are near: polar with a list of 8 is 0.3 dB better at
+  rate 1/2 and 0.1 dB better at rate 1/4.
+- Min-sum loses up to 1.1 dB against sum-product at rate 1/4. Sum-product is
+  thus the default.
 
-Not done: the turbo code as a reference, the incremental redundancy test,
-and the polar code for lengths that are not a power of two.
+### The LDPC code (own search)
+
+Rory selected our own search on 2026-12-11, not the 5G NR tables.
+
+The code is one mother code for the rates 4/5 to 1/5, with 16 information
+block columns. It has a dense core of 4 rows and 60 less dense rows after it.
+The parity is one zig-zag through all rows, so each prefix of the rows is a
+repeat-accumulate code of its own. A repeat sends the next columns.
+
+The search (`decarq ldpc-search --tries 30`, file `design.rs`) adds one row
+at a time. For each row it compares about 180 random column sets and keeps
+the set with the lowest decoding threshold. The threshold comes from the
+protograph EXIT analysis.
+
+| Rate | Threshold | Shannon limit | Gap |
+|---|---|---|---|
+| 0.800 | 2.57 dB | 2.04 dB | 0.53 dB |
+| 0.667 | 1.49 dB | 1.06 dB | 0.43 dB |
+| 0.500 | 0.61 dB | 0.19 dB | 0.43 dB |
+| 0.400 | 0.47 dB | -0.24 dB | 0.71 dB |
+| 0.333 | 0.29 dB | -0.50 dB | 0.79 dB |
+| 0.250 | 0.03 dB | -0.79 dB | 0.82 dB |
+| 0.200 | 0.27 dB | -0.96 dB | 1.24 dB |
+
+What the work showed (all measured):
+
+- A search with no limits gave a gap of 0.35 dB at rate 1/2, but it left two
+  columns at weight 3. That code had an error floor at rate 1/4: the failed
+  frames had 6 to 10 wrong bits, all in those two columns.
+- The rule that removed the floor: a column whose weight is behind a
+  schedule goes into the next row. The cost is about 0.1 dB of threshold at
+  rate 1/2 and 0.2 dB at rate 1/4.
+- A stricter rule (the lightest columns in each row) cost 0.5 dB.
+- One information column that is not sent gave thresholds 0.1 dB lower, but
+  codes with error floors at some block sizes. It is off.
+- The frame is right before all parity checks hold, at low rates. The
+  receiver thus accepts a block by its CRC.
+
+Open: the gap below rate 0.4, a better core for the rate 4/5, a search for
+the shifts (they are random with a 4-cycle check), the turbo reference, and
+a polar code for lengths that are not a power of two.
+
+### Frame types
+
+Rory asked for a set of tiny, short, long and extra long frame types
+(2026-12-11). File `frame.rs`.
+
+| Type | Coded information | Payload | CRC | Code |
+|---|---|---|---|---|
+| Tiny | 64 bits | 6 bytes | 16 bits | Polar, list 32 |
+| Short | 256 bits | 30 bytes | 16 bits | Polar, list 32 |
+| Long | 1024 bits | 124 bytes | 32 bits | LDPC, lifting size 64 |
+| Extra long | 4096 bits | 508 bytes | 32 bits | LDPC, lifting size 256 |
+
+- The sizes are draft. The link selects the type from the level and from the
+  quantity of data that waits.
+- Tiny is for the ACK, the connect data and the bottom levels. The air time
+  of each type at each level goes into the level table when the ladder is
+  final.
+- A long or extra long frame can get new parity bits in a repeat. A test
+  shows it: a long frame that fails at rate 1/2 decodes after the next bits
+  down to rate 1/4.
+- A polar frame has one fixed length at this time. A repeat sends the same
+  bits again, and the receiver adds the soft bits.
 
 ## 6. ARQ
 
@@ -340,7 +398,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 |---|---|---|
 | M1.1 | Repo, this document, channel model | Done |
 | M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
-| M1.3 | FEC candidates and the comparison | Polar and a first LDPC are measured. Open: LDPC search, turbo reference. |
+| M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Open |
 | M1.5 | MFSK levels | Open |
 | M1.6 | ARQ with incremental redundancy and rate control | Open |

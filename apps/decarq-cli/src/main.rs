@@ -11,6 +11,7 @@ const USAGE: &str = "usage:
   decarq channels
   decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N]
   decarq fec   [--max-k N] [--rate 2|4]
+  decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
   decarq ber   --channel KEY --snr DB --sf N [--qpsk] [--bits N] [--profile P] [--offset HZ] [--runs N]";
 
 /// Options as `--name value` pairs; `--qpsk` has no value.
@@ -117,6 +118,8 @@ fn main() {
             );
         }
         Some("fec") => fec::compare(args.num("--max-k", 1024), args.get("--rate").and_then(|r| r.parse().ok())),
+        Some("ldpc-search") => fec::search(args.num("--punct", 0), args.num("--tries", 12), args.num("--seed", 1), args.num("--rows", 60)),
+        Some("ldpc-curve") => fec::curve(args.num("--z", 64), args.num("--inv", 4), args.num("--from", 0.0), args.num("--frames", 300)),
         _ => eprintln!("{USAGE}"),
     }
 }
