@@ -1,0 +1,711 @@
+//! The three candidates for the fast levels (DESIGN.md section 4): Rory's
+//! decision was "build and measure all".
+//!
+//! - [`Kind::Ofdm`]: coded OFDM with scattered pilots and clip-and-filter.
+//! - [`Kind::DftS`]: DFT-spread OFDM with one pilot symbol in five.
+//! - [`Kind::Single`]: single carrier at 2000 baud with a unique word in each
+//!   block and a frequency-domain equaliser.
+//!
+//! Each one estimates the channel from its own pilots. The burst timing, the
+//! noise level and the delay span come from the caller: in the modem the
+//! sounding gives them.
+
+use crate::pulse;
+use decarq_core::{C32, FS, Profile, Rng};
+use num_complex::Complex64;
+use std::f64::consts::{PI, TAU};
+
+/// In-place radix-2 FFT with no scale factor. `inverse` changes the sign of the
+/// exponent only.
+pub fn fft(x: &mut [C32], inverse: bool) {
+    let n = x.len();
+    assert!(n.is_power_of_two());
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            x.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2;
+    while len <= n {
+        let w: Vec<C32> = (0..len / 2)
+            .map(|k| {
+                let a = sign * TAU * k as f64 / len as f64;
+                C32::new(a.cos() as f32, a.sin() as f32)
+            })
+            .collect();
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (a, b) = (x[start + k], x[start + k + len / 2] * w[k]);
+                x[start + k] = a + b;
+                x[start + k + len / 2] = a - b;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// A DFT of any length with the scale 1 / sqrt(n), so the power stays.
+fn dft(x: &[C32], inverse: bool) -> Vec<C32> {
+    let n = x.len();
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let table: Vec<C32> = (0..n)
+        .map(|k| {
+            let a = sign * TAU * k as f64 / n as f64;
+            C32::new(a.cos() as f32, a.sin() as f32)
+        })
+        .collect();
+    let scale = 1.0 / (n as f32).sqrt();
+    (0..n).map(|k| x.iter().enumerate().map(|(i, v)| v * table[i * k % n]).sum::<C32>() * scale).collect()
+}
+
+/// The constellations, Gray coded, with unit mean power.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Qam {
+    Qpsk,
+    Qam16,
+    Qam64,
+}
+
+impl Qam {
+    pub fn bits(self) -> usize {
+        2 * self.axis().0
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Qam::Qpsk => "QPSK",
+            Qam::Qam16 => "16QAM",
+            Qam::Qam64 => "64QAM",
+        }
+    }
+
+    /// Bits on one axis, and the scale of the odd-integer levels.
+    fn axis(self) -> (usize, f32) {
+        match self {
+            Qam::Qpsk => (1, 1.0 / 2f32.sqrt()),
+            Qam::Qam16 => (2, 1.0 / 10f32.sqrt()),
+            Qam::Qam64 => (3, 1.0 / 42f32.sqrt()),
+        }
+    }
+
+    fn level(self, bits: &[u8]) -> f32 {
+        let (b, scale) = self.axis();
+        // Gray label to level number.
+        let mut idx = 0usize;
+        let mut last = 0u8;
+        for &bit in bits {
+            last ^= bit;
+            idx = idx << 1 | usize::from(last);
+        }
+        (2.0 * idx as f32 - ((1 << b) - 1) as f32) * scale
+    }
+
+    pub fn map(self, bits: &[u8]) -> C32 {
+        let b = self.axis().0;
+        C32::new(self.level(&bits[..b]), self.level(&bits[b..2 * b]))
+    }
+
+    /// The constellation point nearest to `z`.
+    pub fn nearest(self, z: C32) -> C32 {
+        let (b, scale) = self.axis();
+        let top = ((1 << b) - 1) as f32;
+        let snap = |v: f32| (((v / scale + top) / 2.0).round().clamp(0.0, top) * 2.0 - top) * scale;
+        C32::new(snap(z.re), snap(z.im))
+    }
+
+    /// Soft bits of one point (max-log; a positive value is bit 0). `nvar` is the
+    /// noise variance of the complex point.
+    pub fn llr(self, z: C32, nvar: f32, out: &mut Vec<f32>) {
+        let (b, scale) = self.axis();
+        let nvar = nvar.max(1e-9);
+        for v in [z.re, z.im] {
+            let mut best = [[f32::MAX; 2]; 3];
+            for idx in 0..1usize << b {
+                let lvl = (2.0 * idx as f32 - ((1 << b) - 1) as f32) * scale;
+                let d = (v - lvl) * (v - lvl);
+                let gray = idx ^ (idx >> 1);
+                for (i, slot) in best.iter_mut().enumerate().take(b) {
+                    let bit = gray >> (b - 1 - i) & 1;
+                    slot[bit] = slot[bit].min(d);
+                }
+            }
+            out.extend(best.iter().take(b).map(|s| ((s[1] - s[0]) / nvar).clamp(-50.0, 50.0)));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Ofdm,
+    DftS,
+    Single,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Ofdm => "OFDM",
+            Kind::DftS => "DFT-s-OFDM",
+            Kind::Single => "Single carrier",
+        }
+    }
+}
+
+/// FFT length, guard and carriers of the two OFDM candidates (draft): 46.9 Hz
+/// spacing, 21.3 ms symbol, 4 ms guard.
+const N: usize = 256;
+const CP: usize = 48;
+const SYM: usize = N + CP;
+/// The receiver starts its FFT this many samples before the end of the guard.
+const ADV: usize = 6;
+/// Carriers of plain OFDM: -25 to 25, 2391 Hz.
+const K_OFDM: usize = 51;
+/// Carriers of DFT-spread OFDM: -24 to 23, 2250 Hz.
+const K_DFTS: usize = 48;
+/// One symbol in this many is a pilot symbol (DFT-spread OFDM).
+const GROUP: usize = 5;
+
+/// The channel moves inside a symbol or block and the estimate has errors. The
+/// equaliser counts this much of the signal power as noise (draft, -25 dB), so
+/// it does not divide by a deep notch at a high SNR.
+const MODEL_ERROR: f32 = 0.003;
+
+/// Single carrier: symbols in a block, and in the unique word at its end.
+const BLOCK: usize = 128;
+const UW: usize = 24;
+/// The equaliser block starts this many symbols before the data, so a path
+/// before the timing point stays cyclic.
+const LEAD: usize = 3;
+
+pub struct Wave {
+    pub kind: Kind,
+    pub qam: Qam,
+    /// Clip level above the mean power, dB. `None` = no clip.
+    pub clip_db: Option<f32>,
+    /// Power of the clip distortion on a data point, relative to the point.
+    distortion: f32,
+}
+
+fn bin(k: isize) -> usize {
+    k.rem_euclid(N as isize) as usize
+}
+
+/// Carrier numbers of an OFDM grid with `count` carriers.
+fn carriers(count: usize) -> Vec<isize> {
+    (0..count as isize).map(|c| c - (count / 2) as isize).collect()
+}
+
+/// Grids (one row of carrier values for each symbol) to samples, with clip-and-
+/// filter and the guard. The mean power of the result is 1.
+fn synth(grids: &[Vec<C32>], clip_db: Option<f32>) -> Vec<C32> {
+    let count = grids[0].len();
+    let ks = carriers(count);
+    let scale = 1.0 / (count as f32).sqrt();
+    let mut out = Vec::with_capacity(grids.len() * SYM);
+    for grid in grids {
+        let mut x = vec![C32::ZERO; N];
+        for (&k, &v) in ks.iter().zip(grid) {
+            x[bin(k)] = v * scale;
+        }
+        fft(&mut x, true);
+        if let Some(db) = clip_db {
+            let limit = 10f32.powf(db / 20.0);
+            for _ in 0..3 {
+                for v in x.iter_mut() {
+                    let a = v.norm();
+                    if a > limit {
+                        *v *= limit / a;
+                    }
+                }
+                fft(&mut x, false);
+                let mut keep = vec![C32::ZERO; N];
+                for &k in &ks {
+                    keep[bin(k)] = x[bin(k)] / N as f32;
+                }
+                x = keep;
+                fft(&mut x, true);
+            }
+        }
+        out.extend_from_slice(&x[N - CP..]);
+        out.extend_from_slice(&x);
+    }
+    out
+}
+
+/// The carrier values of symbol `s` of a received burst, scaled so that a
+/// carrier sent with value 1 through a channel of gain 1 gives 1.
+fn analyse(rx: &[C32], s: usize, count: usize) -> Vec<C32> {
+    let start = s * SYM + CP - ADV;
+    let mut x: Vec<C32> = (start..start + N).map(|i| rx.get(i).copied().unwrap_or(C32::ZERO)).collect();
+    fft(&mut x, false);
+    let scale = (count as f32).sqrt() / N as f32;
+    carriers(count).iter().map(|&k| x[bin(k)] * scale).collect()
+}
+
+/// Inverse of a small complex matrix (Gauss-Jordan with row exchange).
+fn invert(mut a: Vec<Vec<Complex64>>) -> Vec<Vec<Complex64>> {
+    let n = a.len();
+    let mut inv: Vec<Vec<Complex64>> = (0..n).map(|i| (0..n).map(|j| Complex64::new(f64::from(u8::from(i == j)), 0.0)).collect()).collect();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&x, &y| a[x][col].norm().total_cmp(&a[y][col].norm())).unwrap();
+        a.swap(col, pivot);
+        inv.swap(col, pivot);
+        let d = a[col][col];
+        for j in 0..n {
+            a[col][j] /= d;
+            inv[col][j] /= d;
+        }
+        for row in 0..n {
+            if row != col {
+                let f = a[row][col];
+                if f.norm_sqr() > 0.0 {
+                    for j in 0..n {
+                        let (x, y) = (a[col][j], inv[col][j]);
+                        a[row][j] -= f * x;
+                        inv[row][j] -= f * y;
+                    }
+                }
+            }
+        }
+    }
+    inv
+}
+
+/// Least squares with a small ridge: the matrix that gives `out = M * observed`
+/// for a model `observed = A * x`, `out = B * x`.
+fn fit(a: &[Vec<Complex64>], b: &[Vec<Complex64>]) -> Vec<Vec<C32>> {
+    let t = a[0].len();
+    let mut gram = vec![vec![Complex64::new(0.0, 0.0); t]; t];
+    for row in a {
+        for i in 0..t {
+            for j in 0..t {
+                gram[i][j] += row[i].conj() * row[j];
+            }
+        }
+    }
+    let ridge = 1e-4 * a.len() as f64;
+    for (i, row) in gram.iter_mut().enumerate() {
+        row[i] += ridge;
+    }
+    let inv = invert(gram);
+    // pinv = inv * A^H, then B * pinv.
+    let pinv: Vec<Vec<Complex64>> = (0..t).map(|i| a.iter().map(|row| (0..t).map(|j| inv[i][j] * row[j].conj()).sum()).collect()).collect();
+    b.iter()
+        .map(|brow| {
+            (0..a.len())
+                .map(|o| {
+                    let v: Complex64 = (0..t).map(|i| brow[i] * pinv[i][o]).sum();
+                    C32::new(v.re as f32, v.im as f32)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The matrix that makes the channel at carriers `all` from noisy values at
+/// carriers `pilots`: a fit of paths with delays from just before the timing
+/// point to `span_ms` after it.
+fn smoother(all: &[isize], pilots: &[isize], span_ms: f32) -> Vec<Vec<C32>> {
+    let step = 1.0 / 3000.0;
+    let first = ADV as f64 / FS - 2.0 * step;
+    let taps = (f64::from(span_ms) * 1e-3 / step).ceil() as usize + 5;
+    let basis = |ks: &[isize]| -> Vec<Vec<Complex64>> {
+        ks.iter()
+            .map(|&k| {
+                let f = k as f64 * FS / N as f64;
+                (0..taps).map(|m| Complex64::from_polar(1.0, -TAU * f * (first + m as f64 * step))).collect()
+            })
+            .collect()
+    };
+    fit(&basis(pilots), &basis(all))
+}
+
+fn apply(m: &[Vec<C32>], x: &[C32]) -> Vec<C32> {
+    m.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+}
+
+/// A constant-amplitude sequence with a flat spectrum (Zadoff-Chu, root 5).
+fn chu(n: usize) -> Vec<C32> {
+    (0..n)
+        .map(|i| {
+            let a = -PI * 5.0 * (i * i) as f64 / n as f64;
+            C32::new(a.cos() as f32, a.sin() as f32)
+        })
+        .collect()
+}
+
+/// Is carrier index `c` of OFDM symbol `s` a pilot? One carrier in six, moved by
+/// two carriers each symbol: after three symbols each second carrier had one.
+fn is_pilot(s: usize, c: usize) -> bool {
+    (c + 2 * (s % 3)).is_multiple_of(6)
+}
+
+fn ofdm_pilots() -> Vec<C32> {
+    let mut rng = Rng::new(0x0FD0_0001);
+    let v = std::f32::consts::FRAC_1_SQRT_2;
+    (0..K_OFDM).map(|_| C32::new(if rng.bit() == 0 { v } else { -v }, if rng.bit() == 0 { v } else { -v })).collect()
+}
+
+/// OFDM symbols for `points` data points: at least three, so each pilot carrier
+/// comes one time.
+fn ofdm_symbols(points: usize) -> usize {
+    let mut cells = 0;
+    let mut s = 0;
+    while cells < points || s < 3 {
+        cells += (0..K_OFDM).filter(|&c| !is_pilot(s, c)).count();
+        s += 1;
+    }
+    s
+}
+
+impl Wave {
+    pub fn new(kind: Kind, qam: Qam, clip_db: Option<f32>) -> Wave {
+        let mut w = Wave { kind, qam, clip_db: if kind == Kind::Single { None } else { clip_db }, distortion: 0.0 };
+        if w.clip_db.is_some() {
+            w.distortion = w.measure_distortion();
+        }
+        w
+    }
+
+    /// The data points of `bits`, with filler points up to `count`.
+    fn points(&self, bits: &[u8], count: usize) -> Vec<C32> {
+        let b = self.qam.bits();
+        let mut rng = Rng::new(0xF111);
+        let mut bits = bits.to_vec();
+        while !bits.len().is_multiple_of(b) {
+            bits.push(rng.bit());
+        }
+        let mut pts: Vec<C32> = bits.chunks(b).map(|c| self.qam.map(c)).collect();
+        while pts.len() < count {
+            let fill: Vec<u8> = (0..b).map(|_| rng.bit()).collect();
+            pts.push(self.qam.map(&fill));
+        }
+        pts
+    }
+
+    fn ofdm_grids(&self, bits: &[u8]) -> Vec<Vec<C32>> {
+        let need = bits.len().div_ceil(self.qam.bits());
+        let symbols = ofdm_symbols(need);
+        let cells: usize = (0..symbols).map(|s| (0..K_OFDM).filter(|&c| !is_pilot(s, c)).count()).sum();
+        let mut pts = self.points(bits, cells).into_iter();
+        let pilots = ofdm_pilots();
+        (0..symbols).map(|s| (0..K_OFDM).map(|c| if is_pilot(s, c) { pilots[c] } else { pts.next().unwrap() }).collect()).collect()
+    }
+
+    fn dfts_grids(&self, bits: &[u8]) -> Vec<Vec<C32>> {
+        let need = bits.len().div_ceil(self.qam.bits());
+        let groups = need.div_ceil(K_DFTS * (GROUP - 1)).max(1);
+        let pts = self.points(bits, groups * (GROUP - 1) * K_DFTS);
+        let mut data = pts.chunks(K_DFTS);
+        (0..groups * GROUP).map(|s| if s % GROUP == GROUP / 2 { chu(K_DFTS) } else { dft(data.next().unwrap(), false) }).collect()
+    }
+
+    fn single_symbols(&self, bits: &[u8]) -> Vec<C32> {
+        let need = bits.len().div_ceil(self.qam.bits());
+        let blocks = need.div_ceil(BLOCK - UW).max(1);
+        let pts = self.points(bits, blocks * (BLOCK - UW));
+        let uw = chu(UW);
+        let mut out = uw.clone();
+        for data in pts.chunks(BLOCK - UW) {
+            out.extend_from_slice(data);
+            out.extend_from_slice(&uw);
+        }
+        out
+    }
+
+    /// The burst for `bits`. Filler points complete the last symbol or block.
+    pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {
+        match self.kind {
+            Kind::Ofdm => synth(&self.ofdm_grids(bits), self.clip_db),
+            Kind::DftS => synth(&self.dfts_grids(bits), self.clip_db),
+            Kind::Single => pulse::shape(Profile::P2400, &self.single_symbols(bits)),
+        }
+    }
+
+    /// How much the clip adds to a data point, measured on random data with no
+    /// channel: the error after the best common gain, relative to the point.
+    fn measure_distortion(&self) -> f32 {
+        let mut rng = Rng::new(0xC11F);
+        let bits: Vec<u8> = (0..self.qam.bits() * 2000).map(|_| rng.bit()).collect();
+        let grids = if self.kind == Kind::Ofdm { self.ofdm_grids(&bits) } else { self.dfts_grids(&bits) };
+        let tx = synth(&grids, self.clip_db);
+        let (mut cross, mut pow, mut got) = (C32::ZERO, 0f32, Vec::new());
+        for (s, grid) in grids.iter().enumerate() {
+            // No channel: the receiver window is ADV samples early.
+            let y = analyse(&tx, s, grid.len());
+            for (c, (&v, &x)) in y.iter().zip(grid).enumerate() {
+                let k = carriers(grid.len())[c];
+                let a = TAU * k as f64 * ADV as f64 / N as f64;
+                let v = v * C32::new(a.cos() as f32, a.sin() as f32);
+                cross += v * x.conj();
+                pow += x.norm_sqr();
+                got.push((v, x));
+            }
+        }
+        let gain = cross / pow;
+        got.iter().map(|(v, x)| (v - gain * x).norm_sqr()).sum::<f32>() / pow / gain.norm_sqr()
+    }
+
+    /// Soft bits of the first `nbits` bits. `rx[0]` is the first sample of the
+    /// burst on the first path. `nvar` is the noise variance of one sample and
+    /// `span_ms` the delay from the first to the last path.
+    pub fn demodulate(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(nbits + 64);
+        match self.kind {
+            Kind::Ofdm => self.ofdm_rx(rx, nbits, nvar, span_ms, &mut out),
+            Kind::DftS => self.dfts_rx(rx, nbits, nvar, span_ms, &mut out),
+            Kind::Single => self.single_rx(rx, nbits, nvar, span_ms, &mut out),
+        }
+        out.truncate(nbits);
+        out
+    }
+
+    fn ofdm_rx(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32, out: &mut Vec<f32>) {
+        let symbols = ofdm_symbols(nbits.div_ceil(self.qam.bits()));
+        let pilots = ofdm_pilots();
+        let ks = carriers(K_OFDM);
+        let even: Vec<usize> = (0..K_OFDM).step_by(2).collect();
+        let m = smoother(&ks, &even.iter().map(|&c| ks[c]).collect::<Vec<_>>(), span_ms);
+        let y: Vec<Vec<C32>> = (0..symbols).map(|s| analyse(rx, s, K_OFDM)).collect();
+        let nv = K_OFDM as f32 * nvar / N as f32;
+        for s in 0..symbols {
+            // Each even carrier: its pilots before and after this symbol, with a
+            // straight line between them.
+            let raw: Vec<C32> = even
+                .iter()
+                .map(|&c| {
+                    let at = |t: usize| y[t][c] / pilots[c];
+                    let before = (0..=s).rev().find(|&t| is_pilot(t, c));
+                    let after = (s..symbols).find(|&t| is_pilot(t, c));
+                    match (before, after) {
+                        (Some(a), Some(b)) if a != b => {
+                            let w = (s - a) as f32 / (b - a) as f32;
+                            at(a) * (1.0 - w) + at(b) * w
+                        }
+                        (Some(a), _) => at(a),
+                        (None, Some(b)) => at(b),
+                        (None, None) => C32::ZERO,
+                    }
+                })
+                .collect();
+            let h = apply(&m, &raw);
+            // What the decisions leave: noise, estimate error and clip products.
+            // The larger of this and the known noise goes into the soft bits.
+            let data: Vec<usize> = (0..K_OFDM).filter(|&c| !is_pilot(s, c)).collect();
+            let left = data.iter().map(|&c| (y[s][c] - h[c] * self.qam.nearest(y[s][c] / h[c])).norm_sqr()).sum::<f32>() / data.len() as f32;
+            let gain = data.iter().map(|&c| h[c].norm_sqr()).sum::<f32>() / data.len() as f32;
+            for &c in &data {
+                let g = h[c].norm_sqr().max(1e-12);
+                let known = nv / g + self.distortion;
+                self.qam.llr(y[s][c] / h[c], known.max(left / g.max(gain * 0.05)), out);
+            }
+            if out.len() >= nbits {
+                break;
+            }
+        }
+    }
+
+    fn dfts_rx(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32, out: &mut Vec<f32>) {
+        let groups = (nbits.div_ceil(self.qam.bits())).div_ceil(K_DFTS * (GROUP - 1)).max(1);
+        let ks = carriers(K_DFTS);
+        let m = smoother(&ks, &ks, span_ms);
+        let pilot = chu(K_DFTS);
+        let at = GROUP / 2;
+        let est: Vec<Vec<C32>> = (0..groups)
+            .map(|g| {
+                let y = analyse(rx, g * GROUP + at, K_DFTS);
+                apply(&m, &y.iter().zip(&pilot).map(|(a, b)| a / b).collect::<Vec<_>>())
+            })
+            .collect();
+        let nv = K_DFTS as f32 * nvar / N as f32;
+        for s in (0..groups * GROUP).filter(|s| s % GROUP != at) {
+            let g = s / GROUP;
+            // The pilot symbols on the two sides of this symbol.
+            let (a, b) = if s % GROUP < at { (g.saturating_sub(1), g) } else { (g, (g + 1).min(groups - 1)) };
+            let w = if a == b { 0.0 } else { (s as f32 - (a * GROUP + at) as f32) / GROUP as f32 };
+            let h: Vec<C32> = est[a].iter().zip(&est[b]).map(|(x, y)| x * (1.0 - w) + y * w).collect();
+            let y = analyse(rx, s, K_DFTS);
+            self.equalise(&y, &h, nv, 0..K_DFTS, false, out);
+            if out.len() >= nbits {
+                break;
+            }
+        }
+    }
+
+    /// MMSE equaliser in the frequency domain, then back to points and to soft
+    /// bits. `keep` selects the data points of the block.
+    fn equalise(&self, y: &[C32], h: &[C32], nv: f32, keep: std::ops::Range<usize>, radix2: bool, out: &mut Vec<f32>) {
+        let n = y.len();
+        let mut gain = 0f32;
+        let nv = nv + MODEL_ERROR * h.iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32;
+        let mut x: Vec<C32> = y
+            .iter()
+            .zip(h)
+            .map(|(&v, &hc)| {
+                let w = hc.conj() / (hc.norm_sqr() * (1.0 + self.distortion) + nv);
+                gain += (w * hc).re;
+                w * v
+            })
+            .collect();
+        let mu = (gain / n as f32).clamp(1e-6, 1.0 - 1e-6);
+        let points = if radix2 {
+            fft(&mut x, true);
+            x.iter().map(|v| v / n as f32).collect()
+        } else {
+            dft(&x, true)
+        };
+        let pts: Vec<C32> = points[keep].iter().map(|p| p / mu).collect();
+        let left = pts.iter().map(|&p| (p - self.qam.nearest(p)).norm_sqr()).sum::<f32>() / pts.len() as f32;
+        let var = ((1.0 - mu) / mu).max(left);
+        for &p in &pts {
+            self.qam.llr(p, var, out);
+        }
+    }
+
+    fn single_rx(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32, out: &mut Vec<f32>) {
+        let blocks = (nbits.div_ceil(self.qam.bits())).div_ceil(BLOCK - UW).max(1);
+        let sps = Profile::P2400.sps();
+        let mf = pulse::matched(Profile::P2400, rx);
+        let first = pulse::SPAN * sps;
+        let y = |j: isize| -> C32 {
+            let i = first as isize + j * sps as isize;
+            if i < 0 { C32::ZERO } else { mf.get(i as usize).copied().unwrap_or(C32::ZERO) }
+        };
+        // Paths from 2 symbols before the timing point to `last` symbols after it.
+        let last = ((span_ms * 2.0).ceil() as usize + 2).min(UW - 6);
+        let lags: Vec<isize> = (-2..=last as isize).collect();
+        let uw = chu(UW);
+        // The symbols of the unique word that hold the unique word only.
+        let rows: Vec<usize> = (last..UW - 2).collect();
+        let a: Vec<Vec<Complex64>> = rows
+            .iter()
+            .map(|&n| {
+                lags.iter()
+                    .map(|&l| {
+                        let v = uw[(n as isize - l) as usize];
+                        Complex64::new(f64::from(v.re), f64::from(v.im))
+                    })
+                    .collect()
+            })
+            .collect();
+        let eye: Vec<Vec<Complex64>> = (0..lags.len()).map(|i| (0..lags.len()).map(|j| Complex64::new(f64::from(u8::from(i == j)), 0.0)).collect()).collect();
+        let m = fit(&a, &eye);
+        let est: Vec<Vec<C32>> = (0..=blocks)
+            .map(|u| apply(&m, &rows.iter().map(|&n| y((u * BLOCK + n) as isize)).collect::<Vec<_>>()))
+            .collect();
+        for b in 0..blocks {
+            // The channel in the block: the mean of the unique words at its ends.
+            let mut h = vec![C32::ZERO; BLOCK];
+            for (i, &l) in lags.iter().enumerate() {
+                h[l.rem_euclid(BLOCK as isize) as usize] = (est[b][i] + est[b + 1][i]) * 0.5;
+            }
+            fft(&mut h, false);
+            let start = (b * BLOCK + UW) as isize - LEAD as isize;
+            let mut block: Vec<C32> = (0..BLOCK as isize).map(|i| y(start + i)).collect();
+            fft(&mut block, false);
+            let scale = 1.0 / (BLOCK as f32).sqrt();
+            block.iter_mut().for_each(|v| *v *= scale);
+            // After the scale, a unit point gives unit power in each bin, and
+            // the noise of a matched-filter sample has variance `nvar`.
+            let mut pts = Vec::new();
+            self.equalise_single(&block, &h, nvar, &mut pts);
+            let data = &pts[LEAD..LEAD + BLOCK - UW];
+            let left = data.iter().map(|p| (p.0 - self.qam.nearest(p.0)).norm_sqr()).sum::<f32>() / data.len() as f32;
+            for p in data {
+                self.qam.llr(p.0, p.1.max(left), out);
+            }
+            if out.len() >= nbits {
+                break;
+            }
+        }
+    }
+
+    /// As [`Self::equalise`] for the single carrier: gives the points and their
+    /// noise variance.
+    fn equalise_single(&self, y: &[C32], h: &[C32], nv: f32, pts: &mut Vec<(C32, f32)>) {
+        let n = y.len();
+        let mut gain = 0f32;
+        let nv = nv + MODEL_ERROR * h.iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32;
+        let mut x: Vec<C32> = y
+            .iter()
+            .zip(h)
+            .map(|(&v, &hc)| {
+                let w = hc.conj() / (hc.norm_sqr() + nv);
+                gain += (w * hc).re;
+                w * v
+            })
+            .collect();
+        let mu = (gain / n as f32).clamp(1e-6, 1.0 - 1e-6);
+        fft(&mut x, true);
+        let scale = 1.0 / (n as f32).sqrt();
+        pts.extend(x.iter().map(|v| (v * scale / mu, (1.0 - mu) / mu)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_and_back() {
+        let mut rng = Rng::new(3);
+        let x: Vec<C32> = (0..64).map(|_| rng.gauss()).collect();
+        let mut y = x.clone();
+        fft(&mut y, false);
+        fft(&mut y, true);
+        assert!(x.iter().zip(&y).all(|(a, b)| (a - b / 64.0).norm() < 1e-4));
+        let z = dft(&dft(&x[..48], false), true);
+        assert!(x.iter().zip(&z).all(|(a, b)| (a - b).norm() < 1e-4));
+    }
+
+    #[test]
+    fn qam_soft_bits_have_the_sign_of_the_bits() {
+        let mut rng = Rng::new(4);
+        for qam in [Qam::Qpsk, Qam::Qam16, Qam::Qam64] {
+            let mut power = 0.0;
+            for _ in 0..2000 {
+                let bits: Vec<u8> = (0..qam.bits()).map(|_| rng.bit()).collect();
+                let p = qam.map(&bits);
+                power += p.norm_sqr();
+                let mut llr = Vec::new();
+                qam.llr(p, 0.01, &mut llr);
+                assert!(bits.iter().zip(&llr).all(|(&b, &l)| (b == 0) == (l > 0.0)), "{qam:?}");
+            }
+            assert!((power / 2000.0 - 1.0).abs() < 0.05, "{qam:?} {power}");
+        }
+    }
+
+    /// Each candidate, with no noise: one path, then two paths 2 ms apart.
+    #[test]
+    fn each_candidate_gives_the_bits_back_on_two_steady_paths() {
+        let mut rng = Rng::new(5);
+        for kind in [Kind::Ofdm, Kind::DftS, Kind::Single] {
+            for qam in [Qam::Qpsk, Qam::Qam64] {
+                let wave = Wave::new(kind, qam, None);
+                let bits: Vec<u8> = (0..1200).map(|_| rng.bit()).collect();
+                let tx = wave.modulate(&bits);
+                for echo in [false, true] {
+                    let mut rx = tx.clone();
+                    rx.extend(std::iter::repeat_n(C32::ZERO, 400));
+                    if echo {
+                        for i in (24..rx.len()).rev() {
+                            let v = rx[i - 24] * C32::new(0.3, -0.6);
+                            rx[i] += v;
+                        }
+                    }
+                    let llr = wave.demodulate(&rx, bits.len(), 1e-4, if echo { 2.0 } else { 0.0 });
+                    let wrong = bits.iter().zip(&llr).filter(|&(&b, &l)| (b == 0) != (l > 0.0)).count();
+                    assert_eq!(wrong, 0, "{kind:?} {qam:?} echo {echo}");
+                }
+            }
+        }
+    }
+}

@@ -56,6 +56,7 @@ version = "0.0.1"
 dependencies = [
  "decarq-chan",
  "decarq-core",
+ "num-complex",
 ]
 
 [[package]]

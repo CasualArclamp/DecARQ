@@ -228,6 +228,98 @@ level is possible only on slow channels.
 The measure is net throughput at equal **peak** power, not equal average
 power. This is the fair comparison for a peak-limited amplifier.
 
+### Measured: the three candidates (M1.4)
+
+**Result: plain OFDM with clip-and-filter is the waveform of the fast
+levels.** Module `decarq_phy::fast`, command `decarq fast --channel KEY
+--frames 200`.
+
+What was built (all draft parameters):
+
+- **OFDM:** 256-point FFT at 12 kHz (46.9 Hz interval, 21.3 ms symbol), 4 ms
+  guard, 51 carriers. One carrier in six is a pilot, moved by two carriers
+  each symbol. Clip-and-filter, three passes.
+- **DFT-spread OFDM:** the same grid with 48 carriers. One symbol in five is
+  a Zadoff-Chu pilot symbol. MMSE equaliser. No clip.
+- **Single carrier:** 2000 baud, roll-off 0.2. Blocks of 104 data symbols
+  and a 24-symbol unique word. MMSE equaliser in the frequency domain, one
+  sample for each symbol. This is not a turbo equaliser.
+- Each candidate estimates the channel from its own pilots. The channel fit
+  uses the delay span, which the sounding gives in the modem.
+- The burst timing and the noise level are given (not estimated). There is
+  no frequency offset.
+- Each burst holds one extra long LDPC frame, with the bits mixed through
+  the burst.
+
+The figure is the **peak Eb/N0** in dB for a frame error rate of 10 %:
+the SNR at the mean power, plus the crest factor, less 10 log of (net bit
+rate / 2400). The crest factor is the highest sample of a burst against
+the mean power. Lower is better. 200 frames for each point, the same fades
+for each candidate.
+
+| Mode | Candidate | Net bit/s | Crest dB | AWGN | Quiet | Moderate | Disturbed |
+|---|---|---|---|---|---|---|---|
+| QPSK, rate 1/2 | OFDM, clipped | 1654 | 4.5 | 8.0 | 15.4 | 13.5 | 12.8 |
+| QPSK, rate 1/2 | DFT-spread OFDM | 1458 | 7.2 | 10.2 | 17.2 | 15.3 | 15.2 |
+| QPSK, rate 1/2 | Single carrier | 1574 | 5.3 | 8.0 | 14.9 | 13.2 | 13.5 |
+| 16QAM, rate 1/2 | OFDM, clipped | 3274 | 4.4 | 11.0 | 18.2 | 16.7 | 16.6 |
+| 16QAM, rate 1/2 | DFT-spread OFDM | 2917 | 7.6 | 13.3 | 21.2 | 20.1 | 19.3 |
+| 16QAM, rate 1/2 | Single carrier | 3121 | 6.5 | 11.3 | 20.1 | 18.6 | 18.5 |
+| 64QAM, rate 1/2 | OFDM, clipped | 4861 | 5.4 | 14.3 | 21.3 | 20.6 | 20.2 |
+| 64QAM, rate 1/2 | DFT-spread OFDM | 4011 | 7.6 | 16.3 | 25.8 | 24.3 | 23.6 |
+| 64QAM, rate 1/2 | Single carrier | 4427 | 6.8 | 14.8 | 24.1 | 23.0 | 22.7 |
+| 64QAM, rate 2/3 | OFDM, clipped | 6417 | 6.1 | 17.0 | 24.5 | 23.6 | 23.7 |
+| 64QAM, rate 2/3 | DFT-spread OFDM | 5347 | 7.4 | 17.9 | 28.8 | 27.4 | 27.2 |
+| 64QAM, rate 2/3 | Single carrier | 6139 | 6.6 | 16.4 | 26.5 | 26.1 | 26.1 |
+
+What the figures show:
+
+- **16QAM and 64QAM on the fading channels: OFDM needs 1.9 to 2.9 dB less
+  peak power than the single carrier**, and 2.7 to 4.5 dB less than
+  DFT-spread OFDM.
+- QPSK: OFDM and the single carrier are equal within 0.7 dB on each
+  channel.
+- AWGN: OFDM and the single carrier are equal within 0.6 dB.
+- DFT-spread OFDM is last in almost each line. Its pilot symbols cost rate,
+  and its crest factor (7.2 to 7.6 dB) is not lower than that of clipped
+  OFDM.
+- The single carrier loses in selective fades because a linear equaliser
+  increases the noise at a notch. A turbo equaliser can get some of this
+  back. It was not built.
+
+### Measured: the OFDM clip level
+
+Command: `decarq fast --channel KEY --only ofdm --clip DB`. Peak Eb/N0 in
+dB, 100 frames, AWGN / mid-latitude moderate.
+
+| Clip dB | Crest dB | QPSK 1/2 | 16QAM 1/2 | 64QAM 1/2 | 64QAM 2/3 |
+|---|---|---|---|---|---|
+| 1 | 4.1 | 7.9 / 13.3 | 10.7 / 17.0 | 16.4 / 24.4 | fails |
+| 2 | 4.5 | 8.0 / 13.7 | 11.0 / 16.4 | 15.2 / 22.0 | 25.8 / fails |
+| 3 | 4.9 | 8.5 / 13.8 | 11.3 / 16.8 | 14.6 / 20.7 | 19.1 / 27.8 |
+| 4 | 5.5 | 9.0 / 14.0 | 11.3 / 17.2 | 14.3 / 20.4 | 17.5 / 24.4 |
+| 5 | 6.2 | 9.7 / 14.6 | 11.7 / 17.6 | 14.9 / 20.3 | 17.0 / 23.5 |
+| 6 | 6.9 | 10.4 / 15.4 | 12.4 / 18.2 | 15.2 / 20.8 | 17.5 / 23.9 |
+| 7 | 7.7 | 11.2 / 16.1 | 13.2 / 18.8 | 15.7 / 21.4 | 18.2 / 24.6 |
+| 9 | 9.3 | 12.8 / 17.7 | 14.8 / 20.4 | 17.0 / 22.9 | 19.5 / 25.5 |
+
+- A hard clip is worth up to 4.9 dB of peak power against a 9 dB clip
+  (QPSK on AWGN). The code corrects the clip products.
+- The levels in use: 2 dB for QPSK and 16QAM, 4 dB for 64QAM at rate 1/2,
+  5 dB for 64QAM at rate 2/3. This agrees with the decision "different for
+  each level".
+- The receiver knows the clip products as a noise term in its soft bits.
+
+Limits of this comparison:
+
+- The second path of each test channel is on the symbol grid of the single
+  carrier (0.5, 1 and 2 ms at 2000 baud).
+- The equalised candidates count 0.3 % of the signal as noise (model
+  error). Without that, they failed at a high SNR.
+- All three add the error that their decisions leave to the noise term.
+- The single carrier has no clip. A clip with a second filter pass was not
+  tried.
+
 ## 5. FEC
 
 Three candidates go through the same test at each block length:
@@ -538,7 +630,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.1 | Repo, this document, channel model | Done |
 | M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
-| M1.4 | The three fast candidates and the comparison | Open |
+| M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected. Not in the ladder or the ARQ yet. |
 | M1.5 | MFSK levels | Open |
 | M1.6 | ARQ with incremental redundancy and rate control | Done on the DSSS levels, one direction. See the open list in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
