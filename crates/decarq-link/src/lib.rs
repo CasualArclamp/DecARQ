@@ -15,7 +15,7 @@ pub mod sim;
 
 use decarq_core::{C32, Profile, Rng};
 use decarq_fec::frame::{Frame, FrameType};
-use decarq_phy::dsss::{Dsss, identify};
+use decarq_phy::dsss::{Dsss, detect, identify, tone};
 use decarq_phy::probe::{Preamble, Sounding, acquire};
 
 /// One step of the ladder.
@@ -46,12 +46,11 @@ pub const LEVELS: [Level; 6] = [
 /// The first level with the short preamble (draft).
 const FIRST_SHORT: usize = 3;
 
-/// Scrambling sequences of the two ACK bursts.
-const ACK_CODE: u32 = 250;
-const FAST_ACK_CODE: u32 = 251;
+/// First scrambling sequence of the ACK bursts: 256 for each class.
+const ACK_CODE: u32 = 1024;
 
 /// The sender asks for the fast ACK when the last ACK came in at this SNR or
-/// more (draft: 7 dB above where the fast ACK decodes on a steady channel).
+/// more (draft).
 const FAST_ACK_SNR_DB: f32 = 0.0;
 
 impl Level {
@@ -106,46 +105,56 @@ fn ring(rv: u8, count: usize, total: usize) -> impl Iterator<Item = usize> {
     (0..count).map(move |i| (start + i) % total)
 }
 
-/// What the ACK burst carries.
+/// What the ACK burst carries: 8 bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ack {
     /// Sequence number that the receiver waits for.
     pub expect: u8,
     /// Level that the receiver wants for the next new data.
     pub level: u8,
-    pub snr_db: i8,
-    /// How many bytes of the stream the receiver has, modulo 2^24. The sender
-    /// frames new data from this position, so the two sides cannot disagree
-    /// about what a sequence number held.
-    pub pos: u32,
+    /// Level of the burst that the receiver gave out last. The sender can have
+    /// framed one sequence number at two levels; this tells which one got
+    /// through, and thus how many bytes.
+    pub got_level: u8,
 }
 
-/// The ACK is one tiny frame at rate 1/4. The robust ACK has the long preamble
-/// and a spread factor of 12 (2.6 s); the fast ACK has the short preamble and a
-/// spread factor of 2 (0.7 s).
-fn ack_modem(profile: Profile, fast: bool) -> (Dsss, Frame) {
-    let modem = if fast {
-        Dsss { pre: Preamble::short(profile), sf: 2, qpsk: false, code: FAST_ACK_CODE }
-    } else {
-        Dsss { pre: Preamble::connect(profile), sf: 12, qpsk: false, code: ACK_CODE }
-    };
-    (modem, Frame::new(FrameType::Tiny, FrameType::Tiny.k() * 4))
+/// Chips of the pilot in the robust ACK (1.0 s) and in the fast ACK (0.26 s).
+/// Measured on the fading channels: 4096 chips for the robust ACK gave less
+/// throughput than 2048 (DESIGN.md section 6).
+fn ack_chips(fast: bool) -> usize {
+    if fast { 512 } else { 2048 }
 }
 
+/// Probability that noise gives an ACK (draft).
+const ACK_P_FALSE: f64 = 1e-9;
+
+fn ack_preamble(profile: Profile, fast: bool) -> Preamble {
+    if fast { Preamble::short(profile) } else { Preamble::connect(profile) }
+}
+
+/// The ACK has no coded frame. It is a preamble and a pilot at full power, and
+/// the number of the scrambling sequence is the message: one of 256 for each
+/// class. A fade or a fast channel hurts it less than a frame, because the
+/// receiver adds block powers and needs no channel estimate.
 impl Ack {
-    pub fn burst(&self, profile: Profile, fast: bool) -> Vec<C32> {
-        let (modem, frame) = ack_modem(profile, fast);
-        let p = self.pos.to_be_bytes();
-        modem.modulate(&frame.encode(&[self.expect, self.level, self.snr_db as u8, p[1], p[2], p[3]]))
+    fn code(&self, fast: bool) -> u32 {
+        ACK_CODE + (u32::from(fast) << 8 | u32::from(self.expect & 3) << 6 | u32::from(self.got_level & 7) << 3 | u32::from(self.level & 7))
     }
 
-    /// The ACK and the SNR at which it came in.
-    pub fn receive(profile: Profile, rx: &[C32], fast: bool) -> Option<(Ack, f32)> {
-        let (modem, frame) = ack_modem(profile, fast);
-        let (mf, s) = acquire(&modem.pre, rx)?;
-        let llr = modem.demodulate(&mf, &s, FrameType::Tiny.k() * 4, modem.pilot_window(&s))?;
-        let p = frame.decode(&llr)?;
-        Some((Ack { expect: p[0], level: p[1], snr_db: p[2] as i8, pos: u32::from_be_bytes([0, p[3], p[4], p[5]]) }, s.snr_db))
+    pub fn burst(&self, profile: Profile, fast: bool) -> Vec<C32> {
+        tone(&ack_preamble(profile, fast), self.code(fast), ack_chips(fast))
+    }
+
+    /// The ACK and the SNR at which it came in. `found` tells if the preamble
+    /// was there.
+    pub fn receive(profile: Profile, rx: &[C32], fast: bool, found: &mut bool) -> Option<(Ack, f32)> {
+        let pre = ack_preamble(profile, fast);
+        let (mf, s) = acquire(&pre, rx)?;
+        *found = true;
+        let base = ACK_CODE + (u32::from(fast) << 8);
+        let codes: Vec<u32> = (base..base + 256).collect();
+        let word = detect(&pre, &mf, &s, &codes, ack_chips(fast), ACK_P_FALSE)? - base;
+        Some((Ack { expect: (word >> 6 & 3) as u8, got_level: (word >> 3 & 7) as u8, level: (word & 7) as u8 }, s.snr_db))
     }
 }
 
@@ -234,8 +243,9 @@ impl Sender {
         self.fast_ack = ack.is_some_and(|(_, snr)| snr >= FAST_ACK_SNR_DB);
         match ack.map(|a| a.0) {
             Some(a) if a.expect == (self.seq + 1) & 3 => {
-                // The position in the ACK, unwrapped from 24 bits.
-                self.delivered_bytes += (a.pos.wrapping_sub(self.delivered_bytes as u32) & 0x00FF_FFFF) as usize;
+                // The bytes of the burst at the level that got through.
+                let got = &LEVELS[usize::from(a.got_level).min(LEVELS.len() - 1)];
+                self.delivered_bytes += got.frames * got.frame.payload_bytes();
                 self.seq = a.expect;
                 self.misses = 0;
                 if !fixed_level {
@@ -282,6 +292,7 @@ pub struct Receiver {
     /// Smoothed SNR, and the margin that the frame results move.
     snr_db: f32,
     margin_db: f32,
+    got_level: u8,
     pub delivered: Vec<u8>,
     pub not_identified: usize,
 }
@@ -297,6 +308,7 @@ impl Receiver {
             done: Vec::new(),
             snr_db: f32::NAN,
             margin_db: 1.0,
+            got_level: 0,
             delivered: Vec::new(),
             not_identified: 0,
         }
@@ -342,9 +354,9 @@ impl Receiver {
             self.not_identified += 1;
         }
         if self.snr_db.is_nan() {
-            return Some((Ack { expect: self.expect, level: 0, snr_db: -128, pos: self.delivered.len() as u32 & 0x00FF_FFFF }, false));
+            return Some((Ack { expect: self.expect, level: 0, got_level: self.got_level }, false));
         }
-        Some((Ack { expect: self.expect, level: self.want_level(), snr_db: self.snr_db.clamp(-128.0, 127.0) as i8, pos: self.delivered.len() as u32 & 0x00FF_FFFF }, fast))
+        Some((Ack { expect: self.expect, level: self.want_level(), got_level: self.got_level }, fast))
     }
 
     fn take(&mut self, mf: &[C32], s: &Sounding, code: u32) {
@@ -387,7 +399,37 @@ impl Receiver {
         if all {
             self.delivered.extend(self.done.drain(..).flatten().flatten());
             self.soft.clear();
+            self.got_level = level as u8;
             self.expect = (self.expect + 1) & 3;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use decarq_chan::pass;
+
+    #[test]
+    fn the_ack_carries_its_three_fields_at_minus_12_db() {
+        let model = decarq_chan::model("awgn").unwrap();
+        for (n, ack) in [Ack { expect: 3, level: 5, got_level: 2 }, Ack { expect: 0, level: 0, got_level: 0 }, Ack { expect: 1, level: 2, got_level: 4 }].iter().enumerate() {
+            let rx = pass(&ack.burst(Profile::P2400, false), &model, -12.0, 20.0, 40 + n as u64);
+            let mut found = false;
+            assert_eq!(Ack::receive(Profile::P2400, &rx, false, &mut found).map(|x| x.0), Some(*ack));
+        }
+    }
+
+    #[test]
+    fn a_burst_that_is_not_an_ack_gives_no_ack() {
+        // The preamble is right, but the sequence is one of a data burst.
+        let model = decarq_chan::model("awgn").unwrap();
+        let burst = tone(&Preamble::connect(Profile::P2400), 37, 2048);
+        for seed in 0..10 {
+            let rx = pass(&burst, &model, 0.0, 0.0, seed);
+            let mut found = false;
+            assert!(Ack::receive(Profile::P2400, &rx, false, &mut found).is_none());
+            assert!(found);
         }
     }
 }

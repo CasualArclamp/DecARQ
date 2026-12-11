@@ -160,16 +160,23 @@ impl Dsss {
     }
 }
 
-/// Which scrambling sequence a burst has: the pilot comes out of the noise with
-/// the right sequence only. So the sequence number is a header that costs no air
-/// time. The pilot does not depend on the spread factor or on BPSK / QPSK, so
-/// the receiver can do this before it knows them.
-///
-/// Looks at the first `chips` data chips. Gives the best of `codes` and how many
-/// times stronger its pilot is than that of the second best.
-pub fn identify(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize) -> Option<(u32, f32)> {
-    /// Chips that are added in phase. The channel must hold still this long.
-    const BLOCK: usize = 256;
+/// A burst with the pilot only, at full power: the preamble, then `chips` chips
+/// of scrambling sequence `code`. The sequence number is the message (the ACK
+/// of the link uses this). See [`detect`].
+pub fn tone(pre: &Preamble, code: u32, chips: usize) -> Vec<C32> {
+    let mut out = pre.chips();
+    out.extend(scramble(code, chips).iter().enumerate().map(|(j, c)| c * pilot_sign(j)));
+    pulse::shape(pre.profile, &out)
+}
+
+/// Chips that are added in phase. The channel must hold still this long.
+const BLOCK: usize = 256;
+
+/// The pilot energy that each of `codes` gives in the first `chips` data chips,
+/// largest first, and the number of terms in each sum (blocks times fingers).
+/// The terms add as powers, so the result needs no channel estimate and no
+/// phase tracking.
+pub fn scores(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize) -> Option<(Vec<(f32, u32)>, usize)> {
     let sps = pre.profile.sps();
     let fingers = s.fingers(sps, 8);
     let first = s.origin as isize + (pre.chip_count() * sps) as isize;
@@ -209,6 +216,36 @@ pub fn identify(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: 
         })
         .collect();
     scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Some((scores, rx.len() * chips.div_ceil(BLOCK)))
+}
+
+/// Which scrambling sequence a burst has: the pilot comes out of the noise with
+/// the right sequence only. So the sequence number is a header that costs no air
+/// time. The pilot does not depend on the spread factor or on BPSK / QPSK, so
+/// the receiver can do this before it knows them.
+///
+/// Gives the best of `codes` and how many times stronger its pilot is than that
+/// of the second best.
+pub fn identify(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize) -> Option<(u32, f32)> {
+    let (scores, _) = scores(pre, mf, s, codes, chips)?;
     let second = scores.get(1).map_or(0.0, |x| x.0).max(1e-30);
     Some((scores[0].1, scores[0].0 / second))
+}
+
+/// As [`identify`], for a message where a wrong answer is not permitted. The
+/// other sequences give the noise level. The best one counts only if noise
+/// alone gives its energy with a probability below `p_false` (derived: with
+/// noise only, a sum of n block powers has a gamma distribution of order n).
+pub fn detect(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, p_false: f64) -> Option<u32> {
+    let (scores, terms) = scores(pre, mf, s, codes, chips)?;
+    let noise = scores[1..].iter().map(|x| f64::from(x.0)).sum::<f64>() / (scores.len() - 1) as f64 / terms as f64;
+    let x = f64::from(scores[0].0) / noise.max(1e-30);
+    // P(gamma of order n > x) = exp(-x) * sum of x^i / i! for i < n.
+    let mut term = (-x).exp();
+    let mut tail = term;
+    for i in 1..terms {
+        term *= x / i as f64;
+        tail += term;
+    }
+    (tail < p_false).then_some(scores[0].1)
 }

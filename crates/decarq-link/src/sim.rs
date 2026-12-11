@@ -28,6 +28,11 @@ pub struct Outcome {
     pub repeats: usize,
     pub lost_acks: usize,
     pub not_identified: usize,
+    /// Cycles where the receiver found no data burst, where the sender found no
+    /// ACK preamble, and where the ACK frame did not decode.
+    pub no_burst: usize,
+    pub no_ack_preamble: usize,
+    pub ack_not_decoded: usize,
     /// Data bursts at each level.
     pub at_level: [usize; LEVELS.len()],
 }
@@ -57,7 +62,7 @@ pub fn run(setup: &Setup) -> Outcome {
     let mut sender = Sender::new(setup.profile, setup.level.unwrap_or(0), setup.seed);
     let mut receiver = Receiver::new(setup.profile);
     let mut out = Outcome::default();
-    let ack_len = |fast| Ack { expect: 0, level: 0, snr_db: 0, pos: 0 }.burst(setup.profile, fast).len();
+    let ack_len = |fast| Ack { expect: 0, level: 0, got_level: 0 }.burst(setup.profile, fast).len();
     let ack_len = [ack_len(false), ack_len(true)];
     let mut now = 0usize;
     let mut n = 0u64;
@@ -73,9 +78,18 @@ pub fn run(setup: &Setup) -> Outcome {
         // The sender listens for the ACK class that it asked for, for that long.
         let asked = sender.fast_ack;
         let slot = ack_len[usize::from(asked)] + 2400;
-        let ack = receiver.on_burst(&rx).and_then(|(a, fast)| {
+        let reply = receiver.on_burst(&rx);
+        if reply.is_none() {
+            out.no_burst += 1;
+        }
+        let ack = reply.and_then(|(a, fast)| {
             let rxa = pass(&mut back, &a.burst(setup.profile, fast), setup.snr_db, setup.seed.wrapping_add(n * 2 + 1));
-            if fast == asked { Ack::receive(setup.profile, &rxa, fast) } else { None }
+            let mut found = false;
+            let got = if fast == asked { Ack::receive(setup.profile, &rxa, fast, &mut found) } else { None };
+            if got.is_none() {
+                if found { out.ack_not_decoded += 1 } else { out.no_ack_preamble += 1 }
+            }
+            got
         });
         forward.skip(slot + switch);
         back.skip(switch);

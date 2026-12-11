@@ -366,15 +366,23 @@ thus runs on the DSSS levels at this time. Crate `decarq-link`.
   LDPC frame that is new parity. For a polar frame it is the same bits again.
 - The receiver adds the soft bits of all bursts of one sequence number and
   decodes again. It gives the frames out when all of them have a right CRC.
-- The ACK is one tiny frame. It carries the sequence number that the
-  receiver waits for, the level for the next new data, the SNR, and the
-  stream position (24 bits).
-- There are two ACK classes. The robust ACK has the long preamble and SF 12
-  (2.6 s). The fast ACK has the short preamble and SF 2 (0.7 s). The sender
-  asks for the fast ACK when the last ACK came in at 0 dB or more.
-- The sender frames new data from the stream position in the ACK. Without
-  it, a level change with data in flight lost data (found in the mm and md
-  runs at -10 dB).
+- **The ACK has no coded frame.** It is a preamble and a pilot at full
+  power. The number of the scrambling sequence is the message, one of 256
+  for each class: the sequence number that the receiver waits for (2 bits),
+  the level that it wants (3 bits) and the level of the burst that it gave
+  out last (3 bits).
+- The sender finds the sequence from block powers (256 chips in phase,
+  then powers added). This needs no channel estimate. The other 255
+  sequences give the noise level, and the best one counts only if noise
+  gives its energy with a probability below 1e-9 (derived, gamma tail).
+- There are two ACK classes. The robust ACK has the long preamble and 2048
+  pilot chips (2.0 s in all). The fast ACK has the short preamble and 512
+  chips (0.64 s). The sender asks for the fast ACK when the last ACK came
+  in at 0 dB or more.
+- The sender can frame one sequence number at two levels, when the level
+  changes with data in flight. The "gave out last" level tells it which one
+  got through, and thus how many bytes. Without that, such a change lost
+  data (found in the mm and md runs at -10 dB).
 - The receiver selects the level from the smoothed SNR of the preambles. A
   margin moves up 0.5 dB when a first burst fails and down 0.05 dB when it
   is good.
@@ -396,24 +404,53 @@ Command: `decarq levels`.
 
 ### Measured: throughput with rate control
 
-Command: `decarq arq --channel KEY --snr -16 --to 8 --step 3 --seconds 400`.
+Command: `decarq arq --channel KEY --snr -16 --to 8 --step 3 --seconds 800`.
 The figure is payload bit/s with all overhead: preambles, ACK bursts and
 150 ms for each TX/RX switch. No run gave a wrong byte.
 
 | SNR in 2400 Hz | AWGN | Mid-latitude quiet | Mid-latitude moderate | Mid-latitude disturbed |
 |---|---|---|---|---|
-| -16 dB | 4 | 1 | 0 | 0 |
-| -13 dB | 14 | 7 | 4 | 2 |
-| -10 dB | 33 | 16 | 14 | 14 |
-| -7 dB | 126 | 44 | 43 | 34 |
-| -4 dB | 249 | 85 | 105 | 106 |
-| -1 dB | 485 | 160 | 219 | 176 |
-| 2 dB | 685 | 281 | 343 | 410 |
-| 5 dB | 685 | 475 | 565 | 652 |
-| 8 dB | 685 | 551 | 638 | 648 |
+| -16 dB | 7 | 2 | 1 | 0 |
+| -13 dB | 16 | 7 | 5 | 4 |
+| -10 dB | 36 | 14 | 19 | 13 |
+| -7 dB | 136 | 31 | 41 | 33 |
+| -4 dB | 271 | 68 | 99 | 114 |
+| -1 dB | 542 | 157 | 165 | 194 |
+| 2 dB | 692 | 271 | 341 | 366 |
+| 5 dB | 692 | 379 | 646 | 620 |
+| 8 dB | 692 | 554 | 617 | 644 |
 
-Before the short preamble and the fast ACK, the top was 477 bit/s on AWGN
-and 396 to 447 bit/s on the fading channels at 8 dB.
+History of the top figure on AWGN: 477 bit/s with the long preamble and a
+coded 2.6 s ACK, 685 bit/s with the short preamble and a coded fast ACK.
+
+### Measured: three ACK designs on the fading channels
+
+Mean of three seeds, 800 s each, payload bit/s. "Coded" is one tiny polar
+frame at SF 12 (2.6 s). "Pilot" is the pilot-only ACK.
+
+| Channel | ACK | -13 dB | -10 dB | -7 dB | -4 dB | -1 dB |
+|---|---|---|---|---|---|---|
+| Quiet | Coded | 5 | 13 | 33 | 71 | 139 |
+| Quiet | Pilot, 2048 chips | 6 | 13 | 32 | 73 | 153 |
+| Quiet | Pilot, 4096 chips | 6 | 12 | 27 | 59 | 123 |
+| Moderate | Coded | 3 | 10 | 37 | 100 | 178 |
+| Moderate | Pilot, 2048 chips | 4 | 15 | 36 | 88 | 163 |
+| Moderate | Pilot, 4096 chips | 3 | 12 | 30 | 91 | 158 |
+| Disturbed | Coded | 2 | 10 | 31 | 105 | 175 |
+| Disturbed | Pilot, 2048 chips | 4 | 15 | 35 | 112 | 191 |
+| Disturbed | Pilot, 4096 chips | 4 | 12 | 33 | 95 | 179 |
+
+What these figures show:
+
+- The pilot ACK with 2048 chips is better at -13 and -10 dB and about
+  equal above. The spread between seeds is about 10 %.
+- A stronger code for the coded ACK (24 bits in 256 or 512 code bits) cut
+  the losses on AWGN but not in fades. The 512-bit one lost throughput.
+- A longer ACK loses more in cycle time than it gets back.
+- **The loss that stays is the fade.** On AWGN at -10 dB no cycle fails.
+  On the fading channels at -10 dB about one cycle in five loses the ACK,
+  and as many lose the data burst. A burst of 1 to 3 s sits inside one
+  fade, so only time diversity or more power can help.
 
 ### Measured: one level, AWGN (before the overhead cut)
 
@@ -446,8 +483,8 @@ What the figures show:
 
 ### Open
 
-- A more robust ACK for fading at low SNR: below -7 dB most cycles still
-  fail on the ACK or the preamble.
+- Fades at low SNR: a poll burst after a lost ACK, or a slower ladder step,
+  can be cheaper than a data repeat. Not tried.
 - More frames in a burst at the top level, so the fixed parts cost less.
 - The connect and disconnect exchange with callsigns.
 - The turn flag, so data can go the other way.

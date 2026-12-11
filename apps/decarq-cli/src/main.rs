@@ -133,15 +133,15 @@ fn main() {
             let level = args.get("--level").and_then(|v| v.parse::<usize>().ok()).map(|n| n - 1);
             let (to, step): (f32, f32) = (args.num("--to", snr), args.num("--step", 3.0));
             println!("{}, {} s for each line, level {}", model.name, args.num("--seconds", 300.0), level.map_or("by rate control".to_string(), |l| (l + 1).to_string()));
-            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  bursts at levels 1-6");
+            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  no burst  no ACK preamble  ACK not decoded  bursts at levels 1-6");
             let mut db = snr;
             while db <= to + 1e-3 {
                 let o = decarq_link::sim::run(&decarq_link::sim::Setup {
                     profile, model: &model, snr_db: db, seconds: args.num("--seconds", 300.0), level, seed: args.num("--seed", 1),
                 });
                 println!(
-                    "{db:6.1}  {:5.0}  {:6}  {:7}  {:9}  {:14}  {:11}  {:?}",
-                    o.throughput(), o.bursts, o.repeats, o.lost_acks, o.not_identified, o.wrong_bytes, o.at_level
+                    "{db:6.1}  {:5.0}  {:6}  {:7}  {:9}  {:14}  {:11}  {:8}  {:15}  {:15}  {:?}",
+                    o.throughput(), o.bursts, o.repeats, o.lost_acks, o.not_identified, o.wrong_bytes, o.no_burst, o.no_ack_preamble, o.ack_not_decoded, o.at_level
                 );
                 db += step;
             }
