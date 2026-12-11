@@ -570,13 +570,13 @@ is at the mean power; the crest factor of a level is not in it.
 | -16 dB | 7 | 3 | 1 | 1 |
 | -13 dB | 17 | 7 | 5 | 4 |
 | -10 dB | 36 | 12 | 21 | 14 |
-| -7 dB | 134 | 29 | 48 | 39 |
-| -4 dB | 260 | 72 | 96 | 111 |
-| -1 dB | 472 | 138 | 169 | 209 |
-| 2 dB | 676 | 269 | 330 | 351 |
-| 5 dB | 1164 | 355 | 592 | 582 |
-| 8 dB | 1232 | 990 | 1147 | 1047 |
-| 11 dB | 2288 | 1381 | 1277 | 1040 |
+| -7 dB | 131 | 33 | 45 | 40 |
+| -4 dB | 259 | 80 | 91 | 108 |
+| -1 dB | 516 | 142 | 210 | 207 |
+| 2 dB | 672 | 261 | 366 | 409 |
+| 5 dB | 1164 | 550 | 592 | 547 |
+| 8 dB | 1232 | 1011 | 1165 | 1048 |
+| 11 dB | 2288 | 1381 | 1364 | 1040 |
 | 14 dB | 3411 | 2039 | 2075 | 1742 |
 | 17 dB | 4586 | 2572 | 2614 | 1999 |
 | 20 dB | 5534 | 3474 | 3682 | 2809 |
@@ -610,6 +610,10 @@ Faults found on the way to these figures:
   the link went to the top level at 5 to 8 dB.
 - The noise level from the short preamble made the 64QAM soft bits too
   weak. The top level never decoded in one burst.
+- The short preamble counted products of its own sign changes as noise.
+  Its SNR read 6.8 dB at 30 dB. The noise now comes from the two periods
+  with +1 neighbours, and the SNR reads right from -4 to 30 dB
+  (`decarq sound --short`).
 
 ### Measured: three ACK designs on the fading channels
 
@@ -674,9 +678,6 @@ What the figures show:
 - Fades at low SNR: a poll burst after a lost ACK, or a slower ladder step,
   can be cheaper than a data repeat. Not tried.
 - More frames in a burst at the top level, so the fixed parts cost less.
-- The rate control is slow from level 6 to level 7: on a steady path with
-  a rising SNR, level 7 started at 10 dB (its limit is 3 dB). The SNR from
-  the short preamble is the probable cause.
 - The link simulation has no frequency offset and no clock offset.
 - The connect and disconnect exchange with callsigns.
 - The turn flag, so data can go the other way.

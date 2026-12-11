@@ -11,7 +11,7 @@ mod wav;
 
 const USAGE: &str = "usage:
   decarq channels
-  decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N]
+  decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N] [--short]
   decarq levels
   decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
                [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
@@ -54,7 +54,7 @@ fn main() {
             }
         }
         Some("sound") => {
-            let pre = Preamble::connect(profile);
+            let pre = if args.flag("--short") { Preamble::short(profile) } else { Preamble::connect(profile) };
             let burst = pulse::shape(profile, &pre.chips());
             let model = model();
             println!("{}, {snr} dB, offset {offset} Hz, preamble {:.2} s", model.name, pre.seconds());

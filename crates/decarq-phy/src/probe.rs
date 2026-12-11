@@ -317,7 +317,15 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     // ---- 6. SNR. A path of amplitude `a` has the power a^2 here and a^2 / sps in
     // the signal. The noise of one response sample is v = sigma^2 / l.
     // So Ps / N0 = sum_sig * chip rate / (l * v).
-    let ps_n0 = f64::from(sum_sig) * pre.profile.chip_rate() / (l as f64 * f64::from(v));
+    // A short preamble: `v` holds products of the sign changes too. The noise
+    // comes from the periods with +1 neighbours only (two periods of four).
+    let v_noise = if !(3..8).contains(&w) {
+        v
+    } else {
+        let clean = &g[1..w - 1];
+        median(&(0..n).map(|i| clean.iter().map(|h| h[i].norm_sqr()).sum::<f32>() / clean.len() as f32).collect::<Vec<_>>())
+    };
+    let ps_n0 = f64::from(sum_sig) * pre.profile.chip_rate() / (l as f64 * f64::from(v_noise));
     let snr_db = (10.0 * (ps_n0 / SNR_BW_HZ).log10()) as f32;
 
     // ---- 7. Delay spread.
