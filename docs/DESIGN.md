@@ -328,8 +328,8 @@ Rory asked for a set of tiny, short, long and extra long frame types
 
 | Type | Coded information | Payload | CRC | Code |
 |---|---|---|---|---|
-| Tiny | 64 bits | 6 bytes | 16 bits | Polar, list 32 |
-| Short | 256 bits | 30 bytes | 16 bits | Polar, list 32 |
+| Tiny | 64 bits | 6 bytes | 16 bits | Polar, list 8 |
+| Short | 256 bits | 29 bytes | 24 bits | Polar, list 32 |
 | Long | 1024 bits | 124 bytes | 32 bits | LDPC, lifting size 64 |
 | Extra long | 4096 bits | 508 bytes | 32 bits | LDPC, lifting size 256 |
 
@@ -346,14 +346,101 @@ Rory asked for a set of tiny, short, long and extra long frame types
 
 ## 6. ARQ
 
-- One cycle is one data burst and one ACK burst.
-- Each data burst has a preamble, a robust header and coded blocks.
-- Each block has a CRC-32. The ACK has a bit map of the blocks.
-- A repeat of a block sends new parity bits. The receiver adds the soft bits.
-- The ACK is a DSSS burst. It carries the bit map, the measured SNR, the
-  next level, and the turn flag.
-- Each direction has its own level.
-- The side with no data sets the turn flag. The other side then sends.
+Rory selected "ARQ first" on 2026-12-11, before the fast waveforms. The link
+thus runs on the DSSS levels at this time. Crate `decarq-link`.
+
+### How it works (draft, implemented)
+
+- One cycle is one data burst and one ACK burst. Data goes one way.
+- A data burst is a preamble and some frames of one type. A fixed shuffle
+  mixes the code bits of the frames through the burst.
+- **A burst has no header.** The scrambling sequence of the burst is one of
+  96, and its number gives the level, the sequence number (2 bits) and the
+  repeat number (2 bits). The receiver tries the 96 sequences on the pilot;
+  only the right one gives a pilot. This costs no air time.
+- A repeat sends the next code bits of the same frames, round a ring. For an
+  LDPC frame that is new parity. For a polar frame it is the same bits again.
+- The receiver adds the soft bits of all bursts of one sequence number and
+  decodes again. It gives the frames out when all of them have a right CRC.
+- The ACK is one tiny frame at the level 1 waveform. It carries the sequence
+  number that the receiver waits for, the level for the next new data, and
+  the SNR.
+- The receiver selects the level from the smoothed SNR of the preambles. A
+  margin moves up 0.5 dB when a first burst fails and down 0.05 dB when it
+  is good.
+- With no ACK, the sender sends the next repeat. After three cycles with no
+  ACK it goes one level down.
+
+### DSSS levels, profile 2400 (draft)
+
+Command: `decarq levels`.
+
+| Level | Modulation | SF | Frames in a burst | Code rate | Payload rate in the burst | Selected from |
+|---|---|---|---|---|---|---|
+| 1 | BPSK | 12 | 2 tiny | 1/4 | 31 bit/s | always |
+| 2 | BPSK | 6 | 1 short | 1/4 | 76 bit/s | -11.5 dB |
+| 3 | BPSK | 6 | 2 short | 1/2 | 151 bit/s | -8.5 dB |
+| 4 | BPSK | 2 | 1 long | 1/4 | 242 bit/s | -8.0 dB |
+| 5 | BPSK | 2 | 2 long | 1/2 | 484 bit/s | -5.0 dB |
+| 6 | QPSK | 2 | 1 extra long | 1/2 | 992 bit/s | -2.0 dB |
+
+### Measured: throughput with rate control
+
+Command: `decarq arq --channel KEY --snr -16 --to 8 --step 3 --seconds 400`.
+The figure is payload bit/s with all overhead: preambles, ACK bursts and
+150 ms for each TX/RX switch. No run gave a wrong byte.
+
+| SNR in 2400 Hz | AWGN | Mid-latitude quiet | Mid-latitude moderate | Mid-latitude disturbed |
+|---|---|---|---|---|
+| -16 dB | 4 | 2 | 0 | 0 |
+| -13 dB | 16 | 7 | 4 | 1 |
+| -10 dB | 32 | 15 | 13 | 14 |
+| -7 dB | 117 | 43 | 42 | 36 |
+| -4 dB | 233 | 76 | 102 | 109 |
+| -1 dB | 477 | 150 | 194 | 157 |
+| 2 dB | 477 | 252 | 390 | 324 |
+| 5 dB | 477 | 365 | 416 | 365 |
+| 8 dB | 477 | 406 | 447 | 396 |
+
+### Measured: one level, AWGN
+
+Command: `decarq arq --channel awgn --snr -16 --to 5 --step 3 --seconds 120 --level N`.
+
+| SNR | Level 1 | Level 2 | Level 3 | Level 4 | Level 5 | Level 6 |
+|---|---|---|---|---|---|---|
+| -16 dB | 4 | 8 | 4 | 8 | 0 | 0 |
+| -13 dB | 13 | 29 | 23 | 24 | 32 | 32 |
+| -10 dB | 13 | 33 | 38 | 55 | 79 | 65 |
+| -7 dB | 13 | 33 | 65 | 119 | 111 | 162 |
+| -4 dB | 13 | 33 | 65 | 119 | 237 | 227 |
+| -1 dB | 13 | 33 | 65 | 119 | 237 | 486 |
+
+What the figures show:
+
+- **The fixed overhead is too large.** A cycle at level 6 is 4.1 s of data
+  in about 8.4 s: the preamble is 1.0 s, the ACK burst is 2.6 s, and the
+  switches are 0.3 s. The link thus gives 477 bit/s from a 992 bit/s level.
+- **A high level with repeats is better than a low level.** At -13 dB,
+  level 6 with repeats gives 32 bit/s and level 1 gives 13 bit/s. With
+  incremental redundancy, the low levels are useful only where the preamble
+  and the ACK still work.
+- Level 3 is almost never the best level. It can go.
+- On the fading channels below -7 dB, most cycles fail because the ACK or
+  the preamble is lost, not the data.
+- The first run showed wrong bytes at -16 dB. That was a count error at the
+  end of a run (the last ACK was lost), not wrong data.
+
+### Open
+
+- A short preamble for data and ACK bursts after the connect.
+- A short ACK at high SNR, and a more robust one for fading at low SNR.
+- The connect and disconnect exchange with callsigns.
+- The turn flag, so data can go the other way.
+- A repeat of only the frames that failed.
+- The two directions fade independently in the model. A real path is the
+  same in the two directions.
+- The receiver gets each burst with its limits known. A real receiver must
+  search in a time window.
 
 ## 7. Broadcast
 
@@ -401,7 +488,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Open |
 | M1.5 | MFSK levels | Open |
-| M1.6 | ARQ with incremental redundancy and rate control | Open |
+| M1.6 | ARQ with incremental redundancy and rate control | Done on the DSSS levels, one direction. See the open list in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
 | M3 | GUI | Open |

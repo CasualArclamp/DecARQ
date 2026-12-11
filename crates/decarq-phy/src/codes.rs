@@ -23,11 +23,13 @@ pub fn m_sequence(len: usize) -> Vec<f32> {
 }
 
 /// The first `n` scrambling chips of the data part: unit-power QPSK points.
+/// There is one sequence for each `code` number. The sender selects the number
+/// to tell the receiver what the burst holds (see `dsss::identify`).
 ///
 /// Draft: the chips come from the xorshift64* generator of `decarq-core` with a
-/// fixed start. The specification will name an LFSR.
-pub fn scramble(n: usize) -> Vec<C32> {
-    let mut rng = Rng::new(0xDECA_0001);
+/// start that the code number sets. The specification will name an LFSR.
+pub fn scramble(code: u32, n: usize) -> Vec<C32> {
+    let mut rng = Rng::new(0xDECA_0000 + u64::from(code));
     let s = std::f32::consts::FRAC_1_SQRT_2;
     (0..n)
         .map(|_| C32::new(if rng.bit() == 0 { s } else { -s }, if rng.bit() == 0 { s } else { -s }))

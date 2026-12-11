@@ -10,6 +10,8 @@ mod fec;
 const USAGE: &str = "usage:
   decarq channels
   decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N]
+  decarq levels
+  decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
   decarq ber   --channel KEY --snr DB --sf N [--qpsk] [--bits N] [--profile P] [--offset HZ] [--runs N]";
@@ -79,7 +81,7 @@ fn main() {
             );
         }
         Some("ber") => {
-            let modem = Dsss { pre: Preamble::connect(profile), sf: args.num("--sf", 16), qpsk: args.flag("--qpsk") };
+            let modem = Dsss { pre: Preamble::connect(profile), sf: args.num("--sf", 16), qpsk: args.flag("--qpsk"), code: 0 };
             let nbits: usize = args.num("--bits", 2000);
             let model = model();
             let (mut errs, mut total, mut lost) = (0usize, 0usize, 0u64);
@@ -116,6 +118,33 @@ fn main() {
                 errs as f64 / total.max(1) as f64,
                 q_func((2.0 * ebn0).sqrt())
             );
+        }
+        Some("levels") => {
+            println!("level  modulation  SF  frame        frames  rate  payload bit/s  select at dB");
+            for (i, l) in decarq_link::LEVELS.iter().enumerate() {
+                println!(
+                    "{:5}  {:10}  {:2}  {:11}  {:6}  1/{}  {:13.0}  {:12.1}",
+                    i + 1, if l.qpsk { "QPSK" } else { "BPSK" }, l.sf, l.frame.name(), l.frames, l.inv, l.net_rate(profile), l.snr_db
+                );
+            }
+        }
+        Some("arq") => {
+            let model = model();
+            let level = args.get("--level").and_then(|v| v.parse::<usize>().ok()).map(|n| n - 1);
+            let (to, step): (f32, f32) = (args.num("--to", snr), args.num("--step", 3.0));
+            println!("{}, {} s for each line, level {}", model.name, args.num("--seconds", 300.0), level.map_or("by rate control".to_string(), |l| (l + 1).to_string()));
+            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  bursts at levels 1-6");
+            let mut db = snr;
+            while db <= to + 1e-3 {
+                let o = decarq_link::sim::run(&decarq_link::sim::Setup {
+                    profile, model: &model, snr_db: db, seconds: args.num("--seconds", 300.0), level, seed: args.num("--seed", 1),
+                });
+                println!(
+                    "{db:6.1}  {:5.0}  {:6}  {:7}  {:9}  {:14}  {:11}  {:?}",
+                    o.throughput(), o.bursts, o.repeats, o.lost_acks, o.not_identified, o.wrong_bytes, o.at_level
+                );
+                db += step;
+            }
         }
         Some("fec") => fec::compare(args.num("--max-k", 1024), args.get("--rate").and_then(|r| r.parse().ok())),
         Some("ldpc-search") => fec::search(args.num("--punct", 0), args.num("--tries", 12), args.num("--seed", 1), args.num("--rows", 60)),

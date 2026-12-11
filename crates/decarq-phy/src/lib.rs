@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn dsss_error_rate_is_near_theory_on_a_steady_channel() {
         // -8 dB, SF 16, BPSK: coded Eb/N0 3.9 dB, theory 0.0137.
-        let modem = Dsss { pre: Preamble::connect(Profile::P2400), sf: 16, qpsk: false };
+        let modem = Dsss { pre: Preamble::connect(Profile::P2400), sf: 16, qpsk: false, code: 0 };
         let (mut errs, mut total) = (0, 0);
         for seed in 1..=4 {
             let mut rng = Rng::new(seed);

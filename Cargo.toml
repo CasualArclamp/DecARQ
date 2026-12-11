@@ -15,6 +15,7 @@ decarq-core = { path = "crates/decarq-core" }
 decarq-chan = { path = "crates/decarq-chan" }
 decarq-phy = { path = "crates/decarq-phy" }
 decarq-fec = { path = "crates/decarq-fec" }
+decarq-link = { path = "crates/decarq-link" }
 
 # DSP is unusably slow unoptimised (same tradeoff as DecDSSS).
 [profile.dev]

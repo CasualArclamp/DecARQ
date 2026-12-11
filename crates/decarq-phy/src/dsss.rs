@@ -19,6 +19,8 @@ pub struct Dsss {
     /// Chips for each symbol. Even, 2 or more.
     pub sf: usize,
     pub qpsk: bool,
+    /// Number of the scrambling sequence.
+    pub code: u32,
 }
 
 /// Sign of the pilot code at chip `k` of a symbol. The data code is all +1; the two
@@ -47,7 +49,7 @@ impl Dsss {
         let bps = self.bits_per_symbol();
         assert_eq!(bits.len() % bps, 0);
         let nsym = bits.len() / bps;
-        let scr = scramble(nsym * self.sf);
+        let scr = scramble(self.code, nsym * self.sf);
         let (da, pa) = ((1.0 - PILOT).sqrt(), PILOT.sqrt());
         let s = std::f32::consts::FRAC_1_SQRT_2;
         let pil = self.pilot_phasor() * pa;
@@ -88,7 +90,7 @@ impl Dsss {
         let sps = self.pre.profile.sps();
         let sf = self.sf;
         let nsym = nbits / self.bits_per_symbol();
-        let scr = scramble(nsym * sf);
+        let scr = scramble(self.code, nsym * sf);
         let fingers = s.fingers(sps, 8);
         let first = s.origin as isize + (self.pre.chip_count() * sps) as isize;
         let step = -TAU * f64::from(s.offset_hz) / FS;
@@ -156,4 +158,57 @@ impl Dsss {
             combined.iter().map(|c| c.re * k).collect()
         })
     }
+}
+
+/// Which scrambling sequence a burst has: the pilot comes out of the noise with
+/// the right sequence only. So the sequence number is a header that costs no air
+/// time. The pilot does not depend on the spread factor or on BPSK / QPSK, so
+/// the receiver can do this before it knows them.
+///
+/// Looks at the first `chips` data chips. Gives the best of `codes` and how many
+/// times stronger its pilot is than that of the second best.
+pub fn identify(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize) -> Option<(u32, f32)> {
+    /// Chips that are added in phase. The channel must hold still this long.
+    const BLOCK: usize = 256;
+    let sps = pre.profile.sps();
+    let fingers = s.fingers(sps, 8);
+    let first = s.origin as isize + (pre.chip_count() * sps) as isize;
+    let step = -TAU * f64::from(s.offset_hz) / FS;
+    // The received chips of each finger, offset removed and pilot sign taken off.
+    let mut rx: Vec<Vec<C32>> = Vec::new();
+    for &d in &fingers {
+        let base = first + d;
+        if base < 0 || base as usize + (chips - 1) * sps >= mf.len() {
+            return None;
+        }
+        let base = base as usize;
+        rx.push(
+            (0..chips)
+                .map(|j| {
+                    let idx = base + j * sps;
+                    let ph = step * (idx as f64 - s.origin as f64);
+                    mf[idx] * C32::new(ph.cos() as f32, ph.sin() as f32) * pilot_sign(j)
+                })
+                .collect(),
+        );
+    }
+    let mut scores: Vec<(f32, u32)> = codes
+        .iter()
+        .map(|&code| {
+            let scr = scramble(code, chips);
+            let score: f32 = rx
+                .iter()
+                .map(|z| {
+                    z.chunks(BLOCK)
+                        .zip(scr.chunks(BLOCK))
+                        .map(|(a, b)| a.iter().zip(b).map(|(x, c)| x * c.conj()).sum::<C32>().norm_sqr())
+                        .sum::<f32>()
+                })
+                .sum();
+            (score, code)
+        })
+        .collect();
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let second = scores.get(1).map_or(0.0, |x| x.0).max(1e-30);
+    Some((scores[0].1, scores[0].0 / second))
 }

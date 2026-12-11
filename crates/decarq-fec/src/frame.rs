@@ -3,13 +3,18 @@
 //!
 //! | Type | Coded information | Payload | Code |
 //! |---|---|---|---|
-//! | Tiny | 64 bits | 6 bytes | Polar, list decode |
-//! | Short | 256 bits | 30 bytes | Polar, list decode |
+//! | Tiny | 64 bits | 6 bytes | Polar, list of 8 |
+//! | Short | 256 bits | 29 bytes | Polar, list of 32 |
 //! | Long | 1024 bits | 124 bytes | LDPC, lifting size 64 |
 //! | Extra long | 4096 bits | 508 bytes | LDPC, lifting size 256 |
 //!
-//! A polar frame has a CRC-16, which the list decoder also uses. An LDPC frame
-//! has a CRC-32. The receiver accepts a frame only when the CRC is right.
+//! A tiny frame has a CRC-16 and a short frame a CRC-24; the list decoder also
+//! uses them. An LDPC frame has a CRC-32. The receiver accepts a frame only when
+//! the CRC is right.
+//!
+//! A list of L paths gives a wrong block L chances to pass the CRC. So the
+//! tiny frame uses a list of 8, and the short frame has 24 CRC bits for its
+//! list of 32.
 
 use crate::ldpc::{Algo, Ldpc};
 use crate::polar::Polar;
@@ -40,8 +45,16 @@ impl FrameType {
         matches!(self, FrameType::Tiny | FrameType::Short)
     }
 
+    pub fn crc_bits(self) -> usize {
+        match self {
+            FrameType::Tiny => 16,
+            FrameType::Short => 24,
+            _ => 32,
+        }
+    }
+
     pub fn payload_bytes(self) -> usize {
-        (self.k() - if self.is_polar() { 16 } else { 32 }) / 8
+        (self.k() - self.crc_bits()) / 8
     }
 
     pub fn name(self) -> &'static str {
@@ -65,8 +78,6 @@ pub struct Frame {
     code: Code,
 }
 
-/// Size of the list of the polar decoder.
-const LIST: usize = 32;
 const LDPC_ITERATIONS: usize = 50;
 
 impl Frame {
@@ -77,7 +88,7 @@ impl Frame {
             // Rank the positions near the working point: 1 dB above the Shannon
             // limit of the rate.
             let rate = ty.k() as f64 / n as f64;
-            Code::Polar(Polar::new(n, ty.k(), crate::design::limit(rate) + 10.0 * rate.log10() + 1.0))
+            Code::Polar(Polar::new(n, ty.k(), ty.crc_bits(), crate::design::limit(rate) + 10.0 * rate.log10() + 1.0))
         } else {
             Code::Ldpc(Ldpc::new(ty.k() / crate::ldpc::KB))
         };
@@ -119,7 +130,8 @@ impl Frame {
     /// same code bit are added by the caller.
     pub fn decode(&self, llr: &[f32]) -> Option<Vec<u8>> {
         match &self.code {
-            Code::Polar(p) => p.decode(llr, LIST).map(|bits| bytes_of(&bits)),
+            // A list of 8 for the CRC-16, of 32 for the CRC-24.
+            Code::Polar(p) => p.decode(llr, if p.crc == 16 { 8 } else { 32 }).map(|bits| bytes_of(&bits)),
             Code::Ldpc(l) => {
                 let bytes = bytes_of(&l.decode(llr, LDPC_ITERATIONS, Algo::SumProduct).0);
                 let (payload, crc) = bytes.split_at(self.ty.payload_bytes());

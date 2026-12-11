@@ -9,17 +9,19 @@
 //! - P. Trifonov, "Efficient design and decoding of polar codes", IEEE Trans.
 //!   Commun., Nov 2012: construction by Gaussian approximation.
 //!
-//! The last 16 information bits are a CRC-16. The decoder uses it to select the
-//! path, and the link uses it to accept the block.
+//! The last information bits are a CRC of 16 or 24 bits. The decoder uses it to
+//! select the path, and the link uses it to accept the block. A list of L paths
+//! gives L chances for a wrong block to pass, so a long list needs a long CRC.
 
-use crate::crc16_bits;
+use crate::{crc16_bits, crc24_bits};
 
-pub const CRC: usize = 16;
 
 /// A code of length `n` (a power of two) that carries `k` bits, the CRC included.
 pub struct Polar {
     pub n: usize,
     pub k: usize,
+    /// CRC bits: 16 or 24.
+    pub crc: usize,
     m: usize,
     /// True where a position carries a bit.
     info: Vec<bool>,
@@ -48,8 +50,8 @@ fn phi_inv(y: f64) -> f64 {
 
 impl Polar {
     /// `design_db` is the Es/N0 at which the positions are ranked.
-    pub fn new(n: usize, k: usize, design_db: f64) -> Polar {
-        assert!(n.is_power_of_two() && k > CRC && k <= n);
+    pub fn new(n: usize, k: usize, crc: usize, design_db: f64) -> Polar {
+        assert!(n.is_power_of_two() && k > crc && k <= n && (crc == 16 || crc == 24));
         let m = n.trailing_zeros() as usize;
         // Mean of the soft bit of each position, in decoding order.
         let mut z = vec![4.0 * 10f64.powf(design_db / 10.0)];
@@ -66,12 +68,16 @@ impl Polar {
         order.sort_by(|&a, &b| z[b].total_cmp(&z[a]));
         let mut info = vec![false; n];
         order[..k].iter().for_each(|&i| info[i] = true);
-        Polar { n, k, m, info }
+        Polar { n, k, crc, m, info }
     }
 
     /// Payload bits in a block (the CRC not counted).
     pub fn payload(&self) -> usize {
-        self.k - CRC
+        self.k - self.crc
+    }
+
+    fn crc_of(&self, payload: &[u8]) -> Vec<u8> {
+        if self.crc == 16 { crc16_bits(payload).to_vec() } else { crc24_bits(payload).to_vec() }
     }
 
     /// The polar transform in the order of the Tal-Vardy arrays: pairs of
@@ -92,7 +98,7 @@ impl Polar {
     pub fn encode(&self, payload: &[u8]) -> Vec<u8> {
         assert_eq!(payload.len(), self.payload());
         let mut data = payload.to_vec();
-        data.extend(crc16_bits(payload));
+        data.extend(self.crc_of(payload));
         let mut it = data.into_iter();
         let u: Vec<u8> = self.info.iter().map(|&i| if i { it.next().unwrap() } else { 0 }).collect();
         Self::transform(&u)
@@ -150,7 +156,7 @@ impl Polar {
         paths.iter().find_map(|path| {
             let data: Vec<u8> = (0..self.n).filter(|&i| self.info[i]).map(|i| path.u[i]).collect();
             let (payload, crc) = data.split_at(self.payload());
-            (crc16_bits(payload) == crc).then(|| payload.to_vec())
+            (self.crc_of(payload) == crc).then(|| payload.to_vec())
         })
     }
 }
@@ -229,7 +235,7 @@ mod tests {
 
     #[test]
     fn a_clean_block_decodes() {
-        let code = Polar::new(256, 128, -1.0);
+        let code = Polar::new(256, 128, 16, -1.0);
         let mut rng = Rng::new(5);
         let payload: Vec<u8> = (0..code.payload()).map(|_| rng.bit()).collect();
         let llr: Vec<f32> = code.encode(&payload).iter().map(|&b| if b == 0 { 4.0 } else { -4.0 }).collect();
@@ -240,7 +246,7 @@ mod tests {
     #[test]
     fn a_noisy_block_decodes_with_a_list() {
         // Rate 1/2 at Eb/N0 = 3 dB: well above the threshold of this length.
-        let code = Polar::new(512, 256, -1.0);
+        let code = Polar::new(512, 256, 24, -1.0);
         let sigma = (1.0 / (2.0 * 0.5 * 10f32.powf(0.3))).sqrt();
         let mut rng = Rng::new(9);
         let mut good = 0;

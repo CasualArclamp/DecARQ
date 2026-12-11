@@ -75,7 +75,7 @@ pub fn compare(max_k: usize, only_rate: Option<usize>) {
             let limit = bound::ebn0_db(n, k, TARGET);
             let max = if n <= 1024 { 3000 } else if n <= 4096 { 1500 } else { 400 };
 
-            let polar = Polar::new(n, k, limit + 10.0 * rate.log10() + 1.0);
+            let polar = Polar::new(n, k, 16, limit + 10.0 * rate.log10() + 1.0);
             let polar_trial = |list: usize| {
                 let polar = &polar;
                 move |seed: u64, sigma: f32| {
