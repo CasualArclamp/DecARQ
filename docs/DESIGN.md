@@ -674,6 +674,10 @@ What the figures show:
 - Fades at low SNR: a poll burst after a lost ACK, or a slower ladder step,
   can be cheaper than a data repeat. Not tried.
 - More frames in a burst at the top level, so the fixed parts cost less.
+- The rate control is slow from level 6 to level 7: on a steady path with
+  a rising SNR, level 7 started at 10 dB (its limit is 3 dB). The SNR from
+  the short preamble is the probable cause.
+- The link simulation has no frequency offset and no clock offset.
 - The connect and disconnect exchange with callsigns.
 - The turn flag, so data can go the other way.
 - A repeat of only the frames that failed.
