@@ -17,6 +17,10 @@ pub struct Setup<'a> {
     /// `Some(n)`: stay at level n. `None`: the receiver selects the level.
     pub level: Option<usize>,
     pub seed: u64,
+    /// The SNR goes from `snr_db` to `snr_db + ramp_db` through the run.
+    pub ramp_db: f32,
+    /// Keep what is on the air, for a recording.
+    pub record: bool,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +39,10 @@ pub struct Outcome {
     pub ack_not_decoded: usize,
     /// Data bursts at each level.
     pub at_level: [usize; LEVELS.len()],
+    /// With `record`: the two directions as a listener hears them, at 12 kHz
+    /// complex baseband, and the time, level and SNR of each data burst.
+    pub audio: Vec<C32>,
+    pub events: Vec<(f64, usize, f32)>,
 }
 
 impl Outcome {
@@ -69,8 +77,15 @@ pub fn run(setup: &Setup) -> Outcome {
     while (now as f64) < setup.seconds * FS {
         n += 1;
         out.at_level[sender.level] += 1;
+        let snr_db = setup.snr_db + setup.ramp_db * (now as f64 / (setup.seconds * FS)) as f32;
         let burst = sender.burst();
-        let rx = pass(&mut forward, &burst, setup.snr_db, setup.seed.wrapping_add(n * 2));
+        let rx = pass(&mut forward, &burst, snr_db, setup.seed.wrapping_add(n * 2));
+        let quiet = |count: usize| Noise::new(setup.seed.wrapping_add(n * 7919 + count as u64), power(&burst), snr_db).only(count);
+        if setup.record {
+            out.events.push((now as f64 / FS, sender.level, snr_db));
+            out.audio.extend_from_slice(&rx);
+            out.audio.extend(quiet(switch));
+        }
         back.skip(rx.len() + switch);
         forward.skip(switch);
         now += rx.len() + switch;
@@ -82,8 +97,12 @@ pub fn run(setup: &Setup) -> Outcome {
         if reply.is_none() {
             out.no_burst += 1;
         }
+        let mut heard = None;
         let ack = reply.and_then(|(a, fast)| {
-            let rxa = pass(&mut back, &a.burst(setup.profile, fast), setup.snr_db, setup.seed.wrapping_add(n * 2 + 1));
+            let rxa = pass(&mut back, &a.burst(setup.profile, fast), snr_db, setup.seed.wrapping_add(n * 2 + 1));
+            if setup.record {
+                heard = Some(rxa.clone());
+            }
             let mut found = false;
             let got = if fast == asked { Ack::receive(setup.profile, &rxa, fast, &mut found) } else { None };
             if got.is_none() {
@@ -91,6 +110,13 @@ pub fn run(setup: &Setup) -> Outcome {
             }
             got
         });
+        if setup.record {
+            match heard {
+                Some(rxa) => out.audio.extend(rxa),
+                None => out.audio.extend(quiet(slot)),
+            }
+            out.audio.extend(quiet(switch + 1));
+        }
         forward.skip(slot + switch);
         back.skip(switch);
         now += slot + switch;
@@ -116,16 +142,16 @@ mod tests {
     #[test]
     fn a_strong_steady_link_delivers_right_data_at_the_top_level() {
         let model = decarq_chan::model("awgn").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 12.0, seconds: 60.0, level: None, seed: 1 });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 22.0, seconds: 90.0, level: None, seed: 1, ramp_db: 0.0, record: false });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.at_level[LEVELS.len() - 1] > 3, "{o:?}");
-        assert!(o.throughput() > 200.0, "{o:?}");
+        assert!(o.throughput() > 3000.0, "{o:?}");
     }
 
     #[test]
     fn a_weak_link_still_delivers_right_data() {
         let model = decarq_chan::model("awgn").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -11.0, seconds: 90.0, level: None, seed: 2 });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -11.0, seconds: 90.0, level: None, seed: 2, ramp_db: 0.0, record: false });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.delivered_bytes > 0, "{o:?}");
     }
@@ -135,7 +161,7 @@ mod tests {
     #[test]
     fn level_changes_on_a_fading_link_lose_no_data() {
         let model = decarq_chan::model("mm").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -10.0, seconds: 400.0, level: None, seed: 1 });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -10.0, seconds: 400.0, level: None, seed: 1, ramp_db: 0.0, record: false });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.delivered_bytes > 300, "{o:?}");
     }

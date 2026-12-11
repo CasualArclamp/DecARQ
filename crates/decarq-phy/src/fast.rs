@@ -421,6 +421,11 @@ impl Wave {
         out
     }
 
+    /// Samples of an OFDM burst for `nbits` bits.
+    pub fn ofdm_len(&self, nbits: usize) -> usize {
+        ofdm_symbols(nbits.div_ceil(self.qam.bits())) * SYM
+    }
+
     /// The burst for `bits`. Filler points complete the last symbol or block.
     pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {
         match self.kind {
@@ -460,7 +465,9 @@ impl Wave {
     pub fn demodulate(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32) -> Vec<f32> {
         let mut out = Vec::with_capacity(nbits + 64);
         match self.kind {
-            Kind::Ofdm => self.ofdm_rx(rx, nbits, nvar, span_ms, &mut out),
+            Kind::Ofdm => {
+                self.ofdm_rx(rx, nbits, span_ms, &mut out);
+            }
             Kind::DftS => self.dfts_rx(rx, nbits, nvar, span_ms, &mut out),
             Kind::Single => self.single_rx(rx, nbits, nvar, span_ms, &mut out),
         }
@@ -468,15 +475,24 @@ impl Wave {
         out
     }
 
-    fn ofdm_rx(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32, out: &mut Vec<f32>) {
+    /// Soft bits of an OFDM burst and the SNR (noise in 2400 Hz) that its pilots
+    /// show. The known clip products are taken out of the noise, so the figure
+    /// is that of the channel. It is good to about 6 dB above the clip products.
+    pub fn ofdm_receive(&self, rx: &[C32], nbits: usize, span_ms: f32) -> (Vec<f32>, f32) {
+        let mut out = Vec::with_capacity(nbits + 64);
+        let snr_db = self.ofdm_rx(rx, nbits, span_ms, &mut out);
+        out.truncate(nbits);
+        (out, snr_db)
+    }
+
+    fn ofdm_rx(&self, rx: &[C32], nbits: usize, span_ms: f32, out: &mut Vec<f32>) -> f32 {
         let symbols = ofdm_symbols(nbits.div_ceil(self.qam.bits()));
         let pilots = ofdm_pilots();
         let ks = carriers(K_OFDM);
         let even: Vec<usize> = (0..K_OFDM).step_by(2).collect();
         let m = smoother(&ks, &even.iter().map(|&c| ks[c]).collect::<Vec<_>>(), span_ms);
         let y: Vec<Vec<C32>> = (0..symbols).map(|s| analyse(rx, s, K_OFDM)).collect();
-        let nv = K_OFDM as f32 * nvar / N as f32;
-        for s in 0..symbols {
+        let channel = |s: usize| -> Vec<C32> {
             // Each even carrier: its pilots before and after this symbol, with a
             // straight line between them.
             let raw: Vec<C32> = even
@@ -496,7 +512,27 @@ impl Wave {
                     }
                 })
                 .collect();
-            let h = apply(&m, &raw);
+            apply(&m, &raw)
+        };
+        let hs: Vec<Vec<C32>> = (0..symbols).map(channel).collect();
+        // The noise level, from the pilots: what the smooth channel does not
+        // explain. The fit removes a part of the noise: the mean of the diagonal
+        // of the fit matrix at the pilot carriers. The scale corrects that.
+        let kept = even.iter().enumerate().map(|(p, &c)| m[c][p].re).sum::<f32>() / even.len() as f32;
+        let (mut sum, mut count) = (0f32, 0usize);
+        for s in 0..symbols {
+            for c in (0..K_OFDM).filter(|&c| is_pilot(s, c)) {
+                sum += (y[s][c] - hs[s][c] * pilots[c]).norm_sqr();
+                count += 1;
+            }
+        }
+        let nv = sum / count as f32 / (1.0 - kept).max(0.1);
+        let signal = hs.iter().flatten().map(|v| v.norm_sqr()).sum::<f32>() / (symbols * K_OFDM) as f32;
+        let noise = (nv - self.distortion * signal).max(0.25 * nv);
+        // The carriers hold the noise of K * FS / N Hz (derived: 2391 Hz).
+        let snr_db = 10.0 * (signal / noise * (K_OFDM as f64 * FS / N as f64 / decarq_core::SNR_BW_HZ) as f32).log10();
+        for s in 0..symbols {
+            let h = &hs[s];
             // What the decisions leave: noise, estimate error and clip products.
             // The larger of this and the known noise goes into the soft bits.
             let data: Vec<usize> = (0..K_OFDM).filter(|&c| !is_pilot(s, c)).collect();
@@ -504,13 +540,15 @@ impl Wave {
             let gain = data.iter().map(|&c| h[c].norm_sqr()).sum::<f32>() / data.len() as f32;
             for &c in &data {
                 let g = h[c].norm_sqr().max(1e-12);
-                let known = nv / g + self.distortion;
+                // The pilots hold the clip products too.
+                let known = nv / g;
                 self.qam.llr(y[s][c] / h[c], known.max(left / g.max(gain * 0.05)), out);
             }
             if out.len() >= nbits {
                 break;
             }
         }
+        snr_db
     }
 
     fn dfts_rx(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32, out: &mut Vec<f32>) {

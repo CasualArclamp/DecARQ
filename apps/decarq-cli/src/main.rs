@@ -7,12 +7,14 @@ use decarq_phy::{pulse, select};
 
 mod fast;
 mod fec;
+mod wav;
 
 const USAGE: &str = "usage:
   decarq channels
   decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N]
   decarq levels
   decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
+               [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
   decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
@@ -122,12 +124,13 @@ fn main() {
             );
         }
         Some("levels") => {
-            println!("level  modulation  SF  frame        frames  rate  payload bit/s  select at dB");
+            println!("level  waveform    frame        frames  code bits  payload bit/s  select at dB");
             for (i, l) in decarq_link::LEVELS.iter().enumerate() {
-                println!(
-                    "{:5}  {:10}  {:2}  {:11}  {:6}  1/{}  {:13.0}  {:12.1}",
-                    i + 1, if l.qpsk { "QPSK" } else { "BPSK" }, l.sf, l.frame.name(), l.frames, l.inv, l.net_rate(profile), l.snr_db
-                );
+                let wave = match l.wave {
+                    decarq_link::Wave::Dsss { sf, qpsk } => format!("{} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
+                    decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
+                };
+                println!("{:5}  {wave:10}  {:11}  {:6}  {:9}  {:13.0}  {:12.1}", i + 1, l.frame.name(), l.frames, l.bits, l.net_rate(profile), l.snr_db);
             }
         }
         Some("arq") => {
@@ -135,16 +138,24 @@ fn main() {
             let level = args.get("--level").and_then(|v| v.parse::<usize>().ok()).map(|n| n - 1);
             let (to, step): (f32, f32) = (args.num("--to", snr), args.num("--step", 3.0));
             println!("{}, {} s for each line, level {}", model.name, args.num("--seconds", 300.0), level.map_or("by rate control".to_string(), |l| (l + 1).to_string()));
-            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  no burst  no ACK preamble  ACK not decoded  bursts at levels 1-6");
+            println!("SNR dB  bit/s  bursts  repeats  lost ACKs  not identified  wrong bytes  no burst  no ACK preamble  ACK not decoded  bursts at levels 1-10");
             let mut db = snr;
             while db <= to + 1e-3 {
                 let o = decarq_link::sim::run(&decarq_link::sim::Setup {
                     profile, model: &model, snr_db: db, seconds: args.num("--seconds", 300.0), level, seed: args.num("--seed", 1),
+                    ramp_db: args.num("--ramp", 0.0), record: args.get("--wav").is_some(),
                 });
                 println!(
                     "{db:6.1}  {:5.0}  {:6}  {:7}  {:9}  {:14}  {:11}  {:8}  {:15}  {:15}  {:?}",
                     o.throughput(), o.bursts, o.repeats, o.lost_acks, o.not_identified, o.wrong_bytes, o.no_burst, o.no_ack_preamble, o.ack_not_decoded, o.at_level
                 );
+                if let Some(path) = args.get("--wav") {
+                    for (t, level, snr) in &o.events {
+                        println!("  {t:6.1} s  level {:2}  SNR {snr:5.1} dB", level + 1);
+                    }
+                    wav::write(path, &o.audio).expect("cannot write the WAV file");
+                    println!("  wrote {path}: {:.0} s", o.audio.len() as f64 / 12_000.0);
+                }
                 db += step;
             }
         }

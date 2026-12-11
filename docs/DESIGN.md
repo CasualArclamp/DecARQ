@@ -481,39 +481,83 @@ thus runs on the DSSS levels at this time. Crate `decarq-link`.
 - With no ACK, the sender sends the next repeat. After three cycles with no
   ACK it goes one level down.
 
-### DSSS levels, profile 2400 (draft)
+### Levels, profile 2400 (draft)
 
-Command: `decarq levels`.
+Command: `decarq levels`. "Payload rate" is the rate while the data part
+of a burst is on the air.
 
-| Level | Modulation | SF | Frames in a burst | Code rate | Payload rate in the burst | Selected from |
-|---|---|---|---|---|---|---|
-| 1 | BPSK | 12 | 2 tiny | 1/4 | 31 bit/s | always |
-| 2 | BPSK | 6 | 1 short | 1/4 | 76 bit/s | -11.5 dB |
-| 3 | BPSK | 6 | 2 short | 1/2 | 151 bit/s | -8.5 dB |
-| 4 | BPSK | 2 | 1 long | 1/4 | 242 bit/s | -8.0 dB |
-| 5 | BPSK | 2 | 2 long | 1/2 | 484 bit/s | -5.0 dB |
-| 6 | QPSK | 2 | 1 extra long | 1/2 | 992 bit/s | -2.0 dB |
+| Level | Waveform | Frames in a burst | Code rate | Payload rate | Selected from |
+|---|---|---|---|---|---|
+| 1 | DSSS BPSK, SF 12 | 2 tiny | 1/4 | 31 bit/s | always |
+| 2 | DSSS BPSK, SF 6 | 1 short | 1/4 | 76 bit/s | -11.5 dB |
+| 3 | DSSS BPSK, SF 6 | 2 short | 1/2 | 151 bit/s | -8.5 dB |
+| 4 | DSSS BPSK, SF 2 | 1 long | 1/4 | 242 bit/s | -8.0 dB |
+| 5 | DSSS BPSK, SF 2 | 2 long | 1/2 | 484 bit/s | -5.0 dB |
+| 6 | DSSS QPSK, SF 2 | 1 extra long | 1/2 | 992 bit/s | -2.0 dB |
+| 7 | OFDM QPSK, clip 2 dB | 2 extra long | 1/2 | 1654 bit/s | 3.0 dB |
+| 8 | OFDM 16QAM, clip 2 dB | 4 extra long | 1/2 | 3308 bit/s | 9.0 dB |
+| 9 | OFDM 64QAM, clip 4 dB | 6 extra long | 1/2 | 4961 bit/s | 13.0 dB |
+| 10 | OFDM 64QAM, clip 5 dB | 8 extra long | 2/3 | 6615 bit/s | 16.5 dB |
+
+An OFDM burst is the short preamble, a pilot-only header of 512 chips
+(0.26 s) and about 4.9 s of OFDM symbols. The scrambling sequence of the
+header gives the level, the sequence number and the repeat number.
+
+The receiver of an OFDM burst is complete (no given values):
+
+- The sounding of the preamble gives the timing, the frequency offset and
+  the delay span. Only taps within 10 dB of the strongest one count: the
+  short preamble gives weak false taps.
+- The OFDM pilots give the noise level and the SNR for the rate control.
+  The known clip products are taken out of the noise.
+- Among the OFDM levels, the receiver asks for one level up at a time.
 
 ### Measured: throughput with rate control
 
-Command: `decarq arq --channel KEY --snr -16 --to 8 --step 3 --seconds 800`.
-The figure is payload bit/s with all overhead: preambles, ACK bursts and
-150 ms for each TX/RX switch. No run gave a wrong byte.
+Command: `decarq arq --channel KEY --snr -16 --to 29 --step 3 --seconds 600`.
+The figure is payload bit/s with all overhead: preambles, headers, ACK
+bursts and 150 ms for each TX/RX switch. No run gave a wrong byte. The SNR
+is at the mean power; the crest factor of a level is not in it.
 
 | SNR in 2400 Hz | AWGN | Mid-latitude quiet | Mid-latitude moderate | Mid-latitude disturbed |
 |---|---|---|---|---|
-| -16 dB | 7 | 2 | 1 | 0 |
-| -13 dB | 16 | 7 | 5 | 4 |
-| -10 dB | 36 | 14 | 19 | 13 |
-| -7 dB | 136 | 31 | 41 | 33 |
-| -4 dB | 271 | 68 | 99 | 114 |
-| -1 dB | 542 | 157 | 165 | 194 |
-| 2 dB | 692 | 271 | 341 | 366 |
-| 5 dB | 692 | 379 | 646 | 620 |
-| 8 dB | 692 | 554 | 617 | 644 |
+| -16 dB | 7 | 3 | 1 | 1 |
+| -13 dB | 17 | 7 | 5 | 4 |
+| -10 dB | 36 | 12 | 21 | 14 |
+| -7 dB | 134 | 29 | 48 | 39 |
+| -4 dB | 260 | 72 | 96 | 111 |
+| -1 dB | 472 | 138 | 169 | 209 |
+| 2 dB | 676 | 269 | 330 | 351 |
+| 5 dB | 1164 | 355 | 592 | 582 |
+| 8 dB | 1232 | 990 | 1147 | 1047 |
+| 11 dB | 2288 | 1381 | 1277 | 1040 |
+| 14 dB | 3411 | 2039 | 2075 | 1742 |
+| 17 dB | 4630 | 2572 | 2614 | 1999 |
+| 20 dB | 4657 | 3525 | 3382 | 2809 |
+| 23 dB | 4657 | 4160 | 4042 | 3255 |
+| 26 dB | 4657 | 4538 | 4042 | 3552 |
+| 29 dB | 4657 | 4538 | 4042 | 3984 |
+
+- The top is 4657 bit/s on AWGN from 20 dB, and 4000 to 4500 bit/s on the
+  fading channels from 23 to 29 dB.
+- The top level gives 6615 bit/s in the burst and 4657 bit/s in the link:
+  the fixed parts of a cycle take 30 %.
+- The 10 kbps target needs a higher top level (a higher code rate, a
+  longer symbol, 256QAM) and less cycle overhead. Both are open.
 
 History of the top figure on AWGN: 477 bit/s with the long preamble and a
-coded 2.6 s ACK, 685 bit/s with the short preamble and a coded fast ACK.
+coded 2.6 s ACK, 685 bit/s with the short preamble and a coded fast ACK,
+692 bit/s with the pilot ACK, all on the DSSS levels only.
+
+Faults found on the way to these figures:
+
+- The short preamble reads no SNR above about 10 dB. The link stayed at
+  level 7. The OFDM pilots now give the SNR.
+- On fading channels the short preamble gave a delay span that was too
+  long. The channel fit then used too many paths, the noise read low and
+  the link went to the top level at 5 to 8 dB.
+- The noise level from the short preamble made the 64QAM soft bits too
+  weak. The top level never decoded in one burst.
 
 ### Measured: three ACK designs on the fading channels
 
@@ -630,9 +674,9 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.1 | Repo, this document, channel model | Done |
 | M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
-| M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected. Not in the ladder or the ARQ yet. |
+| M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected, four OFDM levels in the ladder and the ARQ. |
 | M1.5 | MFSK levels | Open |
-| M1.6 | ARQ with incremental redundancy and rate control | Done on the DSSS levels, one direction. See the open list in section 6. |
+| M1.6 | ARQ with incremental redundancy and rate control | Done on ten levels, one direction. See the open list in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
 | M3 | GUI | Open |

@@ -1,8 +1,9 @@
-//! The ARQ link (DESIGN.md section 6), on the DSSS levels.
+//! The ARQ link (DESIGN.md section 6), on the DSSS and the OFDM levels.
 //!
 //! One cycle is one data burst and one ACK burst. A data burst holds some frames
-//! of one type. The scrambling sequence of the burst tells the receiver the
-//! level, the sequence number and the repeat number, so a burst has no header.
+//! of one type. A scrambling sequence tells the receiver the level, the sequence
+//! number and the repeat number. A DSSS burst has it on its pilot, so it has no
+//! header. An OFDM burst has a short pilot-only header after the preamble.
 //!
 //! The fixed parts of a cycle get shorter when the SNR permits it: the upper
 //! levels use a short preamble, and the sender asks for a fast ACK when the last
@@ -16,38 +17,64 @@ pub mod sim;
 use decarq_core::{C32, Profile, Rng};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{Dsss, detect, identify, tone};
+use decarq_phy::fast::{self, Qam};
 use decarq_phy::probe::{Preamble, Sounding, acquire};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Wave {
+    Dsss { sf: usize, qpsk: bool },
+    /// Clipped OFDM (`decarq_phy::fast`), with the clip level in dB.
+    Ofdm { qam: Qam, clip_db: f32 },
+}
 
 /// One step of the ladder.
 #[derive(Clone, Copy, Debug)]
 pub struct Level {
-    pub sf: usize,
-    pub qpsk: bool,
+    pub wave: Wave,
     pub frame: FrameType,
     /// Frames in a burst.
     pub frames: usize,
-    /// Code bits for each information bit in the first burst: 2 or 4.
-    pub inv: usize,
+    /// Code bits of one frame in one burst.
+    pub bits: usize,
     /// SNR in 2400 Hz at which the rate control selects the level (draft, set
-    /// from `decarq arq --level N` runs on white noise).
+    /// from `decarq arq --level N` and `decarq fast` runs on white noise).
     pub snr_db: f32,
 }
 
-/// The DSSS levels of the 2400 profile (draft).
-pub const LEVELS: [Level; 6] = [
-    Level { sf: 12, qpsk: false, frame: FrameType::Tiny, frames: 2, inv: 4, snr_db: -99.0 },
-    Level { sf: 6, qpsk: false, frame: FrameType::Short, frames: 1, inv: 4, snr_db: -11.5 },
-    Level { sf: 6, qpsk: false, frame: FrameType::Short, frames: 2, inv: 2, snr_db: -8.5 },
-    Level { sf: 2, qpsk: false, frame: FrameType::Long, frames: 1, inv: 4, snr_db: -8.0 },
-    Level { sf: 2, qpsk: false, frame: FrameType::Long, frames: 2, inv: 2, snr_db: -5.0 },
-    Level { sf: 2, qpsk: true, frame: FrameType::ExtraLong, frames: 1, inv: 2, snr_db: -2.0 },
+const fn dsss(sf: usize, qpsk: bool, frame: FrameType, frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Dsss { sf, qpsk }, frame, frames, bits, snr_db }
+}
+
+const fn ofdm(qam: Qam, clip_db: f32, frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Ofdm { qam, clip_db }, frame: FrameType::ExtraLong, frames, bits, snr_db }
+}
+
+/// The levels of the 2400 profile (draft): six DSSS levels, then four OFDM
+/// levels with the clip levels of DESIGN.md section 4.
+pub const LEVELS: [Level; 10] = [
+    dsss(12, false, FrameType::Tiny, 2, 256, -99.0),
+    dsss(6, false, FrameType::Short, 1, 1024, -11.5),
+    dsss(6, false, FrameType::Short, 2, 512, -8.5),
+    dsss(2, false, FrameType::Long, 1, 4096, -8.0),
+    dsss(2, false, FrameType::Long, 2, 2048, -5.0),
+    dsss(2, true, FrameType::ExtraLong, 1, 8192, -2.0),
+    ofdm(Qam::Qpsk, 2.0, 2, 8192, 3.0),
+    ofdm(Qam::Qam16, 2.0, 4, 8192, 9.0),
+    ofdm(Qam::Qam64, 4.0, 6, 8192, 13.0),
+    ofdm(Qam::Qam64, 5.0, 8, 6144, 16.5),
 ];
+
+/// The first OFDM level.
+const FIRST_OFDM: usize = 6;
+
+/// Chips of the pilot-only header of an OFDM burst (0.26 s).
+const HEADER_CHIPS: usize = 512;
 
 /// The first level with the short preamble (draft).
 const FIRST_SHORT: usize = 3;
 
-/// First scrambling sequence of the ACK bursts: 256 for each class.
-const ACK_CODE: u32 = 1024;
+/// First scrambling sequence of the ACK bursts: 1024 for each class.
+const ACK_CODE: u32 = 4096;
 
 /// The sender asks for the fast ACK when the last ACK came in at this SNR or
 /// more (draft).
@@ -56,20 +83,29 @@ const FAST_ACK_SNR_DB: f32 = 0.0;
 impl Level {
     /// Code bits of one frame in one burst.
     pub fn frame_bits(&self) -> usize {
-        self.frame.k() * self.inv
+        self.bits
     }
 
     pub fn burst_bits(&self) -> usize {
-        self.frames * self.frame_bits()
+        self.frames * self.bits
     }
 
-    /// Payload bits each second while a data burst is on the air (no preamble,
-    /// no ACK).
+    pub fn fast_wave(&self) -> Option<fast::Wave> {
+        match self.wave {
+            Wave::Ofdm { qam, clip_db } => Some(fast::Wave::new(fast::Kind::Ofdm, qam, Some(clip_db))),
+            Wave::Dsss { .. } => None,
+        }
+    }
+
+    /// Payload bits each second while the data part of a burst is on the air
+    /// (no preamble, no header, no ACK).
     pub fn net_rate(&self, profile: Profile) -> f64 {
-        let coded = profile.chip_rate() * if self.qpsk { 2.0 } else { 1.0 } / self.sf as f64;
-        coded * (self.frame.payload_bytes() * 8) as f64 / self.frame_bits() as f64
+        let seconds = match self.wave {
+            Wave::Dsss { sf, qpsk } => (self.burst_bits() * sf) as f64 / (profile.chip_rate() * if qpsk { 2.0 } else { 1.0 }),
+            Wave::Ofdm { .. } => self.fast_wave().unwrap().ofdm_len(self.burst_bits()) as f64 / decarq_core::FS,
+        };
+        (self.frames * self.frame.payload_bytes() * 8) as f64 / seconds
     }
-
 }
 
 fn preamble(profile: Profile, level: usize) -> Preamble {
@@ -77,14 +113,17 @@ fn preamble(profile: Profile, level: usize) -> Preamble {
 }
 
 fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
-    let l = &LEVELS[level];
-    Dsss { pre: preamble(profile, level), sf: l.sf, qpsk: l.qpsk, code }
+    let (sf, qpsk) = match LEVELS[level].wave {
+        Wave::Dsss { sf, qpsk } => (sf, qpsk),
+        Wave::Ofdm { .. } => (1, false),
+    };
+    Dsss { pre: preamble(profile, level), sf, qpsk, code }
 }
 
 /// Scrambling sequence number of a data burst: 1 bit for the ACK that the
-/// sender asks for, 3 bits level, 2 bits sequence number, 2 bits repeat number.
+/// sender asks for, 4 bits level, 2 bits sequence number, 2 bits repeat number.
 fn code_of(fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
-    u32::from(fast_ack) << 7 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
+    u32::from(fast_ack) << 8 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
 }
 
 /// A fixed shuffle of the code bits of a burst, so a fade hits all frames and
@@ -105,7 +144,7 @@ fn ring(rv: u8, count: usize, total: usize) -> impl Iterator<Item = usize> {
     (0..count).map(move |i| (start + i) % total)
 }
 
-/// What the ACK burst carries: 8 bits.
+/// What the ACK burst carries: 10 bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ack {
     /// Sequence number that the receiver waits for.
@@ -133,12 +172,12 @@ fn ack_preamble(profile: Profile, fast: bool) -> Preamble {
 }
 
 /// The ACK has no coded frame. It is a preamble and a pilot at full power, and
-/// the number of the scrambling sequence is the message: one of 256 for each
+/// the number of the scrambling sequence is the message: one of 1024 for each
 /// class. A fade or a fast channel hurts it less than a frame, because the
 /// receiver adds block powers and needs no channel estimate.
 impl Ack {
     fn code(&self, fast: bool) -> u32 {
-        ACK_CODE + (u32::from(fast) << 8 | u32::from(self.expect & 3) << 6 | u32::from(self.got_level & 7) << 3 | u32::from(self.level & 7))
+        ACK_CODE + (u32::from(fast) << 10 | u32::from(self.expect & 3) << 8 | u32::from(self.got_level & 15) << 4 | u32::from(self.level & 15))
     }
 
     pub fn burst(&self, profile: Profile, fast: bool) -> Vec<C32> {
@@ -151,10 +190,10 @@ impl Ack {
         let pre = ack_preamble(profile, fast);
         let (mf, s) = acquire(&pre, rx)?;
         *found = true;
-        let base = ACK_CODE + (u32::from(fast) << 8);
-        let codes: Vec<u32> = (base..base + 256).collect();
+        let base = ACK_CODE + (u32::from(fast) << 10);
+        let codes: Vec<u32> = (base..base + 1024).collect();
         let word = detect(&pre, &mf, &s, &codes, ack_chips(fast), ACK_P_FALSE)? - base;
-        Some((Ack { expect: (word >> 6 & 3) as u8, got_level: (word >> 3 & 7) as u8, level: (word & 7) as u8 }, s.snr_db))
+        Some((Ack { expect: (word >> 8 & 3) as u8, got_level: (word >> 4 & 15) as u8, level: (word & 15) as u8 }, s.snr_db))
     }
 }
 
@@ -233,7 +272,17 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        modem(self.profile, self.level, code_of(self.fast_ack, self.level, self.seq, self.rv)).modulate(&mixed)
+        let code = code_of(self.fast_ack, self.level, self.seq, self.rv);
+        match l.fast_wave() {
+            None => modem(self.profile, self.level, code).modulate(&mixed),
+            Some(wave) => {
+                // Preamble and header, then the OFDM symbols at the same mean power.
+                let mut tx = tone(&preamble(self.profile, self.level), code, HEADER_CHIPS);
+                let scale = 1.0 / (self.profile.sps() as f32).sqrt();
+                tx.extend(wave.modulate(&mixed).iter().map(|v| v * scale));
+                tx
+            }
+        }
     }
 
     /// The answer to the last burst with the SNR at which it came in, or `None`
@@ -278,6 +327,38 @@ impl Sender {
     }
 }
 
+/// The soft bits of the OFDM part of a burst. The sounding of the preamble gives
+/// the timing (the first path), the offset and the delay span. Also gives the
+/// SNR from the pilots.
+fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits: usize) -> Option<(Vec<f32>, f32)> {
+    let sps = pre.profile.sps();
+    // Sample 0 of the burst is `SPAN` chips before the peak of chip 0.
+    // The first path: the first tap within 10 dB of the strongest one. A weak
+    // tap can be a product of the short preamble.
+    let top = s.taps.iter().map(|t| t.power).fold(0.0, f32::max);
+    let strong = || s.taps.iter().filter(|t| t.power >= 0.1 * top).map(|t| t.delay);
+    let early = strong().min().unwrap_or(0).min(0) - 2;
+    // The delay span of the same taps, with a margin, inside the 4 ms guard.
+    let span_ms = ((strong().max().unwrap_or(0) - strong().min().unwrap_or(0)) as f32 / decarq_core::FS as f32 * 1e3 + 0.5).min(3.5);
+    let head = (pre.chip_count() + HEADER_CHIPS) * sps + 2 * decarq_phy::pulse::SPAN * sps;
+    let start = s.origin as isize - (decarq_phy::pulse::SPAN * sps) as isize + early + head as isize;
+    let len = wave.ofdm_len(nbits);
+    if start < 0 || start as usize + len > rx.len() {
+        return None;
+    }
+    let start = start as usize;
+    let step = -std::f64::consts::TAU * f64::from(s.carrier_hz) / decarq_core::FS;
+    let part: Vec<C32> = rx[start..start + len]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let ph = step * i as f64;
+            v * C32::new(ph.cos() as f32, ph.sin() as f32)
+        })
+        .collect();
+    Some(wave.ofdm_receive(&part, nbits, span_ms))
+}
+
 /// The receiving side.
 pub struct Receiver {
     profile: Profile,
@@ -293,6 +374,8 @@ pub struct Receiver {
     snr_db: f32,
     margin_db: f32,
     got_level: u8,
+    /// Level of the last burst that the receiver identified.
+    last_level: usize,
     pub delivered: Vec<u8>,
     pub not_identified: usize,
 }
@@ -309,6 +392,7 @@ impl Receiver {
             snr_db: f32::NAN,
             margin_db: 1.0,
             got_level: 0,
+            last_level: 0,
             delivered: Vec::new(),
             not_identified: 0,
         }
@@ -317,7 +401,11 @@ impl Receiver {
     /// The level for the next new data: the highest one that the SNR permits.
     fn want_level(&self) -> u8 {
         let snr = self.snr_db - self.margin_db;
-        LEVELS.iter().rposition(|l| l.snr_db <= snr).unwrap_or(0) as u8
+        let by_snr = LEVELS.iter().rposition(|l| l.snr_db <= snr).unwrap_or(0);
+        // Among the OFDM levels, go up one level at a time: the SNR figure of a
+        // burst with a hard clip does not reach far up.
+        let last = self.last_level;
+        (if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }) as u8
     }
 
     /// Handle what the receiver heard in the data slot. Gives the ACK to send and
@@ -335,15 +423,22 @@ impl Receiver {
             let Some((mf, s)) = acquire(&pre, rx) else { continue };
             heard = true;
             let levels = if short { FIRST_SHORT..LEVELS.len() } else { 0..FIRST_SHORT };
-            let codes: Vec<u32> = [0u32, 128].iter().flat_map(|f| levels.clone().flat_map(move |l| (0..16).map(move |x| f | (l as u32) << 4 | x))).collect();
-            let Some((code, ratio)) = identify(&pre, &mf, &s, &codes, 6000) else { continue };
-            // Draft limit: the pilot of the right sequence is this much stronger.
-            if ratio < 1.25 {
-                continue;
+            let codes_of = |ofdm: bool| -> Vec<u32> {
+                let set = levels.clone().filter(|&l| matches!(LEVELS[l].wave, Wave::Ofdm { .. }) == ofdm);
+                [0u32, 256].iter().flat_map(|f| set.clone().flat_map(move |l| (0..16).map(move |x| f | (l as u32) << 4 | x))).collect()
+            };
+            // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
+            // under the data, through the burst.
+            let header = codes_of(true);
+            let mut code = if header.is_empty() { None } else { detect(&pre, &mf, &s, &header, HEADER_CHIPS, 1e-4) };
+            if code.is_none() {
+                code = identify(&pre, &mf, &s, &codes_of(false), 6000).filter(|x| x.1 >= 1.25).map(|x| x.0);
             }
-            self.snr_db = if self.snr_db.is_nan() { s.snr_db } else { 0.7 * self.snr_db + 0.3 * s.snr_db };
-            fast = code & 128 != 0;
-            self.take(&mf, &s, code);
+            let Some(code) = code else { continue };
+            fast = code & 256 != 0;
+            // An OFDM burst gives a better SNR figure than its short preamble.
+            let snr = self.take(rx, &pre, &mf, &s, code).unwrap_or(s.snr_db);
+            self.snr_db = if self.snr_db.is_nan() { snr } else { 0.7 * self.snr_db + 0.3 * snr };
             taken = true;
             break;
         }
@@ -359,10 +454,12 @@ impl Receiver {
         Some((Ack { expect: self.expect, level: self.want_level(), got_level: self.got_level }, fast))
     }
 
-    fn take(&mut self, mf: &[C32], s: &Sounding, code: u32) {
-        let (level, seq, rv) = ((code >> 4 & 7) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
+    /// Takes a burst in. Gives the SNR from the pilots of an OFDM burst.
+    fn take(&mut self, rx: &[C32], pre: &Preamble, mf: &[C32], s: &Sounding, code: u32) -> Option<f32> {
+        let (level, seq, rv) = ((code >> 4 & 15) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
+        self.last_level = level.min(LEVELS.len() - 1);
         if seq != self.expect {
-            return; // a repeat of data that is already through: the ACK says so
+            return None; // a repeat of data that is already through: the ACK says so
         }
         let l = &LEVELS[level];
         let frame = Frame::new(l.frame, l.frame_bits());
@@ -373,9 +470,17 @@ impl Receiver {
             self.done = vec![None; l.frames];
             self.top_rv = 0;
         }
-        // The scrambling sequence of the burst has the ACK bit too.
-        let modem = modem(self.profile, level, code);
-        let Some(llr) = modem.demodulate(mf, s, l.burst_bits(), modem.pilot_window(s)) else { return };
+        let (llr, snr) = match l.fast_wave() {
+            None => {
+                // The scrambling sequence of the burst has the ACK bit too.
+                let modem = modem(self.profile, level, code);
+                (modem.demodulate(mf, s, l.burst_bits(), modem.pilot_window(s))?, None)
+            }
+            Some(wave) => {
+                let (llr, snr) = ofdm_part(&wave, rx, pre, s, l.burst_bits())?;
+                (llr, Some(snr))
+            }
+        };
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
         order.iter().zip(&llr).for_each(|(&i, &v)| plain[i] = v);
@@ -402,6 +507,7 @@ impl Receiver {
             self.got_level = level as u8;
             self.expect = (self.expect + 1) & 3;
         }
+        snr
     }
 }
 
