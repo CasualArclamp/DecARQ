@@ -4,6 +4,10 @@
 //! of one type. The scrambling sequence of the burst tells the receiver the
 //! level, the sequence number and the repeat number, so a burst has no header.
 //!
+//! The fixed parts of a cycle get shorter when the SNR permits it: the upper
+//! levels use a short preamble, and the sender asks for a fast ACK when the last
+//! ACK came in strong.
+//!
 //! A repeat sends the next code bits of the same frames. The receiver adds the
 //! soft bits of all bursts of a sequence number and decodes again.
 
@@ -39,8 +43,16 @@ pub const LEVELS: [Level; 6] = [
     Level { sf: 2, qpsk: true, frame: FrameType::ExtraLong, frames: 1, inv: 2, snr_db: -2.0 },
 ];
 
-/// Scrambling sequence of the ACK burst.
-const ACK_CODE: u32 = 127;
+/// The first level with the short preamble (draft).
+const FIRST_SHORT: usize = 3;
+
+/// Scrambling sequences of the two ACK bursts.
+const ACK_CODE: u32 = 250;
+const FAST_ACK_CODE: u32 = 251;
+
+/// The sender asks for the fast ACK when the last ACK came in at this SNR or
+/// more (draft: 7 dB above where the fast ACK decodes on a steady channel).
+const FAST_ACK_SNR_DB: f32 = 0.0;
 
 impl Level {
     /// Code bits of one frame in one burst.
@@ -59,14 +71,21 @@ impl Level {
         coded * (self.frame.payload_bytes() * 8) as f64 / self.frame_bits() as f64
     }
 
-    fn modem(&self, profile: Profile, code: u32) -> Dsss {
-        Dsss { pre: Preamble::connect(profile), sf: self.sf, qpsk: self.qpsk, code }
-    }
 }
 
-/// Scrambling sequence number of a data burst.
-fn code_of(level: usize, seq: u8, rv: u8) -> u32 {
-    (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
+fn preamble(profile: Profile, level: usize) -> Preamble {
+    if level >= FIRST_SHORT { Preamble::short(profile) } else { Preamble::connect(profile) }
+}
+
+fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
+    let l = &LEVELS[level];
+    Dsss { pre: preamble(profile, level), sf: l.sf, qpsk: l.qpsk, code }
+}
+
+/// Scrambling sequence number of a data burst: 1 bit for the ACK that the
+/// sender asks for, 3 bits level, 2 bits sequence number, 2 bits repeat number.
+fn code_of(fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
+    u32::from(fast_ack) << 7 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
 }
 
 /// A fixed shuffle of the code bits of a burst, so a fade hits all frames and
@@ -95,40 +114,63 @@ pub struct Ack {
     /// Level that the receiver wants for the next new data.
     pub level: u8,
     pub snr_db: i8,
+    /// How many bytes of the stream the receiver has, modulo 2^24. The sender
+    /// frames new data from this position, so the two sides cannot disagree
+    /// about what a sequence number held.
+    pub pos: u32,
 }
 
-fn ack_modem(profile: Profile) -> (Dsss, Frame) {
-    let l = &LEVELS[0];
-    (l.modem(profile, ACK_CODE), Frame::new(FrameType::Tiny, FrameType::Tiny.k() * 4))
+/// The ACK is one tiny frame at rate 1/4. The robust ACK has the long preamble
+/// and a spread factor of 12 (2.6 s); the fast ACK has the short preamble and a
+/// spread factor of 2 (0.7 s).
+fn ack_modem(profile: Profile, fast: bool) -> (Dsss, Frame) {
+    let modem = if fast {
+        Dsss { pre: Preamble::short(profile), sf: 2, qpsk: false, code: FAST_ACK_CODE }
+    } else {
+        Dsss { pre: Preamble::connect(profile), sf: 12, qpsk: false, code: ACK_CODE }
+    };
+    (modem, Frame::new(FrameType::Tiny, FrameType::Tiny.k() * 4))
 }
 
 impl Ack {
-    pub fn burst(&self, profile: Profile) -> Vec<C32> {
-        let (modem, frame) = ack_modem(profile);
-        modem.modulate(&frame.encode(&[self.expect, self.level, self.snr_db as u8, 0, 0, 0]))
+    pub fn burst(&self, profile: Profile, fast: bool) -> Vec<C32> {
+        let (modem, frame) = ack_modem(profile, fast);
+        let p = self.pos.to_be_bytes();
+        modem.modulate(&frame.encode(&[self.expect, self.level, self.snr_db as u8, p[1], p[2], p[3]]))
     }
 
-    pub fn receive(profile: Profile, rx: &[C32]) -> Option<Ack> {
-        let (modem, frame) = ack_modem(profile);
+    /// The ACK and the SNR at which it came in.
+    pub fn receive(profile: Profile, rx: &[C32], fast: bool) -> Option<(Ack, f32)> {
+        let (modem, frame) = ack_modem(profile, fast);
         let (mf, s) = acquire(&modem.pre, rx)?;
         let llr = modem.demodulate(&mf, &s, FrameType::Tiny.k() * 4, modem.pilot_window(&s))?;
         let p = frame.decode(&llr)?;
-        Some(Ack { expect: p[0], level: p[1], snr_db: p[2] as i8 })
+        Some((Ack { expect: p[0], level: p[1], snr_db: p[2] as i8, pos: u32::from_be_bytes([0, p[3], p[4], p[5]]) }, s.snr_db))
     }
 }
 
-/// The sending side: it has data without end (random bytes) and counts what the
-/// other side confirmed.
+/// Byte `i` of the test stream of a seed.
+pub fn stream_byte(seed: u64, i: usize) -> u8 {
+    let mut x = (seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_add(0x1234_5678_9ABC_DEF1);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (x >> 40) as u8
+}
+
+/// The sending side: it has a stream without end (test bytes) and counts what
+/// the other side confirmed.
 pub struct Sender {
     profile: Profile,
     pub level: usize,
     seq: u8,
     rv: u8,
     misses: u32,
-    rng: Rng,
+    /// The ACK class that the next burst asks for.
+    pub fast_ack: bool,
+    seed: u64,
     /// The whole code of each frame of the present sequence number.
     codes: Vec<Vec<u8>>,
-    pub payloads: Vec<Vec<u8>>,
+    /// Stream position that the receiver confirmed.
     pub delivered_bytes: usize,
     pub bursts: usize,
     pub repeats: usize,
@@ -143,9 +185,9 @@ impl Sender {
             seq: 0,
             rv: 0,
             misses: 0,
-            rng: Rng::new(seed),
+            fast_ack: false,
+            seed,
             codes: Vec::new(),
-            payloads: Vec::new(),
             delivered_bytes: 0,
             bursts: 0,
             repeats: 0,
@@ -159,10 +201,13 @@ impl Sender {
     fn load(&mut self) {
         let l = &LEVELS[self.level];
         let frame = Frame::new(l.frame, l.frame_bits());
-        self.payloads = (0..l.frames)
-            .map(|_| (0..l.frame.payload_bytes()).map(|_| (self.rng.next_u64() >> 30) as u8).collect())
+        let size = l.frame.payload_bytes();
+        self.codes = (0..l.frames)
+            .map(|f| {
+                let from = self.delivered_bytes + f * size;
+                frame.encode(&(from..from + size).map(|i| stream_byte(self.seed, i)).collect::<Vec<u8>>())
+            })
             .collect();
-        self.codes = self.payloads.iter().map(|p| frame.encode(p)).collect();
         self.rv = 0;
     }
 
@@ -179,14 +224,18 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        l.modem(self.profile, code_of(self.level, self.seq, self.rv)).modulate(&mixed)
+        modem(self.profile, self.level, code_of(self.fast_ack, self.level, self.seq, self.rv)).modulate(&mixed)
     }
 
-    /// The answer to the last burst, or `None` when no ACK came.
-    pub fn on_ack(&mut self, ack: Option<Ack>, fixed_level: bool) {
-        match ack {
+    /// The answer to the last burst with the SNR at which it came in, or `None`
+    /// when no ACK came.
+    pub fn on_ack(&mut self, ack: Option<(Ack, f32)>, fixed_level: bool) {
+        // A strong ACK: ask for the fast one. No ACK: back to the robust one.
+        self.fast_ack = ack.is_some_and(|(_, snr)| snr >= FAST_ACK_SNR_DB);
+        match ack.map(|a| a.0) {
             Some(a) if a.expect == (self.seq + 1) & 3 => {
-                self.delivered_bytes += self.payloads.iter().map(Vec::len).sum::<usize>();
+                // The position in the ACK, unwrapped from 24 bits.
+                self.delivered_bytes += (a.pos.wrapping_sub(self.delivered_bytes as u32) & 0x00FF_FFFF) as usize;
                 self.seq = a.expect;
                 self.misses = 0;
                 if !fixed_level {
@@ -233,7 +282,7 @@ pub struct Receiver {
     /// Smoothed SNR, and the margin that the frame results move.
     snr_db: f32,
     margin_db: f32,
-    pub delivered: Vec<Vec<u8>>,
+    pub delivered: Vec<u8>,
     pub not_identified: usize,
 }
 
@@ -259,25 +308,47 @@ impl Receiver {
         LEVELS.iter().rposition(|l| l.snr_db <= snr).unwrap_or(0) as u8
     }
 
-    /// Handle what the receiver heard in the data slot. Gives the ACK to send,
-    /// or `None` when it found no burst.
-    pub fn on_burst(&mut self, rx: &[C32]) -> Option<Ack> {
-        let pre = Preamble::connect(self.profile);
-        let (mf, s) = acquire(&pre, rx)?;
-        self.snr_db = if self.snr_db.is_nan() { s.snr_db } else { 0.7 * self.snr_db + 0.3 * s.snr_db };
-        self.take(&pre, &mf, &s);
-        Some(Ack { expect: self.expect, level: self.want_level(), snr_db: self.snr_db.clamp(-128.0, 127.0) as i8 })
+    /// Handle what the receiver heard in the data slot. Gives the ACK to send and
+    /// its class (true = fast), or `None` when it found no burst.
+    pub fn on_burst(&mut self, rx: &[C32]) -> Option<(Ack, bool)> {
+        // The receiver does not know which preamble the burst has. It tries the
+        // one of the level that it asked for first. A burst counts as found with
+        // the wrong preamble too; the scrambling sequence then does not show.
+        let want_short = usize::from(self.want_level()) >= FIRST_SHORT && !self.snr_db.is_nan();
+        let mut heard = false;
+        let mut fast = false;
+        let mut taken = false;
+        for short in [want_short, !want_short] {
+            let pre = if short { Preamble::short(self.profile) } else { Preamble::connect(self.profile) };
+            let Some((mf, s)) = acquire(&pre, rx) else { continue };
+            heard = true;
+            let levels = if short { FIRST_SHORT..LEVELS.len() } else { 0..FIRST_SHORT };
+            let codes: Vec<u32> = [0u32, 128].iter().flat_map(|f| levels.clone().flat_map(move |l| (0..16).map(move |x| f | (l as u32) << 4 | x))).collect();
+            let Some((code, ratio)) = identify(&pre, &mf, &s, &codes, 6000) else { continue };
+            // Draft limit: the pilot of the right sequence is this much stronger.
+            if ratio < 1.25 {
+                continue;
+            }
+            self.snr_db = if self.snr_db.is_nan() { s.snr_db } else { 0.7 * self.snr_db + 0.3 * s.snr_db };
+            fast = code & 128 != 0;
+            self.take(&mf, &s, code);
+            taken = true;
+            break;
+        }
+        if !heard {
+            return None;
+        }
+        if !taken {
+            self.not_identified += 1;
+        }
+        if self.snr_db.is_nan() {
+            return Some((Ack { expect: self.expect, level: 0, snr_db: -128, pos: self.delivered.len() as u32 & 0x00FF_FFFF }, false));
+        }
+        Some((Ack { expect: self.expect, level: self.want_level(), snr_db: self.snr_db.clamp(-128.0, 127.0) as i8, pos: self.delivered.len() as u32 & 0x00FF_FFFF }, fast))
     }
 
-    fn take(&mut self, pre: &Preamble, mf: &[C32], s: &Sounding) {
-        let codes: Vec<u32> = (0..LEVELS.len() as u32 * 16).collect();
-        let Some((code, ratio)) = identify(pre, mf, s, &codes, 6000) else { return };
-        // Draft limit: the pilot of the right sequence is this much stronger.
-        if ratio < 1.25 {
-            self.not_identified += 1;
-            return;
-        }
-        let (level, seq, rv) = ((code >> 4) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
+    fn take(&mut self, mf: &[C32], s: &Sounding, code: u32) {
+        let (level, seq, rv) = ((code >> 4 & 7) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
         if seq != self.expect {
             return; // a repeat of data that is already through: the ACK says so
         }
@@ -290,7 +361,8 @@ impl Receiver {
             self.done = vec![None; l.frames];
             self.top_rv = 0;
         }
-        let modem = l.modem(self.profile, code);
+        // The scrambling sequence of the burst has the ACK bit too.
+        let modem = modem(self.profile, level, code);
         let Some(llr) = modem.demodulate(mf, s, l.burst_bits(), modem.pilot_window(s)) else { return };
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
@@ -313,7 +385,7 @@ impl Receiver {
             self.margin_db = (self.margin_db + if all { -0.05 } else { 0.5 }).clamp(-2.0, 6.0);
         }
         if all {
-            self.delivered.extend(self.done.drain(..).flatten());
+            self.delivered.extend(self.done.drain(..).flatten().flatten());
             self.soft.clear();
             self.expect = (self.expect + 1) & 3;
         }

@@ -32,6 +32,12 @@ impl Preamble {
         Self { profile, plus: if profile == Profile::P500 { 8 } else { 24 } }
     }
 
+    /// The preamble of a burst inside a link, at a good SNR (draft): 4 periods
+    /// and the tail, 0.38 s in the 2400 profile.
+    pub fn short(profile: Profile) -> Self {
+        Self { profile, plus: 4 }
+    }
+
     /// Chips in one period.
     pub fn code_len(&self) -> usize {
         if self.profile == Profile::P500 { 31 } else { 63 }
@@ -257,7 +263,10 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     // periods with +1 neighbours on each side go into the measurement: there the
     // periodic autocorrelation of the code is ideal at all delays.
     let mut g: Vec<Vec<C32>> = Vec::with_capacity(w);
-    for (p, &sign) in signs.iter().enumerate().take(w.max(3) - 1).skip(1) {
+    // A short preamble has too few such periods: there all periods go in, and the
+    // sign changes of the tail put a floor about 20 dB under the paths.
+    let (from, to) = if w >= 8 { (1, w - 1) } else { (0, total) };
+    for (p, &sign) in signs.iter().enumerate().take(to).skip(from) {
         let r = rot(-TAU * fine * t_period * p as f64) * sign;
         let mut h: Vec<C32> = at(q + p as isize)?.iter().map(|v| v * r).collect();
         // Away from a path, an m-sequence gives the constant -(sum of the path

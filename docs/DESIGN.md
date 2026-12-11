@@ -354,17 +354,27 @@ thus runs on the DSSS levels at this time. Crate `decarq-link`.
 - One cycle is one data burst and one ACK burst. Data goes one way.
 - A data burst is a preamble and some frames of one type. A fixed shuffle
   mixes the code bits of the frames through the burst.
+- **Each burst starts with a known BPSK PN preamble**, at all levels. The
+  receiver correlates against it, so it is more robust than the slowest
+  data level. Levels 1 to 3 use the long one (1.0 s). Levels 4 to 6 use a
+  short one (4 periods and the tail, 0.38 s).
 - **A burst has no header.** The scrambling sequence of the burst is one of
-  96, and its number gives the level, the sequence number (2 bits) and the
-  repeat number (2 bits). The receiver tries the 96 sequences on the pilot;
+  192, and its number gives the ACK class that the sender asks for (1 bit),
+  the level, the sequence number (2 bits) and the repeat number (2 bits). The receiver tries the 96 sequences on the pilot;
   only the right one gives a pilot. This costs no air time.
 - A repeat sends the next code bits of the same frames, round a ring. For an
   LDPC frame that is new parity. For a polar frame it is the same bits again.
 - The receiver adds the soft bits of all bursts of one sequence number and
   decodes again. It gives the frames out when all of them have a right CRC.
-- The ACK is one tiny frame at the level 1 waveform. It carries the sequence
-  number that the receiver waits for, the level for the next new data, and
-  the SNR.
+- The ACK is one tiny frame. It carries the sequence number that the
+  receiver waits for, the level for the next new data, the SNR, and the
+  stream position (24 bits).
+- There are two ACK classes. The robust ACK has the long preamble and SF 12
+  (2.6 s). The fast ACK has the short preamble and SF 2 (0.7 s). The sender
+  asks for the fast ACK when the last ACK came in at 0 dB or more.
+- The sender frames new data from the stream position in the ACK. Without
+  it, a level change with data in flight lost data (found in the mm and md
+  runs at -10 dB).
 - The receiver selects the level from the smoothed SNR of the preambles. A
   margin moves up 0.5 dB when a first burst fails and down 0.05 dB when it
   is good.
@@ -392,17 +402,20 @@ The figure is payload bit/s with all overhead: preambles, ACK bursts and
 
 | SNR in 2400 Hz | AWGN | Mid-latitude quiet | Mid-latitude moderate | Mid-latitude disturbed |
 |---|---|---|---|---|
-| -16 dB | 4 | 2 | 0 | 0 |
-| -13 dB | 16 | 7 | 4 | 1 |
-| -10 dB | 32 | 15 | 13 | 14 |
-| -7 dB | 117 | 43 | 42 | 36 |
-| -4 dB | 233 | 76 | 102 | 109 |
-| -1 dB | 477 | 150 | 194 | 157 |
-| 2 dB | 477 | 252 | 390 | 324 |
-| 5 dB | 477 | 365 | 416 | 365 |
-| 8 dB | 477 | 406 | 447 | 396 |
+| -16 dB | 4 | 1 | 0 | 0 |
+| -13 dB | 14 | 7 | 4 | 2 |
+| -10 dB | 33 | 16 | 14 | 14 |
+| -7 dB | 126 | 44 | 43 | 34 |
+| -4 dB | 249 | 85 | 105 | 106 |
+| -1 dB | 485 | 160 | 219 | 176 |
+| 2 dB | 685 | 281 | 343 | 410 |
+| 5 dB | 685 | 475 | 565 | 652 |
+| 8 dB | 685 | 551 | 638 | 648 |
 
-### Measured: one level, AWGN
+Before the short preamble and the fast ACK, the top was 477 bit/s on AWGN
+and 396 to 447 bit/s on the fading channels at 8 dB.
+
+### Measured: one level, AWGN (before the overhead cut)
 
 Command: `decarq arq --channel awgn --snr -16 --to 5 --step 3 --seconds 120 --level N`.
 
@@ -417,9 +430,10 @@ Command: `decarq arq --channel awgn --snr -16 --to 5 --step 3 --seconds 120 --le
 
 What the figures show:
 
-- **The fixed overhead is too large.** A cycle at level 6 is 4.1 s of data
-  in about 8.4 s: the preamble is 1.0 s, the ACK burst is 2.6 s, and the
-  switches are 0.3 s. The link thus gives 477 bit/s from a 992 bit/s level.
+- **The fixed overhead was too large.** A cycle at level 6 was 4.1 s of data
+  in about 8.4 s. It is now about 5.9 s: preamble 0.38 s, fast ACK 0.7 s,
+  switches 0.3 s and 0.4 s of margins in the model. The link gives 685
+  bit/s from a 992 bit/s level.
 - **A high level with repeats is better than a low level.** At -13 dB,
   level 6 with repeats gives 32 bit/s and level 1 gives 13 bit/s. With
   incremental redundancy, the low levels are useful only where the preamble
@@ -432,8 +446,9 @@ What the figures show:
 
 ### Open
 
-- A short preamble for data and ACK bursts after the connect.
-- A short ACK at high SNR, and a more robust one for fading at low SNR.
+- A more robust ACK for fading at low SNR: below -7 dB most cycles still
+  fail on the ACK or the preamble.
+- More frames in a burst at the top level, so the fixed parts cost less.
 - The connect and disconnect exchange with callsigns.
 - The turn flag, so data can go the other way.
 - A repeat of only the frames that failed.

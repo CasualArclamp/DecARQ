@@ -57,32 +57,30 @@ pub fn run(setup: &Setup) -> Outcome {
     let mut sender = Sender::new(setup.profile, setup.level.unwrap_or(0), setup.seed);
     let mut receiver = Receiver::new(setup.profile);
     let mut out = Outcome::default();
-    let mut sent: Vec<Vec<u8>> = Vec::new();
-    let ack_len = Ack { expect: 0, level: 0, snr_db: 0 }.burst(setup.profile).len();
+    let ack_len = |fast| Ack { expect: 0, level: 0, snr_db: 0, pos: 0 }.burst(setup.profile, fast).len();
+    let ack_len = [ack_len(false), ack_len(true)];
     let mut now = 0usize;
     let mut n = 0u64;
     while (now as f64) < setup.seconds * FS {
         n += 1;
         out.at_level[sender.level] += 1;
-        let before = sender.delivered_bytes;
         let burst = sender.burst();
-        let payloads = sender.payloads.clone();
         let rx = pass(&mut forward, &burst, setup.snr_db, setup.seed.wrapping_add(n * 2));
         back.skip(rx.len() + switch);
         forward.skip(switch);
         now += rx.len() + switch;
         // The ACK slot.
-        let ack = receiver.on_burst(&rx).and_then(|a| {
-            let rxa = pass(&mut back, &a.burst(setup.profile), setup.snr_db, setup.seed.wrapping_add(n * 2 + 1));
-            Ack::receive(setup.profile, &rxa)
+        // The sender listens for the ACK class that it asked for, for that long.
+        let asked = sender.fast_ack;
+        let slot = ack_len[usize::from(asked)] + 2400;
+        let ack = receiver.on_burst(&rx).and_then(|(a, fast)| {
+            let rxa = pass(&mut back, &a.burst(setup.profile, fast), setup.snr_db, setup.seed.wrapping_add(n * 2 + 1));
+            if fast == asked { Ack::receive(setup.profile, &rxa, fast) } else { None }
         });
-        forward.skip(ack_len + 2400 + switch);
+        forward.skip(slot + switch);
         back.skip(switch);
-        now += ack_len + 2400 + switch;
+        now += slot + switch;
         sender.on_ack(ack, setup.level.is_some());
-        if sender.delivered_bytes > before {
-            sent.extend(payloads);
-        }
     }
     out.seconds = now as f64 / FS;
     out.delivered_bytes = sender.delivered_bytes;
@@ -90,14 +88,10 @@ pub fn run(setup: &Setup) -> Outcome {
     out.repeats = sender.repeats;
     out.lost_acks = sender.lost_acks;
     out.not_identified = receiver.not_identified;
-    // What the receiver gave out must be what the sender counted as through. The
-    // receiver can be one burst ahead at the end: its last ACK did not arrive.
-    out.wrong_bytes = sent
-        .iter()
-        .zip(&receiver.delivered)
-        .map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len()))
-        .sum::<usize>()
-        + sent.len().saturating_sub(receiver.delivered.len()) * 6;
+    // What the receiver gave out must be the stream, and it must have all that
+    // the sender counts as through.
+    out.wrong_bytes = receiver.delivered.iter().enumerate().filter(|&(i, &b)| b != crate::stream_byte(setup.seed, i)).count()
+        + sender.delivered_bytes.saturating_sub(receiver.delivered.len());
     out
 }
 
@@ -120,5 +114,15 @@ mod tests {
         let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -11.0, seconds: 90.0, level: None, seed: 2 });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.delivered_bytes > 0, "{o:?}");
+    }
+
+    /// The sender changes level with data in flight here. Before the ACK had a
+    /// stream position, this run gave 145 wrong bytes.
+    #[test]
+    fn level_changes_on_a_fading_link_lose_no_data() {
+        let model = decarq_chan::model("mm").unwrap();
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -10.0, seconds: 400.0, level: None, seed: 1 });
+        assert_eq!(o.wrong_bytes, 0);
+        assert!(o.delivered_bytes > 300, "{o:?}");
     }
 }
