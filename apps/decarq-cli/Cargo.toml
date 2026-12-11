@@ -15,3 +15,4 @@ path = "src/main.rs"
 decarq-core.workspace = true
 decarq-chan.workspace = true
 decarq-phy.workspace = true
+decarq-fec.workspace = true

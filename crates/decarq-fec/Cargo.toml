@@ -1,0 +1,11 @@
+[package]
+name = "decarq-fec"
+description = "DecARQ error correction candidates: polar with list decode, raptor-like QC-LDPC, and the finite-length bound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+decarq-core.workspace = true

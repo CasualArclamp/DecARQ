@@ -245,6 +245,47 @@ data bursts are long blocks. One code family for each is the expected result.
 Existing code: `decdsss-fec` has a QC-IRA LDPC with a min-sum decoder.
 `decsat-fec` has the DVB-S2 short codes with BCH.
 
+### Measured: first comparison
+
+Command: `decarq fec --max-k 4096`. The figure is the Eb/N0 in dB for a
+frame error rate of 1 %, on BPSK with white noise. The value in brackets is
+the distance to the bound. The bound is the normal approximation of
+Polyanskiy, Poor and Verdu; a code can be a little below it at short lengths.
+Each k includes a CRC-16.
+
+| Rate | k | n | Bound | Polar, list 8 | Polar, list 32 | LDPC, 50 iterations |
+|---|---|---|---|---|---|---|
+| 1/2 | 64 | 128 | 1.89 | 1.95 (+0.06) | 1.75 (-0.14) | 3.31 (+1.42) |
+| 1/2 | 128 | 256 | 1.47 | 1.79 (+0.32) | 1.48 (+0.00) | 2.84 (+1.37) |
+| 1/2 | 256 | 512 | 1.14 | 1.72 (+0.58) | 1.43 (+0.29) | 2.39 (+1.25) |
+| 1/2 | 512 | 1024 | 0.89 | 1.58 (+0.69) | 1.35 (+0.47) | 2.12 (+1.23) |
+| 1/2 | 1024 | 2048 | 0.69 | 1.47 (+0.77) | not run | 1.88 (+1.19) |
+| 1/2 | 4096 | 8192 | 0.45 | not run | not run | 1.75 (+1.30) |
+| 1/4 | 64 | 256 | 0.99 | 1.23 (+0.24) | 0.82 (-0.17) | 3.19 (+2.21) |
+| 1/4 | 128 | 512 | 0.52 | 1.07 (+0.55) | 0.72 (+0.20) | 2.77 (+2.24) |
+| 1/4 | 256 | 1024 | 0.17 | 1.00 (+0.83) | 0.71 (+0.54) | 2.17 (+2.00) |
+| 1/4 | 512 | 2048 | -0.09 | 0.79 (+0.88) | not run | 1.69 (+1.78) |
+| 1/4 | 1024 | 4096 | -0.29 | 0.76 (+1.05) | not run | 1.42 (+1.71) |
+| 1/4 | 4096 | 16384 | -0.53 | not run | not run | 1.25 (+1.78) |
+
+Results:
+
+- **Short blocks, k up to about 512: polar.** With a list of 32 it is at the
+  bound for k = 128 and 0.5 dB from it for k = 512. This is the code for the
+  ACK, the header and the bottom levels, where one burst holds few bits.
+- **The LDPC code is a first design and is not good.** It is 1.2 dB from the
+  bound at rate 1/2 and 1.7 dB to 2.2 dB at rate 1/4. The polar code is 0.4 dB
+  to 1.5 dB better at each length where the two were run.
+- The LDPC code is one mother code for the rates 4/5 to 1/5: a dense core and
+  less dense rows after it, with one zig-zag parity through all rows. The row
+  weights are the best of six patterns, not the result of a density
+  evolution search. That search is the next step for the long blocks.
+- At a low rate, the last parity bits of the LDPC code can stay wrong while
+  the information is right. The receiver thus accepts a block by its CRC.
+
+Not done: the turbo code as a reference, the incremental redundancy test,
+and the polar code for lengths that are not a power of two.
+
 ## 6. ARQ
 
 - One cycle is one data burst and one ACK burst.
@@ -299,7 +340,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 |---|---|---|
 | M1.1 | Repo, this document, channel model | Done |
 | M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
-| M1.3 | FEC candidates and the comparison | Open |
+| M1.3 | FEC candidates and the comparison | Polar and a first LDPC are measured. Open: LDPC search, turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Open |
 | M1.5 | MFSK levels | Open |
 | M1.6 | ARQ with incremental redundancy and rate control | Open |

@@ -5,9 +5,12 @@ use decarq_phy::dsss::{Dsss, PILOT};
 use decarq_phy::probe::{Preamble, Sounding, acquire};
 use decarq_phy::{pulse, select};
 
+mod fec;
+
 const USAGE: &str = "usage:
   decarq channels
   decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N]
+  decarq fec   [--max-k N] [--rate 2|4]
   decarq ber   --channel KEY --snr DB --sf N [--qpsk] [--bits N] [--profile P] [--offset HZ] [--runs N]";
 
 /// Options as `--name value` pairs; `--qpsk` has no value.
@@ -113,6 +116,7 @@ fn main() {
                 q_func((2.0 * ebn0).sqrt())
             );
         }
+        Some("fec") => fec::compare(args.num("--max-k", 1024), args.get("--rate").and_then(|r| r.parse().ok())),
         _ => eprintln!("{USAGE}"),
     }
 }
