@@ -279,6 +279,21 @@ impl Noise {
     }
 }
 
+/// One burst through a channel, for tests and measurements: silence of a random
+/// length, the burst, silence; fading from a random start; then noise.
+pub fn pass(burst: &[C32], model: &Model, snr_db: f32, offset_hz: f64, seed: u64) -> Vec<C32> {
+    let mut rng = Rng::new(seed);
+    let lead = 2000 + (rng.unit() * 3000.0) as usize;
+    let mut tx = vec![C32::ZERO; lead];
+    tx.extend_from_slice(burst);
+    tx.extend(std::iter::repeat_n(C32::ZERO, 3000));
+    let mut chan = Channel::new(model, seed).with_offset(offset_hz);
+    chan.skip((rng.unit() * 1e6) as usize);
+    let mut rx = chan.process(&tx);
+    Noise::new(seed, decarq_core::power(burst), snr_db).add(&mut rx);
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

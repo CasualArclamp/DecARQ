@@ -21,6 +21,7 @@ version = "0.0.1"
 dependencies = [
  "decarq-chan",
  "decarq-core",
+ "decarq-phy",
 ]
 
 [[package]]
@@ -28,6 +29,14 @@ name = "decarq-core"
 version = "0.0.1"
 dependencies = [
  "num-complex",
+]
+
+[[package]]
+name = "decarq-phy"
+version = "0.0.1"
+dependencies = [
+ "decarq-chan",
+ "decarq-core",
 ]
 
 [[package]]

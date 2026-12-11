@@ -13,7 +13,7 @@ Each number in this document has one of these labels:
 - **target**: a goal that the simulator must confirm.
 - **draft**: a first value that a measurement can change.
 
-No number here is measured yet.
+- **measured**: a result from the simulator, with the command that gives it.
 
 ## 1. Decisions
 
@@ -131,6 +131,52 @@ The values select these parameters:
 
 After the connect, the preamble of each burst gives the same values again.
 The receiver puts changes in the ACK.
+
+### The preamble (draft)
+
+A preamble is one m-sequence, sent some periods in sequence: 63 chips for the
+2400 and 2750 profiles, 31 chips for the 500 profile. The first periods have
+the sign +1. The last 8 periods have the signs `- + + + - - + +`, which mark
+the end. The connect preamble has 32 periods: 1.01 s in the 2400 profile.
+
+### Measured: the sounding
+
+Command: `decarq sound --channel KEY --snr DB --runs 30`, profile 2400.
+Each line is the mean of the bursts that the receiver found.
+
+| Channel (delay, spread) | SNR set | Found | SNR read | Delay span | Doppler spread |
+|---|---|---|---|---|---|
+| AWGN | 25 dB | 30 of 30 | 25.0 dB | 0.00 ms | 0.01 Hz |
+| AWGN, offset -81 Hz | -15 dB | 30 of 30 | -15.0 dB | 0.00 ms | 0.49 Hz |
+| Mid-latitude quiet (0.5 ms, 0.1 Hz) | 5 dB | 30 of 30 | 3.9 dB | 0.56 ms | 0.09 Hz |
+| Mid-latitude moderate (1 ms, 0.5 Hz) | 5 dB | 30 of 30 | 4.2 dB | 0.99 ms | 0.40 Hz |
+| Mid-latitude disturbed (2 ms, 1 Hz) | 5 dB | 30 of 30 | 4.3 dB | 2.00 ms | 0.85 Hz |
+| High-latitude moderate (3 ms, 10 Hz) | 5 dB | 30 of 30 | 3.7 dB | 3.00 ms | 8.80 Hz |
+| Mid-latitude moderate, offset 20 Hz | -12 dB | 25 of 30 | -12.7 dB | 0.45 ms | 0.51 Hz |
+
+- The offset error was less than 0.2 Hz in each line.
+- The SNR of a fading channel reads low because it is the SNR of one second,
+  and the mean of the dB values is below the dB value of the mean.
+- At -12 dB on two fading paths, the receiver did not find 5 of 30 bursts,
+  and it lost the weaker path. The connect preamble is too short for the
+  -15 dB target on a fading channel. This is open.
+- A Doppler spread above about 15 Hz reads as 15 Hz: the period rate is
+  31.7 Hz. That is sufficient to select the MFSK family.
+
+### Measured: DSSS without FEC
+
+Command: `decarq ber --channel awgn --snr DB --sf N [--qpsk]`.
+
+| SNR | Level | Coded Eb/N0 | Raw BER | Theory |
+|---|---|---|---|---|
+| -8 dB | SF 16, BPSK | 3.9 dB | 0.0151 | 0.0137 |
+| 3 dB | SF 2, QPSK | 2.8 dB | 0.0252 | 0.0252 |
+| -14 dB | SF 32, BPSK | 0.9 dB | 0.113 | 0.059 |
+
+The pilot takes 20 % of the power (draft). The crest factor of the burst is
+5.1 dB for BPSK and 6.1 dB for QPSK. At -14 dB the pilot filter is too
+short: the loss is about 1.5 dB. An iterative receiver, with the decoded
+bits as pilots, is the planned repair.
 
 ## 4. Level ladder
 
@@ -251,8 +297,8 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 
 | Step | Contents | State |
 |---|---|---|
-| M1.1 | Repo, this document, channel model | In work |
-| M1.2 | Probe and sounding, DSSS levels | Open |
+| M1.1 | Repo, this document, channel model | Done |
+| M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
 | M1.3 | FEC candidates and the comparison | Open |
 | M1.4 | The three fast candidates and the comparison | Open |
 | M1.5 | MFSK levels | Open |
@@ -271,3 +317,5 @@ Tests never key a transmitter. They use a fake rig and a null sink.
   WAV files. The method is not yet set.
 - The compression method for a stream is not yet selected.
 - The repo is private at this time. Rory decides when it becomes public.
+- The channel model has no sound-card clock offset. The DSSS receiver has no
+  chip-time loop. A 100 ppm offset moves the chips by 0.3 chip in 1.5 s.

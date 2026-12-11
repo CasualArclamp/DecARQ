@@ -1,0 +1,373 @@
+//! The preamble of a burst, and the sounding that the receiver gets from it
+//! (DESIGN.md section 3).
+//!
+//! A preamble is one m-sequence, sent some periods in sequence. The first periods
+//! all have the sign +1: there the periodic autocorrelation is ideal, so the
+//! channel impulse response is clean. The last 8 periods have the signs of
+//! [`TAIL`]: they mark the end of the preamble.
+
+use crate::codes::m_sequence;
+use crate::pulse;
+use decarq_core::{C32, FS, Profile, SNR_BW_HZ};
+use std::f64::consts::TAU;
+
+/// Signs of the last 8 periods. An exhaustive search found this as the pattern
+/// with the lowest off-peak correlation of the period-to-period sign changes
+/// (19 against a peak of 31 for 24 leading periods; 2 against 7 for the tail alone).
+pub const TAIL: [f32; 8] = [-1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0];
+
+/// Largest frequency offset that the search covers, Hz (DESIGN.md: ±100 Hz).
+pub const MAX_OFFSET_HZ: f64 = 100.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Preamble {
+    pub profile: Profile,
+    /// Periods with the sign +1 before the tail.
+    pub plus: usize,
+}
+
+impl Preamble {
+    /// The preamble of a connect burst (draft): about 1 s.
+    pub fn connect(profile: Profile) -> Self {
+        Self { profile, plus: if profile == Profile::P500 { 8 } else { 24 } }
+    }
+
+    /// Chips in one period.
+    pub fn code_len(&self) -> usize {
+        if self.profile == Profile::P500 { 31 } else { 63 }
+    }
+
+    pub fn periods(&self) -> usize {
+        self.plus + TAIL.len()
+    }
+
+    /// Samples in one period.
+    pub fn period(&self) -> usize {
+        self.code_len() * self.profile.sps()
+    }
+
+    pub fn chip_count(&self) -> usize {
+        self.periods() * self.code_len()
+    }
+
+    pub fn seconds(&self) -> f64 {
+        (self.periods() * self.period()) as f64 / FS
+    }
+
+    fn signs(&self) -> Vec<f32> {
+        let mut s = vec![1.0; self.plus];
+        s.extend(TAIL);
+        s
+    }
+
+    pub fn chips(&self) -> Vec<C32> {
+        let code = m_sequence(self.code_len());
+        self.signs().iter().flat_map(|&s| code.iter().map(move |&c| C32::new(c * s, 0.0))).collect()
+    }
+}
+
+/// One sample of the measured channel impulse response.
+#[derive(Clone, Copy, Debug)]
+pub struct Tap {
+    /// Delay in samples, from the strongest path of the search.
+    pub delay: isize,
+    /// Mean power, noise removed. A single steady path of amplitude 1 gives 1.
+    pub power: f32,
+}
+
+/// What the receiver learns from a preamble.
+#[derive(Clone, Debug)]
+pub struct Sounding {
+    /// Index in the matched-filter output of chip 0 of period 0, at delay 0.
+    pub origin: usize,
+    /// Offset that is still in the matched-filter output, Hz.
+    pub offset_hz: f32,
+    /// Offset of the received signal, Hz: what [`acquire`] removed plus `offset_hz`.
+    pub carrier_hz: f32,
+    /// SNR with the noise in 2400 Hz.
+    pub snr_db: f32,
+    /// First to last significant path, ms.
+    pub delay_span_ms: f32,
+    pub delay_rms_ms: f32,
+    /// Doppler spread, twice the standard deviation of the Doppler spectrum, Hz.
+    pub doppler_hz: f32,
+    /// Peak of the search over its mean: how sure the detection is.
+    pub quality: f32,
+    pub taps: Vec<Tap>,
+}
+
+impl Sounding {
+    /// Rake fingers: the strongest taps that are a chip or more apart.
+    pub fn fingers(&self, sps: usize, max: usize) -> Vec<isize> {
+        let mut taps = self.taps.clone();
+        taps.sort_by(|a, b| b.power.total_cmp(&a.power));
+        let mut out: Vec<isize> = Vec::new();
+        for t in taps {
+            if out.len() < max && out.iter().all(|&d| (d - t.delay).unsigned_abs() >= sps) {
+                out.push(t.delay);
+            }
+        }
+        out
+    }
+}
+
+fn rot(phase: f64) -> C32 {
+    C32::new(phase.cos() as f32, phase.sin() as f32)
+}
+
+/// Despread one period: the response at `delays` samples from `base`.
+fn despread(mf: &[C32], base: isize, sps: usize, code: &[C32], delays: std::ops::Range<isize>) -> Option<Vec<C32>> {
+    let last = base + delays.end - 1 + ((code.len() - 1) * sps) as isize;
+    if base + delays.start < 0 || last >= mf.len() as isize {
+        return None;
+    }
+    let inv = 1.0 / code.len() as f32;
+    Some(
+        delays
+            .map(|d| {
+                let s = (base + d) as usize;
+                code.iter().enumerate().map(|(k, &c)| mf[s + k * sps] * c).sum::<C32>() * inv
+            })
+            .collect(),
+    )
+}
+
+/// From received samples to the matched-filter output and the sounding.
+///
+/// A signal that is off frequency is also off the centre of the matched filter,
+/// which bends the pulse. So this works in two passes: find the offset, remove
+/// it from the received samples, then filter and measure again.
+pub fn acquire(pre: &Preamble, rx: &[C32]) -> Option<(Vec<C32>, Sounding)> {
+    let first = analyse(pre, &pulse::matched(pre.profile, rx), MAX_OFFSET_HZ)?;
+    let step = -TAU * f64::from(first.offset_hz) / FS;
+    let fixed: Vec<C32> = rx.iter().enumerate().map(|(i, v)| v * rot(step * i as f64)).collect();
+    let mf = pulse::matched(pre.profile, &fixed);
+    let mut s = analyse(pre, &mf, 0.0)?;
+    s.carrier_hz = first.offset_hz + s.offset_hz;
+    Some((mf, s))
+}
+
+/// Find a preamble in the matched-filter output and measure the channel. The
+/// search covers offsets up to `max_offset_hz` each side.
+pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Sounding> {
+    let sps = pre.profile.sps();
+    let l = pre.code_len();
+    let n = pre.period();
+    let total = pre.periods();
+    let w = pre.plus;
+    let t_period = n as f64 / FS;
+    let code = m_sequence(l);
+
+    // ---- 1. Coarse search over time and frequency, on the +1 periods.
+    // A block is one period long. A frequency error of a quarter turn in a
+    // period costs little, so the bins are 0.25 / T apart.
+    let step = 0.25 / t_period;
+    let nbins = (max_offset_hz / step).ceil() as i32;
+    let blocks = (mf.len() / n).checked_sub(1)?;
+    if blocks < w {
+        return None;
+    }
+    // (peak of the windowed sum, bin, first block, delay, mean of the sum over delays)
+    let mut best = (0f32, 0i32, 0usize, 0usize, 1f32);
+    for bin in -nbins..=nbins {
+        let f = f64::from(bin) * step;
+        let rc: Vec<C32> =
+            code.iter().enumerate().map(|(k, &c)| rot(-TAU * f * (k * sps) as f64 / FS) * c).collect();
+        let power: Vec<Vec<f32>> = (0..blocks)
+            .map(|b| {
+                despread(mf, (b * n) as isize, sps, &rc, 0..n as isize)
+                    .expect("block inside the signal")
+                    .iter()
+                    .map(|h| h.norm_sqr())
+                    .collect()
+            })
+            .collect();
+        let mut sum = vec![0f32; n];
+        for b in 0..blocks {
+            for (s, p) in sum.iter_mut().zip(&power[b]) {
+                *s += p;
+            }
+            if b >= w {
+                for (s, p) in sum.iter_mut().zip(&power[b - w]) {
+                    *s -= p;
+                }
+            }
+            if b + 1 >= w {
+                let (tau, &peak) = sum.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+                if peak > best.0 {
+                    best = (peak, bin, b + 1 - w, tau, sum.iter().sum::<f32>() / n as f32);
+                }
+            }
+        }
+    }
+    let (peak, bin, b0, tau, mean) = best;
+    let quality = peak / mean.max(1e-30);
+    // Noise alone gives a sum of `w` exponential values. The limit keeps the false
+    // alarms of a search over about 10^6 cells low (derived from the gamma tail).
+    if quality < 1.0 + 6.4 / (w as f32).sqrt() {
+        return None;
+    }
+    let coarse = f64::from(bin) * step;
+
+    // ---- 2. Responses on the period grid of the peak, some periods each side.
+    let a = (b0 * n + tau) as isize;
+    let lo = -(n as isize) / 4;
+    let delays = lo..lo + n as isize;
+    let rc: Vec<C32> =
+        code.iter().enumerate().map(|(k, &c)| rot(-TAU * coarse * (k * sps) as f64 / FS) * c).collect();
+    // The search window fits anywhere in the preamble (a period of the tail has
+    // the same power), so the true start can be up to a tail length earlier.
+    const SLACK: isize = TAIL.len() as isize + 2;
+    let grid: Vec<Option<Vec<C32>>> = (-SLACK..total as isize + SLACK)
+        .map(|p| {
+            despread(mf, a + p * n as isize, sps, &rc, delays.clone())
+                .map(|h| h.iter().map(|v| v * rot(-TAU * coarse * t_period * p as f64)).collect())
+        })
+        .collect();
+    let at = |p: isize| grid.get((p + SLACK) as usize).and_then(|g| g.as_ref());
+
+    // ---- 3. Where the tail is: the sign changes from period to period.
+    let mut pdp0 = vec![0f32; n];
+    for p in 0..w as isize {
+        for (s, h) in pdp0.iter_mut().zip(at(p)?) {
+            *s += h.norm_sqr();
+        }
+    }
+    let floor0 = median(&pdp0);
+    let top0 = pdp0.iter().cloned().fold(0f32, f32::max);
+    let strong: Vec<usize> = (0..n).filter(|&i| pdp0[i] - floor0 > 0.5 * (top0 - floor0)).collect();
+    let diff = |p: isize| -> C32 {
+        match (at(p), at(p - 1)) {
+            (Some(x), Some(y)) => strong.iter().map(|&i| x[i] * y[i].conj()).sum(),
+            _ => C32::ZERO,
+        }
+    };
+    let signs = pre.signs();
+    let mut best_q = (0f32, 0isize, C32::ZERO);
+    for q in -SLACK + 1..2 {
+        let m: C32 = (1..total).map(|i| diff(q + i as isize) * (signs[i] * signs[i - 1])).sum();
+        if m.norm() > best_q.0 {
+            best_q = (m.norm(), q, m);
+        }
+    }
+    let (_, q, m) = best_q;
+    let fine = f64::from(m.arg()) / (TAU * t_period);
+
+    // ---- 4. The final responses: signs and the fine offset removed. Only the
+    // periods with +1 neighbours on each side go into the measurement: there the
+    // periodic autocorrelation of the code is ideal at all delays.
+    let mut g: Vec<Vec<C32>> = Vec::with_capacity(w);
+    for (p, &sign) in signs.iter().enumerate().take(w.max(3) - 1).skip(1) {
+        let r = rot(-TAU * fine * t_period * p as f64) * sign;
+        let mut h: Vec<C32> = at(q + p as isize)?.iter().map(|v| v * r).collect();
+        // Away from a path, an m-sequence gives the constant -(sum of the path
+        // gains) / l. Take that off (the median is not moved by the few peaks), or
+        // it sets a floor under the noise measurement at high SNR.
+        let re = median(&h.iter().map(|v| v.re).collect::<Vec<_>>());
+        let im = median(&h.iter().map(|v| v.im).collect::<Vec<_>>());
+        h.iter_mut().for_each(|v| *v -= C32::new(re, im));
+        g.push(h);
+    }
+    let used = g.len();
+    let mut pdp: Vec<f32> = (0..n).map(|i| g.iter().map(|h| h[i].norm_sqr()).sum::<f32>() / used as f32).collect();
+    let v = median(&pdp);
+    let top = pdp.iter().cloned().fold(0f32, f32::max) - v;
+    let limit = (5.0 * v / (used as f32).sqrt()).max(0.03 * top);
+
+    // ---- 5. Paths. Take the strongest sample, remove the pulse lobe of that path
+    // from the profile, and do it again (the CLEAN method of radio astronomy,
+    // on powers: the paths fade independently).
+    let lobe = pulse::lobe(pre.profile);
+    let half = (lobe.len() / 2) as isize;
+    let mut taps: Vec<Tap> = Vec::new();
+    for _ in 0..32 {
+        let (i, &pk) = pdp.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let power = pk - v;
+        if power <= limit {
+            break;
+        }
+        for (j, x) in lobe.iter().enumerate() {
+            let k = i as isize + j as isize - half;
+            if (0..n as isize).contains(&k) {
+                pdp[k as usize] -= power * x * x;
+            }
+        }
+        // A path between two samples leaves a rest next to its peak: add that to
+        // the path, do not count it as a new one.
+        let delay = i as isize + lo;
+        match taps.iter_mut().find(|t| (t.delay - delay).unsigned_abs() * 2 <= sps) {
+            Some(t) => t.power += power,
+            None => taps.push(Tap { delay, power }),
+        }
+    }
+    if taps.is_empty() {
+        return None;
+    }
+    let sum_sig: f32 = taps.iter().map(|t| t.power).sum();
+
+    // ---- 6. SNR. A path of amplitude `a` has the power a^2 here and a^2 / sps in
+    // the signal. The noise of one response sample is v = sigma^2 / l.
+    // So Ps / N0 = sum_sig * chip rate / (l * v).
+    let ps_n0 = f64::from(sum_sig) * pre.profile.chip_rate() / (l as f64 * f64::from(v));
+    let snr_db = (10.0 * (ps_n0 / SNR_BW_HZ).log10()) as f32;
+
+    // ---- 7. Delay spread.
+    let ms = 1000.0 / FS as f32;
+    let first = taps.iter().map(|t| t.delay).min().unwrap();
+    let last = taps.iter().map(|t| t.delay).max().unwrap();
+    let delay_span_ms = (last - first) as f32 * ms;
+    let mean_d = taps.iter().map(|t| t.delay as f32 * t.power).sum::<f32>() / sum_sig;
+    let delay_rms_ms = (taps.iter().map(|t| (t.delay as f32 - mean_d).powi(2) * t.power).sum::<f32>() / sum_sig).sqrt() * ms;
+
+    // ---- 8. Doppler spread, from how far the responses stay alike. For a Gaussian
+    // Doppler spectrum of standard deviation s, the correlation at lag t is
+    // exp(-2 pi^2 s^2 t^2).
+    let mut doppler_hz = 0.0;
+    for lag in [1usize, 2, 4, 8] {
+        if lag * 2 > used {
+            break;
+        }
+        let num: f32 = taps
+            .iter()
+            .map(|t| {
+                let i = (t.delay - lo) as usize;
+                (lag..used).map(|p| g[p][i] * g[p - lag][i].conj()).sum::<C32>().norm()
+            })
+            .sum::<f32>()
+            / (used - lag) as f32;
+        // The peak sample of a path holds the path power and the noise v.
+        let den: f32 = taps.iter().map(|t| pdp_at_peak(t, &g, lo) - v).sum();
+        let rho = (num / den.max(1e-30)).clamp(1e-3, 1.0);
+        let sigma = (-f64::from(rho).ln()).sqrt() / (2f64.sqrt() * std::f64::consts::PI * lag as f64 * t_period);
+        // A long lag reads a small spread better: use the longest lag at which
+        // the responses are still half alike.
+        if rho < 0.5 && lag > 1 {
+            break;
+        }
+        doppler_hz = (2.0 * sigma) as f32;
+    }
+
+    Some(Sounding {
+        origin: usize::try_from(a + q * n as isize).ok()?,
+        offset_hz: (coarse + fine) as f32,
+        carrier_hz: (coarse + fine) as f32,
+        snr_db,
+        delay_span_ms,
+        delay_rms_ms,
+        doppler_hz,
+        quality,
+        taps,
+    })
+}
+
+/// Mean power of the responses at the peak sample of a path, noise included.
+fn pdp_at_peak(t: &Tap, g: &[Vec<C32>], lo: isize) -> f32 {
+    let i = (t.delay - lo) as usize;
+    g.iter().map(|h| h[i].norm_sqr()).sum::<f32>() / g.len() as f32
+}
+
+fn median(x: &[f32]) -> f32 {
+    let mut s = x.to_vec();
+    s.sort_by(f32::total_cmp);
+    s[s.len() / 2]
+}

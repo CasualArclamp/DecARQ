@@ -123,7 +123,7 @@ pub fn bits_of(bytes: &[u8]) -> Vec<u8> {
 
 /// The reverse of [`bits_of`]. A last part of fewer than 8 bits is dropped.
 pub fn bytes_of(bits: &[u8]) -> Vec<u8> {
-    bits.chunks_exact(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | (b & 1))).collect()
+    bits.as_chunks::<8>().0.iter().map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | (b & 1))).collect()
 }
 
 #[cfg(test)]

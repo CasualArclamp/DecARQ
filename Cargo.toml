@@ -11,13 +11,9 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 num-complex = "0.4.6"
-rustfft = "6.4"
-anyhow = "1"
 decarq-core = { path = "crates/decarq-core" }
 decarq-chan = { path = "crates/decarq-chan" }
-
-
-
+decarq-phy = { path = "crates/decarq-phy" }
 
 # DSP is unusably slow unoptimised (same tradeoff as DecDSSS).
 [profile.dev]
