@@ -1,0 +1,273 @@
+# DecARQ design
+
+DecARQ is an open ARQ modem for HF SSB radios. The aim is a better link than
+VARA HF: a lower SNR limit, a higher top rate, and a public specification.
+
+This document holds the agreed scope, the draft air interface and the plan.
+Change it when a decision changes.
+
+Each number in this document has one of these labels:
+
+- **decided**: Rory selected it in the question round of 2026-12-11.
+- **derived**: the arithmetic is shown.
+- **target**: a goal that the simulator must confirm.
+- **draft**: a first value that a measurement can change.
+
+No number here is measured yet.
+
+## 1. Decisions
+
+Rory answered 50 questions on 2026-12-11. These are the results.
+
+### Scope
+
+| Item | Decision |
+|---|---|
+| Name | DecARQ (work name) |
+| Home | New repo. DecDSSS and DecHAMDRM code comes in as git dependencies or credited copies. |
+| Licence | GPL-3.0-or-later. The specification is public from day one. |
+| Primary use | A reliable byte stream. Mail, files and chat are applications above it. |
+| VARA on-air compatibility | No. |
+| Host interfaces | Our own TCP API, and KISS. |
+| Broadcast with no ARQ | Yes, in the first version. |
+| First milestone | Loopback through the QSB channel model, with curves. |
+| FM and VHF | Later. Keep the protocol layer independent of the waveform. |
+| Encryption | No. Authentication only: a station can prove its callsign. |
+| Compression | Optional, negotiated at connect. |
+
+### Channel
+
+| Item | Decision |
+|---|---|
+| Bandwidths | 500 Hz, 2400 Hz and 2750 Hz |
+| Audio centre | 1500 Hz, fixed |
+| Sample rates | 48 kHz at the sound card, 12 kHz internal |
+| Delay spread | Guard of 4 ms or 8 ms. The sounding selects it. |
+| Doppler spread | No fixed limit. The sounding selects the waveform parameters. |
+| Frequency offset at connect | ±100 Hz |
+| Lowest SNR for a connection | -15 dB in 2.4 kHz (target) |
+| Top rate in 2400 Hz | 10 kbps at 30 dB (target) |
+| Pass criteria | AWGN, ITU-R F.1487 mid-latitude, high-latitude flutter, real recordings |
+
+### Waveforms
+
+| Item | Decision |
+|---|---|
+| Bottom levels | DSSS |
+| Flutter levels | Noncoherent MFSK, two or three levels |
+| Fast levels | Build plain OFDM, DFT-spread OFDM and single carrier in the simulator. Select from the curves. |
+| Top constellation | 64QAM first. 256QAM when measurements support it. |
+| OFDM symbol length | The sounding selects one of two or three lengths. |
+| Pilots | A new design. The sounding selects the density. The receiver does iterative estimation. |
+| Crest factor | A different clip level for each level |
+| Occupancy | Each level fills the full bandwidth. |
+| Ladder | About 16 levels, MFSK levels extra |
+
+### FEC and ARQ
+
+| Item | Decision |
+|---|---|
+| Code | The best code possible. Measure LDPC, polar with CRC-aided list decode, and turbo at each block length. Use the best one for each length. |
+| Repeats | Incremental redundancy with soft combining, in the first version |
+| ARQ cycle | The sounding selects the length. |
+| ACK | One robust DSSS burst at all levels. It carries the SNR and the next level. |
+| Rate control | The receiver selects the level. |
+| Asymmetry | The two directions can use different levels. |
+| Turnaround | Automatic. The side with no data gives the turn. |
+| Sounding | At connect, then each burst preamble updates the measurement. |
+| Probe signal | A DSSS PN sequence. The connect burst is the probe. |
+
+### Station
+
+| Item | Decision |
+|---|---|
+| Callsigns | In clear in the connect and disconnect bursts, and each 10 minutes |
+| Busy detector | On by default. The user can override it. |
+| Functions | Beacon and CQ frame. Digipeater, only when the operator sets it up. Unattended gateway. Mail gateway. |
+| PTT | Hamlib rigctld and a serial line (CAT, RTS or DTR) |
+| TX/RX switch time | Measured at connect. The default is 150 ms. |
+| Software | Rust: a core, a headless CLI, and an egui GUI |
+| CPU | PC first. Keep a Raspberry Pi 4 possible. |
+| VARA comparison | Two licensed VARA instances through the same QSB channels |
+| On-air tests | The simulator, then one-way tests through public KiwiSDRs. Rory keys the transmitter. |
+
+## 2. Signal profiles
+
+All profiles use a 12 kHz complex baseband, centred on 1500 Hz audio.
+
+| Profile | Chip rate | Samples for each chip | Roll-off | Occupied width |
+|---|---|---|---|---|
+| 500 | 400 chip/s | 30 | 0.25 | 400 × 1.25 = 500 Hz (derived) |
+| 2400 | 2000 chip/s | 6 | 0.20 | 2000 × 1.20 = 2400 Hz (derived) |
+| 2750 | 2400 chip/s | 5 | 0.146 | 2400 × 1.146 = 2750 Hz (derived) |
+
+The chip rates divide 12 000 exactly. Thus the modem needs no fractional
+resampler inside the profile.
+
+## 3. Sounding
+
+The connect burst is a DSSS PN sequence, sent some periods in sequence. The
+answer burst is the same type. Each station thus measures its own receive
+channel.
+
+The sounding gives these values:
+
+- the channel impulse response, and from it the delay spread;
+- the change of the response from period to period, and from it the Doppler spread;
+- the SNR in the profile bandwidth;
+- the frequency offset;
+- the TX/RX switch time of the two radios, from the answer delay.
+
+The values select these parameters:
+
+| Parameter | Choices (draft) | Rule (draft) |
+|---|---|---|
+| Guard | 4 ms, 8 ms | 8 ms when the delay spread is more than 3 ms |
+| OFDM symbol | 10.7 ms, 21.3 ms, 42.7 ms | The longest symbol for which the channel is stable in one symbol |
+| Pilot density | 3 steps | From the Doppler spread and the delay spread |
+| Waveform family | Coherent, MFSK | MFSK when the Doppler spread is too large for the shortest symbol |
+| ARQ cycle | 1 s to 8 s | Short for fast channels and high SNR, long for low SNR |
+| First level | 1 to 16 | From the SNR, with a margin |
+
+After the connect, the preamble of each burst gives the same values again.
+The receiver puts changes in the ACK.
+
+## 4. Level ladder
+
+### Range of the ladder
+
+The bottom level must work at -15 dB SNR in 2400 Hz.
+
+- C/N0 = -15 dB + 10 log(2400) = 18.8 dB-Hz (derived).
+- A low-rate code with BPSK needs about 2.5 dB Eb/N0, losses included (draft).
+- Bit rate = 18.8 - 2.5 = 16.3 dB-Hz = about 43 bit/s (derived).
+
+The top level must give 10 kbps. The ratio is 10 000 / 43 = about 230, and
+the SNR range is 45 dB. Sixteen levels then give steps of 3 dB (derived).
+An earlier chat message said 1.5 dB. That figure was for about 32 levels.
+Incremental redundancy fills the 3 dB gaps.
+
+### Draft ladder, profile 2400
+
+| Levels | Waveform | Modulation | Net rate |
+|---|---|---|---|
+| 1 to 5 | DSSS | BPSK then QPSK, spread factor 32 down to 2 | 40 to 700 bit/s |
+| 6 to 9 | Fast candidate | QPSK | 900 to 2800 bit/s |
+| 10 to 12 | Fast candidate | 16QAM | 3500 to 6000 bit/s |
+| 13 to 16 | Fast candidate | 64QAM | 7000 to 10 400 bit/s |
+| F1 to F3 | MFSK | 16 or 32 tones, noncoherent | 50 to 400 bit/s |
+
+All rates are draft. The simulator sets the final table.
+
+### Check of the top rate
+
+OFDM with a 42.7 ms symbol (512-point FFT at 12 kHz) and a 4 ms guard:
+
+- carrier interval = 12 000 / 512 = 23.44 Hz, thus 102 carriers in 2400 Hz;
+- symbol rate = 1 / 46.7 ms = 21.4 symbols/s;
+- 64QAM raw rate = 102 × 6 × 21.4 = 13.1 kbps;
+- less 5 % pilots = 12.5 kbps; with a rate 5/6 code = 10.4 kbps (derived).
+
+The 21.3 ms symbol needs a rate 9/10 code for the same result. Thus the top
+level is possible only on slow channels.
+
+### Fast waveform candidates
+
+| Candidate | Strength | Weakness |
+|---|---|---|
+| Plain OFDM, clipped | Best in deep selective fades with a strong code | Crest factor |
+| DFT-spread OFDM | Crest factor near single carrier, same equaliser | Noise increase in deep fades |
+| Single carrier, turbo equaliser | Lowest crest factor, as MIL-STD-188-110 | Complex receiver |
+
+The measure is net throughput at equal **peak** power, not equal average
+power. This is the fair comparison for a peak-limited amplifier.
+
+## 5. FEC
+
+Three candidates go through the same test at each block length:
+
+1. QC-LDPC, protograph with a raptor-like extension, designed here. It gives
+   incremental redundancy from one mother code.
+2. Polar code with CRC-aided successive-cancellation list decode.
+3. Turbo code, as a reference for VARA.
+
+Block lengths in the test: 64, 128, 256, 512, 1024, 4096 and 16 200 bits.
+The measure is the SNR for a frame error rate of 1 %, and the distance to
+the finite-length bound. The ACK and control bursts are short blocks. The
+data bursts are long blocks. One code family for each is the expected result.
+
+Existing code: `decdsss-fec` has a QC-IRA LDPC with a min-sum decoder.
+`decsat-fec` has the DVB-S2 short codes with BCH.
+
+## 6. ARQ
+
+- One cycle is one data burst and one ACK burst.
+- Each data burst has a preamble, a robust header and coded blocks.
+- Each block has a CRC-32. The ACK has a bit map of the blocks.
+- A repeat of a block sends new parity bits. The receiver adds the soft bits.
+- The ACK is a DSSS burst. It carries the bit map, the measured SNR, the
+  next level, and the turn flag.
+- Each direction has its own level.
+- The side with no data sets the turn flag. The other side then sends.
+
+## 7. Broadcast
+
+One sender, many receivers, no ACK. The sender cuts the file into blocks and
+adds erasure-code blocks without limit. A receiver needs any sufficient set.
+The first candidate is the Cauchy Reed-Solomon code of `decdsss-link`.
+
+## 8. Authentication
+
+A station signs a challenge from the other side with an Ed25519 key. The
+data stays in clear. The signature is 512 bits. At 43 bit/s that is 12 s
+(derived). Thus the stations exchange signatures after the link is up, at
+the data level, and not in the connect burst.
+
+## 9. Station functions
+
+- **Beacon and CQ:** one robust frame with callsign and locator.
+- **Digipeater:** off by default. The operator sets a callsign list.
+- **Unattended gateway:** automatic answer, with a callsign list.
+- **Mail gateway:** the modem connects an accepted link to a TCP host and
+  port that the operator sets. The mail program is not a part of the modem.
+- **Busy detector:** the modem does not start a call on a busy channel.
+
+Tests never key a transmitter. They use a fake rig and a null sink.
+
+## 10. Crates
+
+| Crate | Contents |
+|---|---|
+| `decarq-core` | Profiles, levels, frame formats, bit tools |
+| `decarq-chan` | Watterson channel, from QSB, and the ITU-R presets |
+| `decarq-fec` | The code candidates, CRC, interleaver |
+| `decarq-phy` | Probe, DSSS, MFSK, the fast candidates |
+| `decarq-link` | ARQ, incremental redundancy, rate control, broadcast, authentication |
+| `decarq-host` | TCP API and KISS |
+| `decarq-cli` | Headless modem and the measurement commands |
+| `decarq-gui` | The window. Mockups come first. |
+
+## 11. Milestones
+
+| Step | Contents | State |
+|---|---|---|
+| M1.1 | Repo, this document, channel model | In work |
+| M1.2 | Probe and sounding, DSSS levels | Open |
+| M1.3 | FEC candidates and the comparison | Open |
+| M1.4 | The three fast candidates and the comparison | Open |
+| M1.5 | MFSK levels | Open |
+| M1.6 | ARQ with incremental redundancy and rate control | Open |
+| M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
+| M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
+| M3 | GUI | Open |
+| M4 | Authentication, gateway, digipeater, compression | Open |
+| M5 | One-way on-air tests through KiwiSDRs | Open |
+
+## 12. Open items
+
+- The ITU-R F.1487 preset figures in QSB are from memory. Check them against
+  the Recommendation before a figure goes into a public claim.
+- The VARA comparison needs VARA audio through virtual cables and QSB, or
+  WAV files. The method is not yet set.
+- The compression method for a stream is not yet selected.
+- The repo is private at this time. Rory decides when it becomes public.

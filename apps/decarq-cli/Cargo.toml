@@ -1,0 +1,16 @@
+[package]
+name = "decarq-cli"
+description = "DecARQ: the headless modem and the measurement commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "decarq"
+path = "src/main.rs"
+
+[dependencies]
+decarq-core.workspace = true
+decarq-chan.workspace = true

@@ -1,0 +1,16 @@
+/target
+# Portable executables (scripts/build-portable.ps1)
+/exe/
+# Recordings, captures and test output: never committed.
+/samples/
+/out/
+*.wav
+*.flac
+*.cf32
+# Reference clones live outside the repo.
+/reference/
+.vscode/
+.idea/
+Thumbs.db
+# Notes for Claude Code sessions: local only
+CLAUDE.md

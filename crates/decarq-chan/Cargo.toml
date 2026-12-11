@@ -1,0 +1,11 @@
+[package]
+name = "decarq-chan"
+description = "DecARQ channel model: Watterson HF fading on complex baseband, frequency offset, noise"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+decarq-core.workspace = true

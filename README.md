@@ -1,0 +1,14 @@
+# DecARQ
+
+DecARQ is an open ARQ modem for HF SSB radios. It is in the design and
+simulator stage. No release is available.
+
+- DSSS for the slow levels, down to -15 dB SNR (target).
+- OFDM or single carrier for the fast levels, up to 10 kbps (target).
+- A sounding at connect selects the waveform parameters.
+- Incremental redundancy with soft combining.
+
+Read [docs/DESIGN.md](docs/DESIGN.md) for the decisions, the draft air
+interface and the plan.
+
+Licence: GPL-3.0-or-later.
