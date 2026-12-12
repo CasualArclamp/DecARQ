@@ -1246,3 +1246,38 @@ name with the code rate, then tags. Row 1: level, interval (tone or carrier
 interval, or the chip rate and spread factor for DSSS) and guard. Row 2:
 frames in a burst and the rate on air. The window is 74 pixels taller.
 
+### Short-symbol OFDM on a flutter path (measurement only)
+
+Rory asked: "is there something better than MFSK for flutter". `decarq ffofdm`
+measures two OFDM receivers with short symbols, QPSK and one long LDPC frame,
+with the burst timing given. No level of the link uses them yet.
+
+- **DQPSK-f:** each carrier carries the phase step from the carrier below it. The receiver needs no channel estimate.
+- **QPSK+pil:** a pilot on each third carrier, moved by one carrier each symbol. Linear interpolation in frequency, then a 3-symbol smoothing in time.
+
+SNR for 10 % frame errors, 100 frames for each point. The rate is over the
+data part, as in `decarq mfsk`. Crest factor: the 99.9 % point of the power
+over the mean, after the band filter. "Peak" is the SNR plus the crest factor.
+
+| Candidate | Rate, bit/s | Crest, dB | AWGN, dB | Flutter (25 Hz), dB | Flutter peak, dB |
+|---|---|---|---|---|---|
+| MFSK 16x4, 1/2 (level 20) | 363 | 6.0 | -0.2 | 3.8 | 9.8 |
+| MFSK 16x4, 4/5 (level 22) | 581 | 6.0 | not measured | 9.6 | 15.6 |
+| QPSK+pil, 64 points (5.3 + 1.3 ms, 188 Hz), 1/2 | 1250 | 8.7 | 3.5 | 5.9 | 14.6 |
+| QPSK+pil, 64 points, 2/3 | 1672 | 8.6 | 5.0 | 9.7 | 18.3 |
+| QPSK+pil, 128 points (10.7 + 2.0 ms, 94 Hz), 1/2 | 1263 | 9.5 | 3.3 | 7.9 | 17.4 |
+| DQPSK-f, 64 points, 1/2 | 1730 | 8.1 | 5.8 | 9.3 | 17.4 |
+| DQPSK-f, 64 points, 2/3 | 2325 | 8.1 | 7.5 | 12.2 | 20.3 |
+| DQPSK-f, 128 points, 1/2 | 1821 | 8.3 | 5.8 | 10.7 | 19.0 |
+
+On the ITU high-latitude moderate (3 ms), high-latitude disturbed (7 ms) and
+low-latitude disturbed (6 ms) channels, each candidate fails at all SNR up to
+30 dB. The guard is too short for the delay span, and the channel changes too
+much from one carrier to the next.
+
+Result:
+
+- On a flutter path with a short delay span, the 64-point QPSK+pil OFDM gives 3.4 times the rate of MFSK 16x4 1/2, for 4.8 dB more peak power. At the same peak power as level 22 (15.6 dB), it gives about 2.2 times the rate.
+- On a path with a delay span of 3 ms or more, MFSK stays the only family that works at 10 to 30 Hz.
+- To use it in the link: send the tone pattern and header word first, and select it when the Doppler is above 12 Hz and the delay span is below about 1 ms. The receiver must find the symbol timing itself; this measurement gives it.
+
