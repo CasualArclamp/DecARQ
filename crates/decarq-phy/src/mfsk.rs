@@ -5,6 +5,12 @@
 //! The tones fill 2400 Hz. A symbol is a guard time and then one tone period;
 //! the tone is on through both, and the receiver uses the last tone period.
 //! The envelope is constant: the crest factor is 0 dB.
+//!
+//! The fast levels for a strong flutter path send one tone in each of some
+//! groups at the same time (Rory: "fast MFSK modes for high SNR flutter").
+//! The tones of a group are not next to each other: tone k is in group
+//! k mod groups, so each group has tones over all of the band. The tone
+//! interval stays the same, so the Doppler spread does the same harm.
 
 use decarq_core::{C32, FS};
 use std::f64::consts::TAU;
@@ -15,14 +21,66 @@ pub struct Mfsk {
     pub tones: usize,
     /// Guard time, samples at 12 kHz.
     pub guard: usize,
+    /// Tones on at the same time: one in each group. 1 for the plain levels.
+    pub groups: usize,
 }
 
 /// Width that the tones fill, Hz.
 const WIDTH_HZ: f64 = 2400.0;
 
 impl Mfsk {
+    pub const fn new(tones: usize, guard: usize) -> Mfsk {
+        Mfsk { tones, guard, groups: 1 }
+    }
+
+    /// Bits of each symbol.
     pub fn bits(&self) -> usize {
-        self.tones.trailing_zeros() as usize
+        self.groups * self.group_bits()
+    }
+
+    /// Bits that the tone of one group carries.
+    fn group_bits(&self) -> usize {
+        (self.tones / self.groups).trailing_zeros() as usize
+    }
+
+    /// Tone number of place `j` in group `g`.
+    fn tone_of(&self, g: usize, j: usize) -> usize {
+        g + self.groups * j
+    }
+
+    /// The power of each tone in each symbol.
+    fn powers(&self, rx: &[C32], symbols: usize) -> Vec<Vec<f32>> {
+        let period = self.period();
+        let table: Vec<Vec<C32>> = (0..self.tones)
+            .map(|k| {
+                (0..period)
+                    .map(|n| {
+                        let a = -TAU * self.tone_hz(k) * n as f64 / FS;
+                        C32::new(a.cos() as f32, a.sin() as f32)
+                    })
+                    .collect()
+            })
+            .collect();
+        (0..symbols)
+            .map(|s| {
+                let start = s * self.symbol_len() + self.guard;
+                table.iter().map(|t| (0..period).map(|n| rx.get(start + n).copied().unwrap_or(C32::ZERO) * t[n]).sum::<C32>().norm_sqr()).collect()
+            })
+            .collect()
+    }
+
+    /// For bit `i` of a symbol: its group, and the strongest tone power of
+    /// the group with that bit at 0 and at 1. The label of place j in a group
+    /// is the Gray code of j.
+    fn bit_powers(&self, p: &[f32], i: usize) -> [f32; 2] {
+        let gb = self.group_bits();
+        let (g, i) = (i / gb, i % gb);
+        let mut best = [0f32; 2];
+        for j in 0..self.tones / self.groups {
+            let bit = (j ^ (j >> 1)) >> (gb - 1 - i) & 1;
+            best[bit] = best[bit].max(p[self.tone_of(g, j)]);
+        }
+        best
     }
 
     pub fn spacing_hz(&self) -> f64 {
@@ -53,51 +111,46 @@ impl Mfsk {
     }
 
     /// The Doppler spread (twice the standard deviation of the Doppler
-    /// spectrum, Hz) from how the power of the strongest tone changes from
+    /// spectrum, Hz) from how the power of the tones that are on changes from
     /// symbol to symbol. For a Gaussian spectrum of deviation s, the power of
-    /// a fading path has the correlation exp(-4 pi^2 s^2 t^2) at the lag t.
-    /// The noise makes the correlation smaller by the same factor at each
-    /// lag, so the ratio of lag 1 to lag 2 gives s. A steady signal gives 0,
-    /// and so does a channel so fast that lag 1 has no correlation left
-    /// (above about 45 Hz with 16 tones).
+    /// a fading path has the correlation exp(-4 pi^2 s^2 t^2) at the lag t,
+    /// so the ratio of lag 1 to lag 2 gives s. The noise adds no correlation
+    /// at a lag, but it adds variance:
+    ///
+    /// - The variance above what the noise gives is under 15 % of the square
+    ///   of the signal power: a steady path, 0 Hz.
+    /// - Lag 1 has less than 10 % of that variance: a path that changes too
+    ///   fast to measure. The figure is then `TOO_FAST_HZ`, a lower limit.
     pub fn fade_hz(&self, rx: &[C32], nbits: usize) -> f32 {
-        let symbols = nbits.div_ceil(self.bits());
-        let period = self.period();
-        let power: Vec<f32> = (0..symbols)
-            .filter_map(|s| {
-                let start = s * self.symbol_len() + self.guard;
-                let part = rx.get(start..start + period)?;
-                (0..self.tones)
-                    .map(|k| {
-                        part.iter()
-                            .enumerate()
-                            .map(|(n, v)| {
-                                let a = -TAU * self.tone_hz(k) * n as f64 / FS;
-                                v * C32::new(a.cos() as f32, a.sin() as f32)
-                            })
-                            .sum::<C32>()
-                            .norm_sqr()
-                    })
-                    .reduce(f32::max)
-            })
-            .collect();
+        const TOO_FAST_HZ: f32 = 45.0;
+        let symbols = (nbits.div_ceil(self.bits())).min(rx.len() / self.symbol_len());
+        let g = self.groups;
+        let skip = (2 * g).min(self.tones / 2);
+        let (mut power, mut noise) = (Vec::with_capacity(symbols), 0f64);
+        for mut p in self.powers(rx, symbols) {
+            p.sort_by(|a, b| b.total_cmp(a));
+            power.push(p[..g].iter().sum::<f32>());
+            noise += f64::from(p[skip..].iter().sum::<f32>()) / (self.tones - skip) as f64;
+        }
         if power.len() < 32 {
             return 0.0;
         }
+        let noise = (noise / power.len() as f64) as f32;
         let mean = power.iter().sum::<f32>() / power.len() as f32;
         let cov = |lag: usize| power.iter().zip(&power[lag..]).map(|(a, b)| (a - mean) * (b - mean)).sum::<f32>() / (power.len() - lag) as f32;
-        let (c1, c2) = (cov(1), cov(2));
-        // The noise changes the power from symbol to symbol with no
-        // correlation, so only the lags 1 and 2 count. A Rayleigh path gives
-        // a covariance near the square of the mean at a small lag; a steady
-        // path gives none.
-        if c1 <= 0.1 * mean * mean {
+        let signal = (mean - g as f32 * noise).max(1e-30);
+        let excess = cov(0) - g as f32 * noise * noise - 2.0 * signal * noise;
+        if excess < 0.15 * signal * signal {
             return 0.0;
+        }
+        let (c1, c2) = (cov(1), cov(2));
+        if c1 < 0.1 * excess {
+            return TOO_FAST_HZ;
         }
         let t = self.symbol_len() as f64 / FS;
         let ratio = f64::from(c1 / c2.max(c1 * 1e-3));
         let s = (ratio.ln().max(0.0) / 3.0).sqrt() / (TAU * t);
-        (2.0 * s) as f32
+        ((2.0 * s) as f32).min(TOO_FAST_HZ)
     }
 
     /// Points for a display, one for each bit: two bands, as on an FSK tuning
@@ -107,39 +160,16 @@ impl Mfsk {
     /// thin bands near the top and the bottom; noise fills the space between.
     pub fn points(&self, rx: &[C32], nbits: usize, max: usize) -> Vec<C32> {
         let b = self.bits();
-        let period = self.period();
-        let symbols = nbits.div_ceil(b);
+        let symbols = nbits.div_ceil(b).min(rx.len() / self.symbol_len());
         let stride = (symbols * b).div_ceil(max.max(1)).max(1);
         let mut out = Vec::new();
-        for s in 0..symbols {
-            let start = s * self.symbol_len() + self.guard;
-            let Some(part) = rx.get(start..start + period) else { break };
-            let power: Vec<f32> = (0..self.tones)
-                .map(|k| {
-                    part.iter()
-                        .enumerate()
-                        .map(|(n, v)| {
-                            let a = -TAU * self.tone_hz(k) * n as f64 / FS;
-                            v * C32::new(a.cos() as f32, a.sin() as f32)
-                        })
-                        .sum::<C32>()
-                        .norm_sqr()
-                })
-                .collect();
+        for (s, power) in self.powers(rx, symbols).iter().enumerate() {
             for i in 0..b {
                 let index = s * b + i;
                 if !index.is_multiple_of(stride) {
                     continue;
                 }
-                // The label of tone k is its Gray code; bit i is from the top.
-                let (mut p0, mut p1) = (0f32, 0f32);
-                for (k, &p) in power.iter().enumerate() {
-                    if ((k ^ (k >> 1)) >> (b - 1 - i)) & 1 == 0 {
-                        p0 = p0.max(p);
-                    } else {
-                        p1 = p1.max(p);
-                    }
-                }
+                let [p0, p1] = self.bit_powers(power, i);
                 let x = 2.0 * index as f32 / (symbols * b) as f32 - 1.0;
                 out.push(C32::new(0.95 * x, 0.8 * (p0 - p1) / (p0 + p1).max(1e-30)));
             }
@@ -147,28 +177,38 @@ impl Mfsk {
         out
     }
 
-    /// Bits to samples. A tone number is the Gray code of its bits, so the tone
-    /// next to the right one gives one wrong bit. The phase is continuous.
+    /// Bits to samples. In each group the place of the tone is the Gray code
+    /// of its bits, so the tone next to the right one gives one wrong bit. The
+    /// phase of each group is continuous. The mean power is 1.
     pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {
-        let b = self.bits();
+        let (b, gb) = (self.bits(), self.group_bits());
+        let scale = 1.0 / (self.groups as f64).sqrt();
         let mut out = Vec::with_capacity(bits.len().div_ceil(b) * self.symbol_len());
-        let mut phase = 0f64;
+        let mut phase = vec![0f64; self.groups];
         for chunk in bits.chunks(b) {
-            let mut gray = 0usize;
-            for i in 0..b {
-                gray = gray << 1 | usize::from(chunk.get(i).copied().unwrap_or(0));
-            }
-            // Gray label to tone number.
-            let mut k = gray;
-            let mut shift = gray >> 1;
-            while shift != 0 {
-                k ^= shift;
-                shift >>= 1;
-            }
-            let step = TAU * self.tone_hz(k) / FS;
+            let steps: Vec<f64> = (0..self.groups)
+                .map(|g| {
+                    let mut gray = 0usize;
+                    for i in 0..gb {
+                        gray = gray << 1 | usize::from(chunk.get(g * gb + i).copied().unwrap_or(0));
+                    }
+                    // Gray label to place.
+                    let mut j = gray;
+                    let mut shift = gray >> 1;
+                    while shift != 0 {
+                        j ^= shift;
+                        shift >>= 1;
+                    }
+                    TAU * self.tone_hz(self.tone_of(g, j)) / FS
+                })
+                .collect();
             for _ in 0..self.symbol_len() {
-                out.push(C32::new(phase.cos() as f32, phase.sin() as f32));
-                phase = (phase + step) % TAU;
+                let mut v = C32::ZERO;
+                for (ph, step) in phase.iter_mut().zip(&steps) {
+                    v += C32::new((ph.cos() * scale) as f32, (ph.sin() * scale) as f32);
+                    *ph = (*ph + step) % TAU;
+                }
+                out.push(v);
             }
         }
         out
@@ -178,47 +218,24 @@ impl Mfsk {
     /// burst on the first path.
     pub fn demodulate(&self, rx: &[C32], nbits: usize) -> Vec<f32> {
         let b = self.bits();
-        let period = self.period();
         let symbols = nbits.div_ceil(b);
-        // Tone powers of each symbol.
-        let table: Vec<Vec<C32>> = (0..self.tones)
-            .map(|k| {
-                (0..period)
-                    .map(|n| {
-                        let a = -TAU * self.tone_hz(k) * n as f64 / FS;
-                        C32::new(a.cos() as f32, a.sin() as f32)
-                    })
-                    .collect()
-            })
-            .collect();
-        let power: Vec<Vec<f32>> = (0..symbols)
-            .map(|s| {
-                let start = s * self.symbol_len() + self.guard;
-                table
-                    .iter()
-                    .map(|t| (0..period).map(|n| rx.get(start + n).copied().unwrap_or(C32::ZERO) * t[n]).sum::<C32>().norm_sqr())
-                    .collect()
-            })
-            .collect();
-        // The noise power of a tone: the mean of all tones but the strongest two
-        // of each symbol (the second can hold signal that the Doppler spread).
+        let power = self.powers(rx, symbols);
+        // The noise power of a tone: the mean of all tones but the strongest
+        // ones of each symbol, two for each tone that is on (the second can
+        // hold signal that the Doppler spread).
+        let skip = (2 * self.groups).min(self.tones / 2);
         let mut noise = 0f64;
         for p in &power {
             let mut sorted = p.clone();
             sorted.sort_by(f32::total_cmp);
-            noise += sorted[..self.tones - 2].iter().map(|&v| f64::from(v)).sum::<f64>() / (self.tones - 2) as f64;
+            noise += sorted[..self.tones - skip].iter().map(|&v| f64::from(v)).sum::<f64>() / (self.tones - skip) as f64;
         }
-        let noise = (noise / symbols as f64).max(1e-30) as f32;
+        let noise = (noise / symbols.max(1) as f64).max(1e-30) as f32;
         let mut out = Vec::with_capacity(symbols * b);
         for p in &power {
             for i in 0..b {
-                let mut best = [0f32; 2];
-                for (k, &v) in p.iter().enumerate() {
-                    let gray = k ^ (k >> 1);
-                    let bit = gray >> (b - 1 - i) & 1;
-                    best[bit] = best[bit].max(v);
-                }
-                out.push(((best[0] - best[1]) / noise).clamp(-30.0, 30.0));
+                let [p0, p1] = self.bit_powers(p, i);
+                out.push(((p0 - p1) / noise).clamp(-30.0, 30.0));
             }
         }
         out.truncate(nbits);
@@ -231,14 +248,29 @@ mod tests {
     use super::*;
     use decarq_core::Rng;
 
+    /// With no noise each display point sits on its band, also with groups.
+    #[test]
+    fn the_display_points_sit_on_their_bands() {
+        let mut rng = Rng::new(9);
+        for groups in [1, 4] {
+            let m = Mfsk { tones: 16, guard: 48, groups };
+            let bits: Vec<u8> = (0..800).map(|_| rng.bit()).collect();
+            let points = m.points(&m.modulate(&bits), bits.len(), 3000);
+            assert_eq!(points.len(), bits.len(), "{groups}");
+            assert!(points.iter().all(|z| (z.im.abs() - 0.8).abs() < 0.05), "{groups}");
+        }
+    }
+
     #[test]
     fn the_bits_come_back_with_no_noise() {
         let mut rng = Rng::new(8);
-        for tones in [16, 32] {
-            let m = Mfsk { tones, guard: 48 };
+        for (tones, groups) in [(16, 1), (32, 1), (16, 2), (16, 4), (32, 4)] {
+            let m = Mfsk { tones, guard: 48, groups };
             let bits: Vec<u8> = (0..600).map(|_| rng.bit()).collect();
-            let llr = m.demodulate(&m.modulate(&bits), bits.len());
-            assert!(bits.iter().zip(&llr).all(|(&b, &l)| (b == 0) == (l > 0.0)), "{tones}");
+            let tx = m.modulate(&bits);
+            assert!((decarq_core::power(&tx) - 1.0).abs() < 0.05, "{tones} {groups}");
+            let llr = m.demodulate(&tx, bits.len());
+            assert!(bits.iter().zip(&llr).all(|(&b, &l)| (b == 0) == (l > 0.0)), "{tones} {groups}");
         }
     }
 }

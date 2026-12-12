@@ -27,8 +27,9 @@ use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
 pub const SWITCH_S: f64 = 0.15;
 /// Allowance for the delay of the path and of the filters, s.
 const AIR_S: f64 = 0.2;
-/// The longest data burst, s (a test checks it).
-pub const MAX_BURST_S: f64 = 7.0;
+/// The longest data burst, s (a test checks it). An MFSK level with the 8 ms
+/// guard takes up to 8.5 s.
+pub const MAX_BURST_S: f64 = 9.0;
 /// How long a station waits for an answer to its turn burst: the other station
 /// can answer with the longest data burst, and this station must not send
 /// while that burst is on the air.
@@ -54,7 +55,7 @@ const CTRL_CODE: u32 = 32768 + 256;
 const CTRL_SF: usize = 12;
 const CTRL_BITS: usize = 256;
 /// The MFSK body of a control frame: the tones of level 16.
-const CTRL_MFSK: Mfsk = Mfsk { tones: 32, guard: 64 };
+const CTRL_MFSK: Mfsk = Mfsk::new(32, 64);
 /// The form of each connect try. Odd tries have the coherent form, which
 /// connects down to the lowest SNR on a steady path. Even tries have the tone
 /// pattern and the MFSK body, which a flutter path can read. Thus a flutter
@@ -880,10 +881,13 @@ mod tests {
     #[test]
     fn no_data_burst_is_longer_than_the_wait_of_a_turn_offer() {
         for level in 0..LEVELS.len() {
-            let mut tx = Sender::new(Profile::P2400, level);
-            tx.push(&[7; 8192]);
-            let secs = tx.burst().len() as f64 / FS;
-            assert!(secs + AIR_S < MAX_BURST_S, "level {} is {secs:.2} s", level + 1);
+            for guard in decarq_phy::fast::Guard::ALL {
+                let mut tx = Sender::new(Profile::P2400, level);
+                tx.fixed_guard = Some(guard);
+                tx.push(&[7; 8192]);
+                let secs = tx.burst().len() as f64 / FS;
+                assert!(secs + AIR_S < MAX_BURST_S, "level {} with {guard:?} is {secs:.2} s", level + 1);
+            }
         }
     }
 }

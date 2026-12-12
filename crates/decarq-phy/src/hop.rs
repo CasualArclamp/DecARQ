@@ -21,7 +21,7 @@ use std::f64::consts::TAU;
 
 /// The tones of the pattern and of the header: 16 tones, 150 Hz apart, a guard
 /// of 5.3 ms and a tone period of 6.7 ms.
-pub const HEAD: Mfsk = Mfsk { tones: 16, guard: 64 };
+pub const HEAD: Mfsk = Mfsk::new(16, 64);
 /// Symbols in the pattern: 0.576 s.
 pub const SYNC_SYMBOLS: usize = 48;
 /// Bits of the header word, and its symbols: 0.384 s.
@@ -283,7 +283,7 @@ mod tests {
     use crate::fast::band_filter;
     use decarq_chan::pass;
 
-    const BODY: Mfsk = Mfsk { tones: 16, guard: 48 };
+    const BODY: Mfsk = Mfsk::new(16, 48);
 
     fn body_bits() -> Vec<u8> {
         let mut rng = Rng::new(9);
@@ -330,23 +330,26 @@ mod tests {
     fn the_tones_tell_a_steady_path_from_a_fast_one() {
         let mut rng = Rng::new(4);
         let bits: Vec<u8> = (0..2048).map(|_| rng.bit()).collect();
-        let mut tx = head(1);
-        tx.extend(BODY.modulate(&bits));
-        let tx = band_filter(&tx);
-        for (key, snr, fast) in [("awgn", -4.0, false), ("awgn", 2.0, false), ("awgn", 12.0, false), ("mm", 6.0, false), ("flutter", 0.0, true), ("flutter", 12.0, true), ("hd", 6.0, true)] {
-            let model = decarq_chan::model(key).unwrap();
-            let mut readings = Vec::new();
-            for seed in 0..8 {
-                let rx = pass(&tx, &model, snr, 0.0, 300 + seed);
-                if let Ok(f) = find(&rx) {
-                    let part = derotate(&rx, f.body, BODY.burst_len(bits.len()), f.offset_hz);
-                    readings.push(BODY.fade_hz(&part, bits.len()));
+        // The plain level, and four tone groups with the long guard.
+        for body in [BODY, Mfsk { tones: 16, guard: 96, groups: 4 }] {
+            let mut tx = head(1);
+            tx.extend(body.modulate(&bits));
+            let tx = band_filter(&tx);
+            for (key, snr, fast) in [("awgn", -4.0, false), ("awgn", 2.0, false), ("awgn", 12.0, false), ("mm", 6.0, false), ("flutter", 0.0, true), ("flutter", 12.0, true), ("hd", 6.0, true), ("hd", 12.0, true)] {
+                let model = decarq_chan::model(key).unwrap();
+                let mut readings = Vec::new();
+                for seed in 0..8 {
+                    let rx = pass(&tx, &model, snr, 0.0, 300 + seed);
+                    if let Ok(f) = find(&rx) {
+                        let part = derotate(&rx, f.body, body.burst_len(bits.len()), f.offset_hz);
+                        readings.push(body.fade_hz(&part, bits.len()));
+                    }
                 }
+                readings.sort_by(f32::total_cmp);
+                println!("{} groups, {key} {snr} dB: {readings:.1?}", body.groups);
+                let median = readings[readings.len() / 2];
+                assert_eq!(median > 11.0, fast, "{key} {snr}: {median}");
             }
-            readings.sort_by(f32::total_cmp);
-            println!("{key} {snr} dB: {readings:.1?}");
-            let median = readings[readings.len() / 2];
-            assert_eq!(median > 11.0, fast, "{key} {snr}: {median}");
         }
     }
 
@@ -381,7 +384,7 @@ mod tests {
         assert!(find(&noise).is_err());
         // A long MFSK body: tones, but not in the order of the pattern.
         let bits: Vec<u8> = (0..16_000).map(|_| rng.bit()).collect();
-        let body = Mfsk { tones: 16, guard: 64 }.modulate(&bits);
+        let body = Mfsk::new(16, 64).modulate(&bits);
         assert!(find(&body).is_err());
     }
 }

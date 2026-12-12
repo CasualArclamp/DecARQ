@@ -1187,3 +1187,62 @@ The MFSK form also connects some fading paths at -12 to -16 dB, where the
 coherent form fails. No wrong byte and no collision in these runs. A call
 that connects at try 1 is the same as before.
 
+### Fast MFSK levels for a strong flutter path
+
+Rory: "fast MFSK modes for high SNR flutter". The tone interval stays at
+150 Hz, so the Doppler spread does the same harm. A fast level sends one tone
+in each of 2 or 4 groups at the same time. Tone k is in group k mod groups, so
+each group has tones over all of the band. Each tone has 1/groups of the power.
+
+| Level | Tones | Code | Frames | Rate on air, bit/s | Selected from |
+|---|---|---|---|---|---|
+| 19 | 16, 2 groups | LDPC long, 1/2 | 1 | 272 | 0 dB |
+| 20 | 16, 4 groups | LDPC long, 1/2 | 2 | 363 | 2 dB |
+| 21 | 16, 4 groups | LDPC long, 2/3 | 2 | 484 | 4 dB |
+| 22 | 16, 4 groups | LDPC long, 4/5 | 3 | 581 | 8 dB |
+
+SNR for 10 % frame errors (`decarq mfsk`, 100 frames for each point):
+
+| Candidate | AWGN | Flutter (25 Hz) | High-lat. moderate | High-lat. disturbed (7 ms) |
+|---|---|---|---|---|
+| 16 tones, 1/2 (level 18) | -4.2 | -1.1 | -1.7 | 2.6 |
+| 16, 2 groups, 1/2 | -2.2 | 1.6 | 1.5 | fails |
+| 16, 4 groups, 1/2 | -0.2 | 3.8 | 3.7 | fails |
+| 16, 4 groups, 2/3 | 1.8 | 5.9 | 5.8 | fails |
+| 16, 4 groups, 4/5 | not measured | 9.6 | 9.1 | fails |
+| Same, 8 ms guard: 1 group / 4 groups 1/2 / 4 groups 2/3 | | -1.1 / 3.7 / 5.9 | -1.2 / 3.7 / 5.8 | -1.0 / 3.8 / 6.0 |
+
+- **Guard:** with a 4 ms guard, each level with tone groups fails on the 7 ms channel. The 8 ms guard costs 27 % of the rate and no dB. The sender uses it when it selects the long OFDM guard (delay span above 3 ms). Bit 10 of the header word tells the receiver.
+- **Header word:** the level now has 3 bits (8 MFSK levels).
+- **Doppler reading:** with the 8 ms guard and tone groups, the 30 Hz channel read as a steady path, and the receiver went back to the coherent levels. The reading now subtracts the variance that the noise gives, and a path that changes too fast to measure reads 45 Hz (a lower limit).
+- **Longest burst:** an MFSK level with the 8 ms guard takes 8.5 s. The limit is now 9 s; before, a station gave up on such a burst and sent its ACK into it.
+
+Link throughput with rate control, payload bit/s, 400 s for each point, no
+wrong byte:
+
+| Channel | 4 dB | 8 dB | 12 dB | 16 dB | 20 dB |
+|---|---|---|---|---|---|
+| Auroral flutter (25 Hz), before | 105 (2 dB) | 115 | 119 (14 dB) | | 117 |
+| Auroral flutter (25 Hz) | 202 | 255 | 338 | 355 | 349 |
+| High-latitude disturbed (7 ms, 30 Hz), before | 88 (2 dB) | 117 | 111 (14 dB) | | 112 |
+| High-latitude disturbed (7 ms, 30 Hz) | 104 | 175 | 205 | 215 | 218 |
+
+AWGN, the three mid-latitude channels, `nvis` and `fast` have the same
+figures as before. Sessions of 3000 bytes each way at 12 dB (6 runs, the same
+seeds): flutter 424 s before, 195 s now; high-latitude disturbed 430 s before,
+283 s now. Stream mode at 8 and 12 dB on the two channels: complete, no
+overlap.
+
+Open:
+
+- The low-latitude disturbed channel (6 ms, 10 Hz) stays at the coherent levels (250 to 314 bit/s above 8 dB). The 4-group levels with the 8 ms guard measure 352 bit/s on air at 6 dB there, but the receiver changes family at 12 Hz only.
+- Level 22 gives 387 bit/s in the link on the flutter channel at 12 dB, but the rate control holds it only part of the time.
+- I did not listen to the tone groups. The crest factor of 4 tones is up to 6 dB.
+
+### Received mode under the constellation
+
+Rory picked mockup 2 of five: the mode of the last data burst in, as a large
+name with the code rate, then tags. Row 1: level, interval (tone or carrier
+interval, or the chip rate and spread factor for DSSS) and guard. Row 2:
+frames in a burst and the rate on air. The window is 74 pixels taller.
+

@@ -31,7 +31,7 @@ pub enum Wave {
     Ofdm { qam: Qam, clip_db: f32 },
     /// Noncoherent MFSK (`decarq_phy::mfsk`), for a channel that changes too
     /// fast for the coherent levels. The guard is in samples.
-    Mfsk { tones: usize, guard: usize },
+    Mfsk { tones: usize, guard: usize, groups: usize },
 }
 
 /// One step of the ladder.
@@ -56,14 +56,14 @@ const fn ofdm(qam: Qam, clip_db: f32, frames: usize, bits: usize, snr_db: f32) -
     Level { wave: Wave::Ofdm { qam, clip_db }, frame: FrameType::ExtraLong, frames, bits, snr_db }
 }
 
-const fn mfsk(tones: usize, guard: usize, frame: FrameType, bits: usize, snr_db: f32) -> Level {
-    Level { wave: Wave::Mfsk { tones, guard }, frame, frames: 1, bits, snr_db }
+const fn mfsk(tones: usize, guard: usize, groups: usize, frame: FrameType, frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Mfsk { tones, guard, groups }, frame, frames, bits, snr_db }
 }
 
 /// The levels of the 2400 profile (draft): six DSSS levels, nine OFDM levels
 /// with the clip levels of DESIGN.md section 4, then three MFSK levels (the
 /// flutter family). The receiver selects the family from the Doppler spread.
-pub const LEVELS: [Level; 18] = [
+pub const LEVELS: [Level; 22] = [
     // The lowest level has no level below it. Its figure is where it works
     // with less than 5 % repeats (measured on AWGN, `decarq arq --level 1`).
     dsss(12, false, FrameType::Tiny, 2, 256, -14.0),
@@ -83,10 +83,23 @@ pub const LEVELS: [Level; 18] = [
     ofdm(Qam::Qam256, 8.0, 14, 5120, 25.0),
     // The figures are 2 dB above the SNR for 10 % frame errors on the
     // flutter channel (measured, DESIGN.md section 4).
-    mfsk(32, 64, FrameType::Short, 1024, -99.0),
-    mfsk(16, 48, FrameType::Short, 1024, -8.0),
-    mfsk(16, 48, FrameType::Long, 2048, -5.0),
+    mfsk(32, 64, 1, FrameType::Short, 1, 1024, -99.0),
+    mfsk(16, 48, 1, FrameType::Short, 1, 1024, -8.0),
+    mfsk(16, 48, 1, FrameType::Long, 1, 2048, -5.0),
+    // The fast MFSK levels for a strong flutter path: one tone in each of 2
+    // or 4 groups at the same time (Rory: "fast MFSK modes for high SNR
+    // flutter"). Draft figures, about 2 dB under the SNR for 10 % frame
+    // errors on the flutter channel (measured with `decarq mfsk`). More
+    // frames in a burst keep the burst near 4 to 6 s, as at level 18.
+    mfsk(16, 48, 2, FrameType::Long, 1, 2048, 0.0),
+    mfsk(16, 48, 4, FrameType::Long, 2, 2048, 2.0),
+    mfsk(16, 48, 4, FrameType::Long, 2, 1536, 4.0),
+    mfsk(16, 48, 4, FrameType::Long, 3, 1280, 8.0),
 ];
+
+/// The long MFSK guard, samples: 8 ms. On the 7 ms, 30 Hz channel the 4 ms
+/// guard fails at each level with more than one tone group (measured).
+const MFSK_LONG_GUARD: usize = 96;
 
 /// The first MFSK level. The levels below it are the coherent ladder.
 pub const FIRST_MFSK: usize = 15;
@@ -171,9 +184,15 @@ impl Level {
 
     pub fn mfsk(&self) -> Option<Mfsk> {
         match self.wave {
-            Wave::Mfsk { tones, guard } => Some(Mfsk { tones, guard }),
+            Wave::Mfsk { tones, guard, groups } => Some(Mfsk { tones, guard, groups }),
             _ => None,
         }
+    }
+
+    /// The MFSK modem of this level with a guard option: the long guard is
+    /// 8 ms, the others are the guard of the level (4 ms).
+    pub fn mfsk_guard(&self, guard: Guard) -> Option<Mfsk> {
+        self.mfsk().map(|m| if guard == Guard::Long { Mfsk { guard: MFSK_LONG_GUARD, ..m } } else { m })
     }
 
     pub fn fast_wave(&self) -> Option<fast::Wave> {
@@ -230,11 +249,12 @@ pub(crate) fn flutter_burst(profile: Profile, word: u16, body: &[C32]) -> Vec<C3
     fast::band_filter(&tx).iter().map(|v| v * scale).collect()
 }
 
-/// The header word of an MFSK data burst: bit 11 is 0, then 2 bits level
-/// (from the first MFSK level), 2 bits size class, 1 bit for the ACK that the
-/// sender asks for, 2 bits sequence number and 2 bits repeat number.
-fn flutter_word(class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u16 {
-    ((level - FIRST_MFSK) as u16 & 3) << 7 | u16::from(class & 3) << 5 | u16::from(fast_ack) << 4 | u16::from(seq & 3) << 2 | u16::from(rv & 3)
+/// The header word of an MFSK data burst: bit 11 is 0, bit 10 is the long
+/// guard, then 3 bits level (from the first MFSK level), 2 bits size class,
+/// 1 bit for the ACK that the sender asks for, 2 bits sequence number and 2
+/// bits repeat number.
+fn flutter_word(long: bool, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u16 {
+    u16::from(long) << 10 | ((level - FIRST_MFSK) as u16 & 7) << 7 | u16::from(class & 3) << 5 | u16::from(fast_ack) << 4 | u16::from(seq & 3) << 2 | u16::from(rv & 3)
 }
 
 /// A sounding for a burst with the tone pattern, which gives no path profile.
@@ -605,10 +625,16 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        let guard = if matches!(l.wave, Wave::Ofdm { .. }) { self.fixed_guard.unwrap_or(self.guard) } else { Guard::Medium };
+        let guard = match l.wave {
+            Wave::Ofdm { .. } => self.fixed_guard.unwrap_or(self.guard),
+            // MFSK has the medium and the long guard only.
+            Wave::Mfsk { .. } if self.fixed_guard.unwrap_or(self.guard) == Guard::Long => Guard::Long,
+            _ => Guard::Medium,
+        };
         let code = code_of(guard, self.class, self.fast_ack, self.level, self.seq, self.rv);
-        if let Some(m) = l.mfsk() {
-            return flutter_burst(self.profile, flutter_word(self.class, self.fast_ack, self.level, self.seq, self.rv), &m.modulate(&mixed));
+        if let Some(m) = l.mfsk_guard(guard) {
+            let word = flutter_word(guard == Guard::Long, self.class, self.fast_ack, self.level, self.seq, self.rv);
+            return flutter_burst(self.profile, word, &m.modulate(&mixed));
         }
         match l.fast_wave_guard(guard) {
             None => modem(self.profile, self.level, code).modulate(&mixed),
@@ -731,7 +757,7 @@ pub struct DataReport {
     pub points: Vec<C32>,
     /// SNR from the OFDM pilots.
     pub pilot_snr_db: Option<f32>,
-    /// The guard option of an OFDM burst.
+    /// The guard option of an OFDM or MFSK burst.
     pub guard: Option<Guard>,
 }
 
@@ -941,12 +967,13 @@ impl Receiver {
     /// Takes in an MFSK data burst that starts with the tone pattern.
     pub fn try_flutter(&mut self, rx: &[C32], f: &hop::Found) -> Tried {
         let w = u32::from(f.word);
-        let level = FIRST_MFSK + (w >> 7 & 3) as usize;
+        let level = FIRST_MFSK + (w >> 7 & 7) as usize;
         if w >> 11 != 0 || level >= LEVELS.len() {
             return Tried::No;
         }
         let fast = w >> 4 & 1 != 0;
-        let code = code_of(Guard::Medium, (w >> 5 & 3) as u8, fast, level, (w >> 2 & 3) as u8, (w & 3) as u8);
+        let guard = if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium };
+        let code = code_of(guard, (w >> 5 & 3) as u8, fast, level, (w >> 2 & 3) as u8, (w & 3) as u8);
         self.cut_short = false;
         self.need = 0;
         let s = hop_sounding(f, 0.0);
@@ -1053,7 +1080,7 @@ impl Receiver {
         }
         let (llr, snr, points) = match l.fast_wave_guard(guard_of(code)) {
             None if l.mfsk().is_some() => {
-                let m = l.mfsk().unwrap();
+                let m = l.mfsk_guard(guard_of(code)).unwrap();
                 // The tones start after the header word of the tone pattern.
                 let h = hop?;
                 let len = m.burst_len(nbits);
@@ -1130,7 +1157,7 @@ impl Receiver {
             bursts_added: self.bursts_added,
             points,
             pilot_snr_db: snr,
-            guard: matches!(l.wave, Wave::Ofdm { .. }).then(|| guard_of(code)),
+            guard: (!matches!(l.wave, Wave::Dsss { .. })).then(|| guard_of(code)),
             ..Default::default()
         };
         for (f, payload) in self.done.iter().enumerate() {

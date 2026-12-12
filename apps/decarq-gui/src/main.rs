@@ -64,8 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 880.0])
-            .with_min_inner_size([860.0, 660.0])
+            .with_inner_size([980.0, 954.0])
+            .with_min_inner_size([860.0, 734.0])
             .with_title("DecARQ"),
         ..Default::default()
     };

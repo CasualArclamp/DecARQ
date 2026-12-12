@@ -166,8 +166,18 @@ pub fn compare(model: &Model, frames: usize, clip: Option<f32>, only: Option<&st
 }
 
 /// The draft MFSK levels: tones, guard in samples, frame type, code bits.
-pub const MFSK_LEVELS: [(usize, usize, FrameType, usize); 3] =
-    [(32, 64, FrameType::Short, 1024), (16, 48, FrameType::Short, 1024), (16, 48, FrameType::Long, 2048)];
+/// (tones, guard, groups, frame, code bits). The first three are the levels
+/// in the link; the others are candidates for a strong flutter path.
+pub const MFSK_LEVELS: [(usize, usize, usize, FrameType, usize); 8] = [
+    (16, 48, 1, FrameType::Long, 2048),
+    (16, 48, 4, FrameType::Long, 1280),
+    (16, 96, 1, FrameType::Long, 2048),
+    (16, 96, 2, FrameType::Long, 2048),
+    (16, 96, 4, FrameType::Long, 2048),
+    (16, 96, 4, FrameType::Long, 1536),
+    (16, 144, 4, FrameType::Long, 2048),
+    (16, 144, 2, FrameType::Long, 2048),
+];
 
 /// `decarq mfsk`: frame error rate of the MFSK levels, one frame in a burst,
 /// with the burst timing given.
@@ -179,9 +189,9 @@ pub fn mfsk(model: &Model, frames: usize) {
         let handles: Vec<_> = MFSK_LEVELS
             .iter()
             .enumerate()
-            .map(|(i, &(tones, guard, ty, n))| {
+            .map(|(i, &(tones, guard, groups, ty, n))| {
                 s.spawn(move || {
-                    let m = Mfsk { tones, guard };
+                    let m = Mfsk { tones, guard, groups };
                     let frame = Frame::new(ty, n);
                     let order = shuffle(n);
                     let fer = |snr_db: f32| -> f64 {
@@ -208,7 +218,7 @@ pub fn mfsk(model: &Model, frames: usize) {
                     };
                     let mut points: Vec<(f32, f64)> = Vec::new();
                     let mut snr = -14.0;
-                    while snr <= 12.0 {
+                    while snr <= 24.0 {
                         points.push((snr, fer(snr)));
                         if points.last().unwrap().1 < 0.02 {
                             break;
@@ -221,7 +231,7 @@ pub fn mfsk(model: &Model, frames: usize) {
                     let rate = (ty.payload_bytes() * 8) as f64 / (n.div_ceil(m.bits()) as f64 / m.baud());
                     let pts: Vec<String> = points.iter().map(|p| format!("{:.0}:{:.2}", p.0, p.1)).collect();
                     format!(
-                        "F{}     {tones:5}  {:11.0}  {:9.1}  {:5}  {:4.2}  {rate:5.0}  {:>15}  {:>8}  {}",
+                        "F{}     {tones:3}x{groups}  {:11.0}  {:9.1}  {:5}  {:4.2}  {rate:5.0}  {:>15}  {:>8}  {}",
                         i + 1,
                         m.spacing_hz(),
                         m.symbol_len() as f64 / FS * 1e3,

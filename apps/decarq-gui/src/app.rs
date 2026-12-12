@@ -7,6 +7,7 @@ use crate::settings::Settings;
 use decarq_core::Profile;
 use decarq_link::station::State;
 use decarq_link::{LEVELS, Level, Wave};
+use decarq_phy::fast::Guard;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
@@ -67,9 +68,51 @@ fn level_name(i: usize) -> String {
     let wave = match l.wave {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
-        Wave::Mfsk { tones, .. } => format!("MFSK {tones}"),
+        Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
     };
     format!("{}, {wave}", i + 1)
+}
+
+/// The code rate as a fraction where it is a common one.
+fn rate_name(r: f32) -> String {
+    [(1, 4), (1, 3), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]
+        .iter()
+        .find(|&&(a, b)| (r - a as f32 / b as f32).abs() < 0.01)
+        .map_or(format!("{r:.2}"), |(a, b)| format!("{a}/{b}"))
+}
+
+/// The received mode in a few words: the large name, the code rate, then
+/// tags of (text, colour) for the level, the interval, the guard, the frames
+/// and the rate.
+/// A tag of the mode block: its text and colour.
+type Tag = (String, Color32);
+
+fn mode_tags(r: &decarq_link::DataReport) -> Option<(String, String, Vec<Tag>)> {
+    let l = LEVELS.get(r.level)?;
+    let rate = l.frame.k() as f32 / l.bits as f32;
+    let mut tags = vec![(format!("L{}", r.level + 1), GOOD)];
+    let name = match l.wave {
+        Wave::Dsss { sf, qpsk } => {
+            tags.push((format!("SF {sf}"), BLUE));
+            tags.push(("2000 chip/s".to_string(), BLUE));
+            format!("DSSS {}", if qpsk { "QPSK" } else { "BPSK" })
+        }
+        Wave::Ofdm { qam, .. } => {
+            let guard = r.guard.unwrap_or(Guard::Medium);
+            tags.push((format!("{:.0} Hz", decarq_core::FS / guard.n() as f64), BLUE));
+            tags.push((format!("guard {:.0} ms", guard.guard_ms()), BLUE));
+            format!("OFDM {}", qam.name())
+        }
+        Wave::Mfsk { tones, groups, .. } => {
+            let m = l.mfsk_guard(r.guard.unwrap_or(Guard::Medium))?;
+            tags.push((format!("{:.0} Hz", m.spacing_hz()), BLUE));
+            tags.push((format!("guard {:.0} ms", m.guard as f64 / decarq_core::FS * 1e3), BLUE));
+            if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") }
+        }
+    };
+    tags.push((format!("{} frame{}", l.frames, if l.frames == 1 { "" } else { "s" }), DIM));
+    tags.push((format!("{:.0} bit/s", l.net_rate(decarq_core::Profile::P2400)), DIM));
+    Some((name, rate_name(rate), tags))
 }
 
 fn code_name(l: &Level) -> String {
@@ -453,8 +496,12 @@ impl App {
             _ => "Symbols".to_string(),
         };
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
-        let side = (rect.width() - 24.0).min(rect.height() - 40.0);
-        let sq = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 10.0 - side / 2.0), vec2(side, side));
+        // The received mode takes the lower part (Rory picked mockup 2: a
+        // large modcod and tags).
+        let mode_h = 74.0;
+        let side = (rect.width() - 24.0).min(rect.height() - 40.0 - mode_h);
+        let sq = Rect::from_center_size(pos2(rect.center().x, rect.top() + 28.0 + side / 2.0), vec2(side, side));
+        self.mode(&p, Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - mode_h), pos2(rect.right() - 10.0, rect.bottom() - 6.0)));
         p.line_segment([sq.center_top(), sq.center_bottom()], Stroke::new(1.0, EDGE));
         p.line_segment([sq.left_center(), sq.right_center()], Stroke::new(1.0, EDGE));
         // Scale: the corner point of 256QAM is at 1.15 for unit mean power.
@@ -477,6 +524,34 @@ impl App {
             if sq.contains(q) {
                 p.rect_filled(Rect::from_center_size(q, vec2(1.2, 1.2)), 0.0, colour.gamma_multiply(0.75));
             }
+        }
+    }
+
+    /// The mode of the last data burst in: the large name and code rate,
+    /// then two rows of tags.
+    fn mode(&self, p: &egui::Painter, rect: Rect) {
+        let Some((name, rate, tags)) = self.view.report.as_ref().and_then(mode_tags) else {
+            p.text(rect.left_top(), Align2::LEFT_TOP, "No data burst yet", FontId::proportional(12.0), DIM);
+            return;
+        };
+        let big = p.layout_no_wrap(name, FontId::proportional(20.0), GOOD);
+        let w = big.size().x;
+        p.galley(rect.left_top(), big, GOOD);
+        p.text(pos2(rect.left() + w + 8.0, rect.top() + 20.0), Align2::LEFT_BOTTOM, rate, FontId::monospace(15.0), WARN);
+        let mut x = rect.left();
+        let mut y = rect.top() + 28.0;
+        for (text, colour) in tags {
+            let g = p.layout_no_wrap(text, FontId::monospace(11.0), colour);
+            let box_w = g.size().x + 8.0;
+            // Row 1: level, interval, guard. Row 2: frames and rate.
+            if (colour == DIM && x > rect.left() && y < rect.top() + 40.0) || x + box_w > rect.right() {
+                x = rect.left();
+                y += 20.0;
+            }
+            let r = Rect::from_min_size(pos2(x, y), vec2(box_w, 16.0));
+            p.rect_stroke(r, 1.0, Stroke::new(1.0, colour), StrokeKind::Inside);
+            p.galley(pos2(x + 4.0, y + 8.0 - g.size().y / 2.0), g, colour);
+            x += box_w + 4.0;
         }
     }
 
@@ -862,9 +937,9 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             let w = ui.available_width();
             // Top: figures and constellation.
-            let top_h = 268.0;
+            let (top_h, con_w) = (342.0, 268.0);
             let (top, _) = ui.allocate_exact_size(vec2(w, top_h), Sense::hover());
-            let split = top.left() + w - top_h - 8.0;
+            let split = top.left() + w - con_w - 8.0;
             self.info(ui, Rect::from_min_max(top.min, pos2(split, top.bottom())));
             self.constellation(ui, Rect::from_min_max(pos2(split + 8.0, top.top()), top.max));
             ui.add_space(6.0);
