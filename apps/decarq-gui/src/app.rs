@@ -18,6 +18,8 @@ const GOOD: Color32 = Color32::from_rgb(0x5d, 0xca, 0xa5);
 const WARN: Color32 = Color32::from_rgb(0xef, 0x9f, 0x27);
 const BAD: Color32 = Color32::from_rgb(0xe2, 0x4b, 0x4a);
 const BLUE: Color32 = Color32::from_rgb(0x37, 0x8a, 0xdd);
+/// The empty part of a bar.
+const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
 
 const CHANNELS: [&str; 8] = ["awgn", "mq", "mm", "md", "nvis", "hm", "hd", "flutter"];
 
@@ -174,87 +176,168 @@ impl App {
         p.rect_stroke(rect, 6.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
         let mono = FontId::monospace(12.0);
         let head = FontId::proportional(12.0);
-        let col = rect.width() / 2.0;
-        let block = |x: f32, y: f32, title: &str, rows: &[(&str, String, Color32)]| {
-            p.text(pos2(x, y), Align2::LEFT_TOP, title, head.clone(), BLUE);
-            for (i, (k, val, colour)) in rows.iter().enumerate() {
-                let yy = y + 18.0 + 16.0 * i as f32;
-                p.text(pos2(x, yy), Align2::LEFT_TOP, *k, mono.clone(), DIM);
-                p.text(pos2(x + 104.0, yy), Align2::LEFT_TOP, val, mono.clone(), *colour);
+        let gap = 14.0;
+        let col_w = (rect.width() - 24.0 - 2.0 * gap) / 3.0;
+        let x_of = |c: usize| rect.left() + 12.0 + c as f32 * (col_w + gap);
+        let y0 = rect.top() + 10.0;
+        const ROW_H: f32 = 28.0;
+        let title = |c: usize, text: &str| {
+            p.text(pos2(x_of(c), y0), Align2::LEFT_TOP, text, head.clone(), BLUE);
+        };
+        // One figure: name at the left, value at the right, and below them a
+        // bar. `fill` is the part from `from` to `to`, each 0 to 1.
+        let line = |c: usize, row: usize, name: &str, value: String, colour: Color32| -> Rect {
+            let y = y0 + 20.0 + row as f32 * ROW_H;
+            p.text(pos2(x_of(c), y), Align2::LEFT_TOP, name, mono.clone(), DIM);
+            p.text(pos2(x_of(c) + col_w, y), Align2::RIGHT_TOP, value, mono.clone(), colour);
+            Rect::from_min_size(pos2(x_of(c), y + 16.0), vec2(col_w, 6.0))
+        };
+        let bar = |track: Rect, from: f32, to: f32, colour: Color32| {
+            p.rect_filled(track, 3.0, TRACK);
+            let (a, b) = (from.clamp(0.0, 1.0), to.clamp(0.0, 1.0));
+            if b > a {
+                let part = Rect::from_min_max(pos2(track.left() + a * track.width(), track.top()), pos2(track.left() + b * track.width(), track.bottom()));
+                p.rect_filled(part, 3.0, colour);
             }
         };
+        let none = |track: Rect| {
+            p.rect_filled(track, 3.0, TRACK);
+        };
+        // Squares, for counts.
+        let cells = |track: Rect, colours: &[Color32]| {
+            let n = colours.len().max(1) as f32;
+            let w = ((track.width() - (n - 1.0) * 2.0) / n).min(12.0);
+            for (i, &colour) in colours.iter().enumerate() {
+                p.rect_filled(Rect::from_min_size(pos2(track.left() + i as f32 * (w + 2.0), track.top() - 1.0), vec2(w, 8.0)), 1.5, colour);
+            }
+        };
+
         let (out, inn, snr) = v.levels;
         let live = v.state != State::Idle && v.state != State::Calling;
-        let turn = match v.state {
-            State::Sending => "this station",
-            State::Offering => "offered",
-            State::Receiving => "other station",
-            _ => "-",
-        };
-        // Margin: the smoothed SNR against the SNR at which the rate control
-        // selects the level of the incoming data.
         // No incoming data burst yet: no level in and no margin.
         let got = live && v.report.is_some();
         let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|m| got && m.is_finite());
-        let next = LEVELS.get(inn + 1).map(|l| l.snr_db - snr).filter(|m| got && m.is_finite());
-        let x0 = rect.left() + 12.0;
-        let x1 = rect.left() + col + 6.0;
-        let y0 = rect.top() + 10.0;
-        block(
-            x0,
-            y0,
-            "Link",
-            &[
-                ("Level out", if live { level_name(out) } else { "-".into() }, TEXT),
-                ("Level in", if got { level_name(inn) } else { "-".into() }, TEXT),
-                ("Rate", format!("{:.0} bit/s", v.rate), TEXT),
-                ("Turn", turn.to_string(), TEXT),
-                ("Queue", format!("{} B", v.queue), TEXT),
-                (
-                    "Margin",
-                    margin.map_or("-".into(), |m| format!("{m:+.1} dB")),
-                    margin.map_or(DIM, |m| if m >= 1.0 { GOOD } else if m >= -1.0 { WARN } else { BAD }),
-                ),
-                ("Next level", next.map_or("-".into(), |n| format!("{n:.1} dB more")), DIM),
-            ],
-        );
-        let r = v.report.as_ref();
-        let fec: Vec<(&str, String, Color32)> = match r.and_then(|r| LEVELS.get(r.level).map(|l| (r, l))) {
-            Some((r, l)) => {
-                let all = r.frames_ok == r.frames;
-                vec![
-                    ("Code", code_name(l), TEXT),
-                    ("Frames", format!("{} of {} right", r.frames_ok, r.frames), if all { GOOD } else { WARN }),
-                    (
-                        "Bits corrected",
-                        if r.bits > 0 { format!("{:.2} %", 100.0 * r.bit_errors as f32 / r.bits as f32) } else { "-".into() },
-                        TEXT,
-                    ),
-                    ("Bursts added", format!("{}", r.bursts_added), if r.bursts_added > 1 { WARN } else { TEXT }),
-                    ("Pilot SNR", r.pilot_snr_db.map_or("-".into(), |s| format!("{s:.1} dB")), TEXT),
-                    ("Repeats out", if v.bursts.0 > 0 { format!("{:.0} %", 100.0 * v.bursts.1 as f32 / v.bursts.0 as f32) } else { "-".into() }, TEXT),
-                ]
+        let top = LEVELS.len() as f32;
+        let dash = || "-".to_string();
+
+        // ---- Link
+        title(0, "Link");
+        let t = line(0, 0, "Level out", if live { level_name(out) } else { dash() }, TEXT);
+        if live {
+            bar(t, 0.0, (out + 1) as f32 / top, WARN);
+        } else {
+            none(t);
+        }
+        let t = line(0, 1, "Level in", if got { level_name(inn) } else { dash() }, TEXT);
+        if got {
+            bar(t, 0.0, (inn + 1) as f32 / top, GOOD);
+        } else {
+            none(t);
+        }
+        // Margin: -5 to +10 dB, with the zero at one third.
+        let colour = margin.map_or(DIM, |m| if m >= 1.0 { GOOD } else if m >= -1.0 { WARN } else { BAD });
+        let t = line(0, 2, "Margin", margin.map_or(dash(), |m| format!("{m:+.1} dB")), colour);
+        match margin {
+            Some(m) => {
+                let z: f32 = 1.0 / 3.0;
+                let f = (m + 5.0) / 15.0;
+                bar(t, z.min(f), z.max(f), colour);
+                p.line_segment([pos2(t.left() + z * t.width(), t.top() - 2.0), pos2(t.left() + z * t.width(), t.bottom() + 2.0)], Stroke::new(1.0, DIM));
             }
-            None => vec![("Code", "-".into(), DIM), ("Frames", "-".into(), DIM), ("Bits corrected", "-".into(), DIM)],
+            None => none(t),
+        }
+        // Rate against the rate of the top level.
+        let full = LEVELS.last().map_or(1.0, |l| l.net_rate(Profile::P2400) as f32);
+        let t = line(0, 3, "Rate", format!("{:.0} bit/s", v.rate), TEXT);
+        bar(t, 0.0, v.rate / full, GOOD);
+        // Queue on a log scale: 10 B to 100 kB.
+        let t = line(0, 4, "Queue", format!("{} B", v.queue), TEXT);
+        bar(t, 0.0, if v.queue > 0 { ((v.queue as f32).log10() - 1.0) / 4.0 } else { 0.0 }, BLUE);
+        let t = line(0, 5, "Repeats out", if v.bursts.0 > 0 { format!("{:.0} %", 100.0 * v.bursts.1 as f32 / v.bursts.0 as f32) } else { dash() }, TEXT);
+        if v.bursts.0 > 0 {
+            bar(t, 0.0, v.bursts.1 as f32 / v.bursts.0 as f32, WARN);
+        } else {
+            none(t);
+        }
+        let (turn, colours) = match v.state {
+            State::Sending => ("this station", [WARN, TRACK]),
+            State::Offering => ("offered", [WARN, GOOD]),
+            State::Receiving => ("other station", [TRACK, GOOD]),
+            _ => ("-", [TRACK, TRACK]),
         };
-        block(x1, y0, "FEC, last data burst in", &fec);
-        let y1 = y0 + 18.0 + 16.0 * 7.0 + 10.0;
+        let t = line(0, 6, "Turn", turn.to_string(), TEXT);
+        p.rect_filled(Rect::from_min_max(t.min, pos2(t.center().x - 1.0, t.bottom())), 3.0, colours[0]);
+        p.rect_filled(Rect::from_min_max(pos2(t.center().x + 1.0, t.top()), t.max), 3.0, colours[1]);
+
+        // ---- FEC
+        title(1, "FEC, last data burst in");
+        match v.report.as_ref().and_then(|r| LEVELS.get(r.level).map(|l| (r, l))) {
+            Some((r, l)) => {
+                // The code rate as the bar: information bits of the code bits.
+                let t = line(1, 0, "Code", code_name(l), TEXT);
+                bar(t, 0.0, l.frame.k() as f32 / l.bits as f32, BLUE);
+                let all = r.frames_ok == r.frames;
+                let t = line(1, 1, "Frames right", format!("{} of {}", r.frames_ok, r.frames), if all { GOOD } else { WARN });
+                let squares: Vec<Color32> = (0..r.frames).map(|i| if i < r.frames_ok { GOOD } else { BAD }).collect();
+                cells(t, &squares);
+                // Wrong code bits before the decoder, on a 0 to 20 % scale.
+                let share = if r.bits > 0 { r.bit_errors as f32 / r.bits as f32 } else { 0.0 };
+                let t = line(1, 2, "Bits corrected", if r.bits > 0 { format!("{:.2} %", 100.0 * share) } else { dash() }, TEXT);
+                bar(t, 0.0, share / 0.2, if share < 0.05 { GOOD } else if share < 0.1 { WARN } else { BAD });
+                let t = line(1, 3, "Bursts added", format!("{}", r.bursts_added), if r.bursts_added > 1 { WARN } else { TEXT });
+                let squares: Vec<Color32> = (0..4).map(|i| if i < r.bursts_added { if i == 0 { GOOD } else { WARN } } else { TRACK }).collect();
+                cells(t, &squares);
+                // -5 to 40 dB.
+                let t = line(1, 4, "Pilot SNR", r.pilot_snr_db.map_or(dash(), |s| format!("{s:.1} dB")), TEXT);
+                match r.pilot_snr_db {
+                    Some(s) => bar(t, 0.0, (s + 5.0) / 45.0, GOOD),
+                    None => none(t),
+                }
+                let t = line(1, 5, "Symbols shown", format!("{}", r.points.len()), TEXT);
+                bar(t, 0.0, r.points.len() as f32 / 6000.0, BLUE);
+            }
+            None => {
+                for (i, name) in ["Code", "Frames right", "Bits corrected", "Bursts added", "Pilot SNR"].iter().enumerate() {
+                    none(line(1, i, name, dash(), DIM));
+                }
+            }
+        }
+
+        // ---- Sounding
+        title(2, "Sounding, last burst heard");
         let h = v.heard.as_ref();
-        block(
-            x0,
-            y1,
-            "Sounding, last burst heard",
-            &[
-                ("Burst", h.map_or("-".into(), |h| format!("{}, {:.0} s ago", h.what, (v.time - h.time).max(0.0))), TEXT),
-                ("SNR", h.map_or("-".into(), |h| format!("{:.1} dB", h.snr_db)), TEXT),
-                ("Delay span", h.map_or("-".into(), |h| format!("{:.2} ms", h.span_ms)), TEXT),
-                ("Doppler", h.map_or("-".into(), |h| format!("{:.2} Hz", h.doppler_hz)), TEXT),
-                ("Offset", h.map_or("-".into(), |h| format!("{:+.1} Hz", h.offset_hz)), TEXT),
-            ],
-        );
+        let _ = line(2, 0, "Burst", h.map_or(dash(), |h| format!("{}, {:.0} s ago", h.what, (v.time - h.time).max(0.0))), TEXT);
+        // -20 to 40 dB.
+        let t = line(2, 1, "SNR", h.map_or(dash(), |h| format!("{:.1} dB", h.snr_db)), TEXT);
+        match h {
+            Some(h) => bar(t, 0.0, (h.snr_db + 20.0) / 60.0, GOOD),
+            None => none(t),
+        }
+        // Against the 4 ms guard of the OFDM levels.
+        let t = line(2, 2, "Delay span", h.map_or(dash(), |h| format!("{:.2} of 4 ms", h.span_ms)), TEXT);
+        match h {
+            Some(h) => bar(t, 0.0, h.span_ms / 4.0, if h.span_ms < 3.0 { GOOD } else if h.span_ms < 4.0 { WARN } else { BAD }),
+            None => none(t),
+        }
+        // 0 to 5 Hz.
+        let t = line(2, 3, "Doppler", h.map_or(dash(), |h| format!("{:.2} Hz", h.doppler_hz.abs())), TEXT);
+        match h {
+            Some(h) => bar(t, 0.0, h.doppler_hz.abs() / 5.0, if h.doppler_hz.abs() < 2.0 { GOOD } else { WARN }),
+            None => none(t),
+        }
+        // -100 to +100 Hz, zero at the centre.
+        let t = line(2, 4, "Offset", h.map_or(dash(), |h| format!("{:+.1} Hz", h.offset_hz)), TEXT);
+        match h {
+            Some(h) => {
+                let f = (h.offset_hz + 100.0) / 200.0;
+                bar(t, f.min(0.5) - 0.01, f.max(0.5) + 0.01, BLUE);
+            }
+            None => none(t),
+        }
         // The path profile.
-        p.text(pos2(x1, y1), Align2::LEFT_TOP, "Path profile", head, BLUE);
-        let plot = Rect::from_min_max(pos2(x1, y1 + 20.0), pos2(rect.right() - 12.0, y1 + 18.0 + 16.0 * 5.0 - 14.0));
+        let y = y0 + 20.0 + 5.0 * ROW_H;
+        p.text(pos2(x_of(2), y), Align2::LEFT_TOP, "Paths", mono.clone(), DIM);
+        let plot = Rect::from_min_max(pos2(x_of(2), y + 16.0), pos2(x_of(2) + col_w, rect.bottom() - 26.0));
         p.line_segment([plot.left_bottom(), plot.right_bottom()], Stroke::new(1.0, EDGE));
         if let Some(h) = h {
             let top = h.taps.iter().map(|t| t.1).fold(1e-9, f32::max);
@@ -267,7 +350,7 @@ impl App {
                 p.line_segment([pos2(x, plot.bottom()), pos2(x, plot.bottom() - hgt)], Stroke::new(4.0, BLUE));
             }
             p.text(plot.left_bottom() + vec2(0.0, 3.0), Align2::LEFT_TOP, format!("{lo:.1} ms"), FontId::monospace(11.0), DIM);
-            p.text(plot.right_bottom() + vec2(0.0, 3.0), Align2::RIGHT_TOP, format!("{hi:.1} ms, 30 dB range"), FontId::monospace(11.0), DIM);
+            p.text(plot.right_bottom() + vec2(0.0, 3.0), Align2::RIGHT_TOP, format!("{hi:.1} ms, 30 dB"), FontId::monospace(11.0), DIM);
         }
     }
 
