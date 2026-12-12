@@ -61,6 +61,8 @@ pub struct App {
     monitor: std::sync::Arc<crate::monitor::Shared>,
     /// The open speakers, or why they did not open.
     speakers: Option<Result<(cpal::Stream, String), String>>,
+    /// The test window: Setup can select the simulated link.
+    test: bool,
 }
 
 fn level_name(i: usize) -> String {
@@ -142,7 +144,7 @@ fn heat(v: u8) -> Color32 {
 }
 
 impl App {
-    pub fn new(handle: Handle, speed: f32, auto: bool, monitor: std::sync::Arc<crate::monitor::Shared>, settings: Settings, sim: (String, f32)) -> App {
+    pub fn new(handle: Handle, speed: f32, auto: bool, monitor: std::sync::Arc<crate::monitor::Shared>, settings: Settings, sim: (String, f32), test: bool) -> App {
         let view = handle.view.lock().unwrap().clone();
         let snr = view.snr_db;
         App {
@@ -171,6 +173,7 @@ impl App {
             sim,
             monitor,
             speakers: None,
+            test,
         }
     }
 
@@ -857,12 +860,14 @@ impl App {
         egui::Window::new("Setup").open(&mut open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
             let d = &mut self.draft;
             egui::Grid::new("setup").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Mode");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.real, false, "Simulated link");
-                    ui.radio_value(&mut d.real, true, "Sound card");
-                });
-                ui.end_row();
+                if self.test {
+                    ui.label("Mode");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut d.real, false, "Simulated link");
+                        ui.radio_value(&mut d.real, true, "Sound card");
+                    });
+                    ui.end_row();
+                }
                 ui.label("My callsign");
                 ui.add(egui::TextEdit::singleline(&mut d.call).desired_width(110.0));
                 d.call = d.call.to_uppercase();

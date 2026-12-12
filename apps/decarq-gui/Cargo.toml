@@ -7,9 +7,16 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "decarq-gui"
 path = "src/main.rs"
+
+[[bin]]
+name = "decarq-gui-test"
+path = "src/test.rs"
 
 [dependencies]
 decarq-core.workspace = true

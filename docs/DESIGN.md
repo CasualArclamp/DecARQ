@@ -869,7 +869,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | `decarq-link` | ARQ, incremental redundancy, rate control, broadcast, authentication |
 | `decarq-host` | TCP API and KISS |
 | `decarq-cli` | Headless modem and the measurement commands |
-| `decarq-gui` | The window. Mockups come first. |
+| `decarq-gui` | The window: `decarq-gui` (the station) and `decarq-gui-test` (the test window). Mockups come first. |
 
 ## 11. Milestones
 
@@ -896,9 +896,27 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 - The channel model has no sound-card clock offset. The DSSS receiver has no
   chip-time loop. A 100 ppm offset moves the chips by 0.3 chip in 1.5 s.
 
-## The window (`decarq-gui`)
+## The window (`decarq-gui` and `decarq-gui-test`)
 
-The window runs two stations through the channel model. It has no sound card and no PTT at this time.
+Rory: "remove the test options in the real exe and have a testing gui just
+for us". The window code is one library with two exes:
+
+| Exe | For | Link | Test options |
+|---|---|---|---|
+| `decarq-gui` | Operators, the release | Sound card only | None |
+| `decarq-gui-test` | Us, not for a release | Simulated link at the start; Setup can select the sound card | All |
+
+The test options are:
+
+- the channel model, SNR and clock controls
+- the "Far sends 2 kB" button
+- the mode choice in Setup
+- the flags `--channel`, `--snr`, `--speed` and `--auto`
+
+The station window ignores the test flags. The two exes use the same settings
+file.
+
+The test window runs two stations through the channel model.
 
 - Top left: the link figures, the FEC figures of the last incoming data burst, the sounding figures and the path profile.
 - Top right: the constellation of the last incoming data burst.
@@ -913,13 +931,14 @@ The sound has gaps when the clock is not 1x.
 
 For a run with nobody at the keyboard:
 
-    decarq-gui --auto --channel mm --snr 22 --speed 2
+    decarq-gui-test --auto --channel mm --snr 22 --speed 2
 
 Add `--monitor --volume 0.3` to start with the monitor on.
 
 ## The real station (sound card and PTT)
 
-**Setup** in the window selects the mode (simulated link or sound card), the callsign, the two audio devices, the drive, the PTT method and the TX delay.
+**Setup** in the window selects the callsign, the two audio devices, the drive, the PTT method and the TX delay.
+In the test window, Setup also selects the mode (simulated link or sound card).
 The settings are in `%APPDATA%\DecARQ\settings.txt`.
 
 - **Audio in:** the first channel of the input device, to 48 kHz, then to 12 kHz complex baseband with the centre at 1500 Hz.
@@ -937,9 +956,9 @@ all 21 sessions connect, deliver the right bytes and close. The listener uses 0.
 Measured through two VB-Audio cables with two instances of the window and no PTT:
 connect, a 3050 byte data burst at level 15, ACK and turns, with no repeat.
 
-For a run with nobody at the keyboard:
+For a run with nobody at the keyboard (the test window: `--auto` is a test flag):
 
-    decarq-gui --real --call AB1CDE --to XY9ZZZ --in "CABLE-B Output (VB-Audio Virtual Cable B)" --out "CABLE-A Input (VB-Audio Virtual Cable A)" --ptt none --auto
+    decarq-gui-test --real --call AB1CDE --to XY9ZZZ --in "CABLE-B Output (VB-Audio Virtual Cable B)" --out "CABLE-A Input (VB-Audio Virtual Cable A)" --ptt none --auto
 
 Set `DECARQ_LOG=file` to get the burst log in a file.
 
