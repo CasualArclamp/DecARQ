@@ -17,12 +17,15 @@ use std::time::Duration;
 pub const LOCAL: &str = "AB1CDE";
 pub const FAR: &str = "XY9ZZZ/P";
 
-/// Columns of a waterfall row: 0 to 3000 Hz of audio.
-pub const BINS: usize = 256;
+/// Columns of a waterfall row: 0 to 3000 Hz of audio, 2.9 Hz each. This is
+/// more than the pixels of a wide window, so each pixel gets one bin or more.
+pub const BINS: usize = 1024;
+/// The FFT of a row, with zeros after the samples.
+const NFFT: usize = 4096;
 /// Samples of a row at 12 kHz: 85 ms.
 const ROW: usize = 1024;
-/// Rows that the window keeps: about 20 s.
-pub const ROWS: usize = 240;
+/// Rows that the window keeps: one for each pixel row of a tall waterfall.
+pub const ROWS: usize = 1200;
 
 pub enum Cmd {
     Connect,
@@ -223,7 +226,7 @@ impl Engine {
     fn air(&mut self, audio: &[C32], on_air: Option<(String, bool)>) {
         for chunk in audio.chunks(ROW) {
             self.monitor.push(chunk, 0.25 / self.ref_power.sqrt().max(1e-9));
-            let mut x = vec![C32::ZERO; ROW];
+            let mut x = vec![C32::ZERO; NFFT];
             for (i, (o, v)) in x.iter_mut().zip(chunk).enumerate() {
                 let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / ROW as f32).cos();
                 *o = v * w;
@@ -233,7 +236,7 @@ impl Engine {
             let db: Vec<f32> = (0..BINS)
                 .map(|b| {
                     let k = b as isize - (BINS / 2) as isize;
-                    10.0 * (x[k.rem_euclid(ROW as isize) as usize].norm_sqr() / ROW as f32 + 1e-12).log10()
+                    10.0 * (x[k.rem_euclid(NFFT as isize) as usize].norm_sqr() / ROW as f32 + 1e-12).log10()
                 })
                 .collect();
             if on_air.is_none() || self.floor_db.is_nan() {

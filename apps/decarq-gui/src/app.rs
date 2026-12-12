@@ -2,7 +2,7 @@
 //! top, meters and burst lamps in the middle, the waterfall and the terminal
 //! below, and a status bar.
 
-use crate::engine::{BINS, Cmd, FAR, Handle, LOCAL, ROWS, View};
+use crate::engine::{BINS, Cmd, FAR, Handle, LOCAL, View};
 use decarq_core::Profile;
 use decarq_link::station::State;
 use decarq_link::{LEVELS, Level, Wave};
@@ -26,6 +26,7 @@ pub struct App {
     view: View,
     texture: Option<TextureHandle>,
     image: ColorImage,
+    drawn_size: [usize; 2],
     drawn_rows: u64,
     entry: String,
     snr: f32,
@@ -68,7 +69,8 @@ impl App {
             handle,
             view,
             texture: None,
-            image: ColorImage::filled([BINS, ROWS], heat(0)),
+            image: ColorImage::filled([8, 8], heat(0)),
+            drawn_size: [0, 0],
             drawn_rows: 0,
             entry: String::new(),
             snr,
@@ -353,19 +355,45 @@ impl App {
     }
 
     fn waterfall(&mut self, ui: &mut Ui, height: f32) {
-        // Bring the picture up to date: the newest row is at the top.
-        if self.view.rows_total != self.drawn_rows {
+        let (response, p) = ui.allocate_painter(vec2(ui.available_width(), height), Sense::hover());
+        // The picture has exactly the physical pixels of the widget: no scale
+        // on the GPU, so no row or bin drops out.
+        let ppp = ui.ctx().pixels_per_point();
+        let rect = Rect::from_min_max(
+            pos2((response.rect.left() * ppp).round() / ppp, (response.rect.top() * ppp).round() / ppp),
+            pos2((response.rect.right() * ppp).round() / ppp, (response.rect.bottom() * ppp).round() / ppp),
+        );
+        let size = [((rect.width() * ppp).round() as usize).max(8), ((rect.height() * ppp).round() as usize).max(8)];
+        if self.view.rows_total != self.drawn_rows || size != self.drawn_size {
             self.drawn_rows = self.view.rows_total;
-            for (y, row) in self.view.rows.iter().rev().enumerate() {
-                for (x, &v) in row.iter().enumerate() {
-                    self.image.pixels[y * BINS + x] = heat(v);
+            self.drawn_size = size;
+            let [w, h] = size;
+            let mut pixels = vec![heat(0); w * h];
+            // One row of data for each pixel row, the newest at the top.
+            for (y, row) in self.view.rows.iter().rev().take(h).enumerate() {
+                for x in 0..w {
+                    // The strongest of the bins in this pixel; with fewer
+                    // bins than pixels, between two bins.
+                    let a = x * BINS / w;
+                    let b = ((x + 1) * BINS / w).max(a + 1).min(BINS);
+                    let v = if BINS >= w {
+                        row[a..b].iter().copied().max().unwrap_or(0)
+                    } else {
+                        let f = (x as f32 + 0.5) * BINS as f32 / w as f32 - 0.5;
+                        let i = (f.max(0.0) as usize).min(BINS - 2);
+                        let u = (f - i as f32).clamp(0.0, 1.0);
+                        (f32::from(row[i]) * (1.0 - u) + f32::from(row[i + 1]) * u) as u8
+                    };
+                    pixels[y * w + x] = heat(v);
                 }
             }
+            self.image = ColorImage::new(size, pixels);
+            match &mut self.texture {
+                Some(t) => t.set(self.image.clone(), TextureOptions::NEAREST),
+                None => self.texture = Some(ui.ctx().load_texture("waterfall", self.image.clone(), TextureOptions::NEAREST)),
+            }
         }
-        let texture = self.texture.get_or_insert_with(|| ui.ctx().load_texture("waterfall", self.image.clone(), TextureOptions::LINEAR));
-        texture.set(self.image.clone(), TextureOptions::LINEAR);
-        let (response, p) = ui.allocate_painter(vec2(ui.available_width(), height), Sense::hover());
-        let rect = response.rect;
+        let Some(texture) = &self.texture else { return };
         p.image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         // The limits of the profile: 1500 Hz centre, on a 0 to 3000 Hz axis.
         let half = Profile::P2400.width_hz() as f32 / 2.0;
