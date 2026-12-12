@@ -34,6 +34,21 @@ mod monitor;
 /// simulated link and its options. Else the station has the sound card only,
 /// and it takes no test flag.
 pub fn run(test: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // The window has no console: a panic goes to %APPDATA%\DecARQ\crash.txt
+    // too, with the time and the version.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("DecARQ")) {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.txt")) {
+                use std::io::Write;
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+                let _ = writeln!(f, "unix time {secs}, DecARQ {}, thread {thread}: {info}", env!("CARGO_PKG_VERSION"));
+            }
+        }
+        default_hook(info);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| if test || !matches!(name, "--channel" | "--snr" | "--speed") { args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned() } else { None };
     let channel = value("--channel").unwrap_or_else(|| "mq".to_string());

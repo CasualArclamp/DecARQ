@@ -395,7 +395,8 @@ impl Engine {
                 && (k + 1) % (PEEK / HOP) == 0
                 && let Some(looker) = self.st[0].looker()
             {
-                self.look.ask(looker, &audio[..(k + 1) * HOP]);
+                // The last chunk can be shorter than HOP.
+                self.look.ask(looker, &audio[..k * HOP + chunk.len()]);
             }
             if let Some(live) = self.look.take() {
                 self.view.lock().unwrap().live = live;
