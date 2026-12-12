@@ -6,6 +6,8 @@
 //!   callsign connects.
 //! - [`Sync`]: the user station. It sends its outbox and gets its mail.
 
+pub mod gateway;
+
 use decarq_chat::{crc32, decode, encode};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,7 +39,7 @@ pub fn is_call(text: &str) -> bool {
 }
 
 /// A callsign as a folder name.
-fn folder(call: &str) -> String {
+pub(crate) fn folder(call: &str) -> String {
     call.to_ascii_uppercase().replace('/', "_")
 }
 
@@ -57,7 +59,9 @@ impl Message {
         let secs = now_secs();
         let one_line = |t: &str| t.replace(['\r', '\n'], " ");
         let mut m = Message { id: String::new(), from: one_line(from), to: one_line(to), date: date(secs), subject: one_line(subject), body: body.replace("\r\n", "\n") };
-        m.id = format!("{}-{secs:x}-{:08x}", folder(from), crc32(0, m.text().as_bytes()));
+        // The identifier is also a file name: letters and digits only.
+        let name: String = from.chars().filter(char::is_ascii_alphanumeric).take(20).collect::<String>().to_ascii_uppercase();
+        m.id = format!("{name}-{secs:x}-{:08x}", crc32(0, m.text().as_bytes()));
         m
     }
 
@@ -139,7 +143,7 @@ impl Store {
     }
 }
 
-fn deflate(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn deflate(bytes: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
     let _ = e.write_all(bytes);
     e.finish().unwrap_or_default()
@@ -254,16 +258,18 @@ impl Parser {
 pub struct Mailbox {
     pub store: Store,
     pub call: String,
+    /// The mailbox has an internet gateway (see [`gateway`]).
+    pub internet: bool,
 }
 
 /// The folder of the mail that waits for a callsign.
-fn held(call: &str) -> String {
+pub(crate) fn held(call: &str) -> String {
     format!("held/{}", folder(call))
 }
 
 impl Mailbox {
     pub fn new(root: impl Into<PathBuf>, call: &str) -> Mailbox {
-        Mailbox { store: Store::new(root), call: call.to_ascii_uppercase() }
+        Mailbox { store: Store::new(root), call: call.to_ascii_uppercase(), internet: false }
     }
 
     /// The answer to one frame of `peer`, and a line for the log.
@@ -284,13 +290,20 @@ impl Mailbox {
                 if to.is_empty() || to.len() > 20 {
                     return err("no recipient, or more than 20");
                 }
-                if let Some(bad) = to.iter().find(|t| !is_call(t)) {
-                    return if bad.contains('@') { err("no internet gateway at this mailbox") } else { err("not a callsign") };
+                if let Some(bad) = to.iter().find(|t| !is_call(t) && !gateway::is_address(t)) {
+                    return if bad.contains('@') { err("not an address") } else { err("not a callsign") };
                 }
-                for t in &to {
-                    if self.store.put(&held(t), &m).is_err() {
-                        return err("mailbox cannot write");
-                    }
+                let (calls, addresses): (Vec<&String>, Vec<&String>) = to.iter().partition(|t| is_call(t));
+                if !addresses.is_empty() && !self.internet {
+                    return err("no internet gateway at this mailbox");
+                }
+                let mut done = calls.iter().try_for_each(|t| self.store.put(&held(t), &m));
+                if !addresses.is_empty() {
+                    // The answers of these addresses can come back to this station.
+                    done = done.and_then(|()| addresses.iter().try_for_each(|a| gateway::accept(&self.store, &m.from, a))).and_then(|()| self.store.put("internet-out", &m));
+                }
+                if done.is_err() {
+                    return err("mailbox cannot write");
                 }
                 (vec![Frame::new("OK", &[&m.id])], format!("{peer}: message {} for {}", m.id, to.join(", ")))
             }

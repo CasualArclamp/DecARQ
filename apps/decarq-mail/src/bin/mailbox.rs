@@ -4,7 +4,8 @@
 //! Flags: --host H (127.0.0.1), --port P (8515), --dir D (where the mail is).
 
 use decarq_chat::{Client, Event};
-use decarq_mail::{Frame, Mailbox, Parser, date, default_dir};
+use decarq_mail::gateway::{Config, EXAMPLE, Gateway};
+use decarq_mail::{Frame, Mailbox, Parser, Store, date, default_dir};
 use std::path::PathBuf;
 
 fn stamp() -> String {
@@ -23,6 +24,22 @@ fn main() {
     let dir = value("--dir").map_or_else(|| default_dir("mailbox"), PathBuf::from);
     println!("mail folder: {}", dir.display());
     println!("waits for the modem on {host}:{port}");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("gateway-example.txt"), EXAMPLE);
+    let config = match Config::load(&dir) {
+        Ok(Some(c)) => {
+            println!("internet gateway: {} (answers come to {})", c.address, c.plus("CALL"));
+            Some(c)
+        }
+        Ok(None) => {
+            println!("no internet gateway: there is no gateway.txt (see gateway-example.txt)");
+            None
+        }
+        Err(why) => {
+            println!("no internet gateway: gateway.txt: {why}");
+            None
+        }
+    };
 
     let client = Client::start_raw(&host, port, || {});
     let mut mailbox: Option<Mailbox> = None;
@@ -34,7 +51,21 @@ fn main() {
             Event::Tcp(up) => println!("{}  modem {}", stamp(), if up { "connected" } else { "gone" }),
             Event::MyCall(call) => {
                 println!("{}  mailbox of {call}", stamp());
-                mailbox = Some(Mailbox::new(dir.clone(), &call));
+                let mut m = Mailbox::new(dir.clone(), &call);
+                m.internet = config.is_some();
+                // One gateway thread, from the first time that the callsign is known.
+                if let (Some(c), true) = (config.clone(), mailbox.is_none()) {
+                    let gateway = Gateway::new(c, Store::new(dir.clone()), &call);
+                    std::thread::spawn(move || {
+                        loop {
+                            for line in gateway.round() {
+                                println!("{}  {line}", stamp());
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(gateway.cfg.poll));
+                        }
+                    });
+                }
+                mailbox = Some(m);
             }
             Event::State { state, peer: p } => {
                 let now = state == "CONNECTED" || state == "CLOSING";

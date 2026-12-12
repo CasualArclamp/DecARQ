@@ -7,6 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use decarq_chat::{Client, Event};
+use decarq_mail::gateway::is_address;
 use decarq_mail::{Frame, Message, Parser, Report, Store, Sync, default_dir, is_call};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 use std::collections::HashSet;
@@ -294,10 +295,8 @@ impl App {
         let to: Vec<&str> = self.draft.to.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
         self.draft.error = if to.is_empty() {
             "Type the callsign of the recipient.".into()
-        } else if to.iter().any(|t| t.contains('@')) {
-            "The mailbox has no internet gateway yet. Use callsigns.".into()
-        } else if let Some(bad) = to.iter().find(|t| !is_call(t)) {
-            format!("{bad} is not a callsign.")
+        } else if let Some(bad) = to.iter().find(|t| !is_call(t) && !is_address(t)) {
+            format!("{bad} is not a callsign or an address.")
         } else {
             String::new()
         };
@@ -305,7 +304,8 @@ impl App {
             return;
         }
         let from = if self.call.is_empty() { "ME" } else { &self.call };
-        let m = Message::new(from, &to.join(", ").to_uppercase(), self.draft.subject.trim(), &self.draft.body);
+        let to: Vec<String> = to.iter().map(|t| if is_call(t) { t.to_uppercase() } else { t.to_string() }).collect();
+        let m = Message::new(from, &to.join(", "), self.draft.subject.trim(), &self.draft.body);
         match self.store().put("outbox", &m) {
             Ok(()) => {
                 self.draft = Draft::default();
@@ -460,7 +460,7 @@ impl App {
         egui::Window::new("Write").open(&mut open).collapsible(false).default_width(480.0).show(ui.ctx(), |ui| {
             egui::Grid::new("write").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("To");
-                ui.add(TextEdit::singleline(&mut self.draft.to).hint_text("AB1CDE, CD2EFG").desired_width(f32::INFINITY));
+                ui.add(TextEdit::singleline(&mut self.draft.to).hint_text("AB1CDE, name@example.com").desired_width(f32::INFINITY));
                 ui.end_row();
                 ui.label("Subject");
                 ui.add(TextEdit::singleline(&mut self.draft.subject).desired_width(f32::INFINITY));

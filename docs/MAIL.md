@@ -1,11 +1,11 @@
 # Mail
 
-DecARQ mail has three parts. Part 1 is built. Parts 2 and 3 are the plan.
+DecARQ mail has three parts. All three are built. Part 2 is not tested with a real mail account.
 
 | Part | Function | Status |
 |---|---|---|
 | 1 | Mail between stations through a mailbox station | Built, tested through audio cables |
-| 2 | An internet gateway at the mailbox, for real email addresses | Design |
+| 2 | An internet gateway at the mailbox, for real email addresses | Built, tested with local test servers only |
 | 3 | A mail window (`decarq-mail`) | Built, tested through audio cables |
 
 ## Part 1: the mailbox station
@@ -80,7 +80,7 @@ The mailbox answers the commands in their sequence.
 - The callsign of the link is the identity of the user station.
 - The mailbox writes that callsign into the `From` line. A message cannot give a different sender.
 - A station sees and deletes only the mail for its own callsign.
-- A message for an address with `@` gets `ERR no internet gateway at this mailbox`, until part 2 is built.
+- A message for an address with `@` gets `ERR no internet gateway at this mailbox`, if the mailbox has no `gateway.txt`.
 
 ### Measured
 
@@ -124,12 +124,44 @@ A mail server at the gateway itself is not practical. Most home internet provide
 - **Later, for a gateway with its own name:** options B and C together. The users then get `CALL@your-domain`.
 - The gateway code is the same for the two: SMTP out and IMAP in, with the server names in a settings file.
 
-### How option A works
+### How the gateway works
 
-- **Out:** the gateway sends through SMTP with `Reply-To: box+AB1CDE@gmail.com`. A line at the end of the body tells the reader that the message came by amateur radio, in clear.
-- **In:** the gateway reads the mailbox with IMAP. The part after `+` is the callsign. The gateway puts the message in the folder of that callsign.
+The gateway is a part of `decarq-mailbox`. It starts when the mail folder has a file `gateway.txt`.
+
+- **Out:** a message for an address with `@` goes into a queue. The gateway sends it through SMTP with `Reply-To: box+AB1CDE@gmail.com`. Lines at the end of the body tell the reader that the message came by amateur radio, in clear.
+- **In:** the gateway reads the unseen messages of the mailbox with IMAP. The part after `+` is the callsign. The message then waits for that callsign.
 - **Accept list:** the gateway accepts incoming mail only from an address that the radio user wrote to before. Winlink uses the same rule. All other mail stays in the mailbox on the internet and does not go on the air.
-- **Size:** the gateway keeps only the plain text part, removes quoted text of earlier messages, and refuses a message that is too large.
+- **Size:** the gateway keeps only the plain text part, removes the quoted earlier message, and cuts the text at `max_bytes`.
+- **Refused mail:** if the mail server refuses a message, the radio user gets a note at the next visit.
+- **Limit:** not more than `max_per_day` messages go out in 24 hours.
+
+### Setup of the gateway
+
+1. Make a mail account that is only for the gateway.
+2. Set 2-step verification on, and make an app password for the account.
+3. Start `decarq-mailbox` one time. It writes `gateway-example.txt` into the mail folder.
+4. Copy `gateway-example.txt` to `gateway.txt`.
+5. Type the address and the app password into `gateway.txt`.
+6. Start `decarq-mailbox` again. The first lines tell you if the gateway is on.
+
+| Setting | Default | Function |
+|---|---|---|
+| `address` | | The address of the mailbox on the internet |
+| `user` | the address | The name for the sign-in |
+| `password` | | The app password |
+| `smtp_host`, `smtp_port` | port 587 | The SMTP server. Port 465 uses TLS from the start; other ports use STARTTLS |
+| `imap_host`, `imap_port` | port 993 | The IMAP server, with TLS |
+| `poll` | 120 | Seconds between two rounds |
+| `max_bytes` | 8000 | The largest text of an incoming message |
+| `max_per_day` | 100 | The largest number of outgoing messages in 24 hours |
+
+The password is in a text file on the gateway computer. It never goes on the air.
+
+### Measured
+
+- Unit tests with an SMTP server and an IMAP server on the same computer: the message goes out with the correct `Reply-To`, the answer of the accepted address comes in, and the mail of a stranger does not.
+- Through two VB-Audio cables with the same test servers: a radio user sent a message to an address, and got the answer at its next visit.
+- **Not tested:** a real mail account, TLS, and STARTTLS.
 
 ### Limits
 
