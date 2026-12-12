@@ -38,6 +38,16 @@ impl Listener {
         Listener { buf: Vec::new(), fresh: 0, since: None, wait_for: 0, looks: 0, busy_s: 0.0 }
     }
 
+    /// A burst that the station cannot read yet is in the buffer.
+    pub fn busy(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// The samples that the listener keeps.
+    pub fn samples(&self) -> &[C32] {
+        &self.buf
+    }
+
     /// Forgets the samples: the station sent a burst, or the audio had a gap.
     pub fn clear(&mut self) {
         self.buf.clear();

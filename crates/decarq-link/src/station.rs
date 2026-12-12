@@ -559,6 +559,11 @@ impl Station {
     }
 
     /// What the radio heard, and the time at which it ended.
+    /// A data burst that is still coming in, for a display only.
+    pub fn peek(&self, rx: &[C32]) -> Option<crate::Live> {
+        if matches!(self.state, State::Offering | State::Receiving) { self.rx.peek(rx) } else { None }
+    }
+
     pub fn hear(&mut self, rx: &[C32], end: f64) {
         self.hear_stream(rx, end, true);
     }

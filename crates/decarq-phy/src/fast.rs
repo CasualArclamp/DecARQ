@@ -209,8 +209,10 @@ impl Qam {
     }
 }
 
-/// Equalised points that the OFDM receiver keeps for a display.
-const POINTS: usize = 6000;
+/// Equalised points that the OFDM receiver keeps for a display: all cells of
+/// the longest burst (level 15: 14 frames of 5120 bits, 8960 cells), so the
+/// display shows each symbol (Rory: "build up all the symbols in the frame").
+const POINTS: usize = 9000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

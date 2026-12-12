@@ -26,6 +26,8 @@ const NFFT: usize = 4096;
 pub const ROW: usize = 1024;
 /// Samples from one row to the next: 60 rows a second.
 pub const HOP: usize = 200;
+/// The live display looks at a burst each 0.25 s of audio.
+const PEEK: usize = 3000;
 /// Rows that the window keeps: one for each pixel row of a tall waterfall.
 pub const ROWS: usize = 1200;
 
@@ -56,6 +58,8 @@ pub struct View {
     pub levels: (usize, usize, f32),
     pub heard: Option<Heard>,
     pub report: Option<DataReport>,
+    /// A data burst that is still coming in.
+    pub live: Option<decarq_link::Live>,
     pub queue: usize,
     pub sent_bytes: usize,
     pub received_bytes: usize,
@@ -90,6 +94,7 @@ pub fn blank_view(channel: &str, snr_db: f32) -> View {
         levels: (0, 0, f32::NAN),
         heard: None,
         report: None,
+        live: None,
         queue: 0,
         sent_bytes: 0,
         received_bytes: 0,
@@ -361,7 +366,14 @@ impl Engine {
     /// Puts what the local station hears into the waterfall, row by row, at
     /// the speed of the clock.
     fn air(&mut self, audio: &[C32], on_air: Option<(String, bool)>) {
-        for chunk in audio.chunks(HOP) {
+        // A burst of the far station: the local station looks at the part
+        // that is in, each `PEEK` samples, for the live display.
+        let far = on_air.as_ref().is_some_and(|(_, own)| !own);
+        for (k, chunk) in audio.chunks(HOP).enumerate() {
+            if far && (k + 1) % (PEEK / HOP) == 0 {
+                let live = self.st[0].peek(&audio[..(k + 1) * HOP]);
+                self.view.lock().unwrap().live = live;
+            }
             self.monitor.push(chunk, 0.25 / self.ref_power.sqrt().max(1e-9));
             let rows = self.fall.push(chunk, on_air.is_none());
             let level = 10.0 * (power(chunk) / self.ref_power + 1e-9).log10() - 14.0;
@@ -409,6 +421,7 @@ impl Engine {
         v.levels = self.st[0].levels();
         v.heard = self.st[0].heard.clone();
         v.report = self.st[0].report().cloned();
+        v.live = None;
         v.queue = self.st[0].waiting();
         v.sent_bytes = self.st[0].confirmed();
         v.received_bytes = self.local_rx;

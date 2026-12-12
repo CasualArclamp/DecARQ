@@ -91,6 +91,9 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let mut tx: Option<(String, f64)> = None; // label, earliest end
     let mut rx_show: Option<(String, f64)> = None;
     let mut heard_at = -1.0f64;
+    // The live display: a look at the burst that comes in, each 0.25 s.
+    let mut live: Option<decarq_link::Live> = None;
+    let mut peek_at = 0.0f64;
     let mut inbox: Vec<u8> = Vec::new();
     let mut history: VecDeque<(f64, usize)> = VecDeque::new();
     let (mut total, mut local_rx) = (0usize, 0usize);
@@ -172,7 +175,15 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
             }
             None => {
                 for chunk in x.chunks(1200) {
-                    ear.push(&mut st, chunk, now);
+                    if ear.push(&mut st, chunk, now) {
+                        live = None;
+                    }
+                }
+                if !ear.busy() {
+                    live = None;
+                } else if now - peek_at >= 0.25 {
+                    peek_at = now;
+                    live = st.peek(ear.samples());
                 }
                 speaker.push(&x, 1.0);
                 new_rows.extend(fall.push(&x, true));
@@ -253,6 +264,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
             v.levels = st.levels();
             v.heard = st.heard.clone();
             v.report = st.report().cloned();
+            v.live = live.clone();
             v.queue = st.waiting();
             v.sent_bytes = sent;
             v.received_bytes = local_rx;

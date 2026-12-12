@@ -22,6 +22,7 @@ use decarq_phy::dsss::{BLOCK_FAST, Dsss, detect, detect_block, identify, tone};
 use decarq_phy::mfsk::Mfsk;
 use decarq_phy::fast::{self, Guard, Qam};
 use decarq_phy::hop;
+use decarq_phy::sofdm::{self, Sofdm};
 use decarq_phy::probe::{Preamble, Sounding, Tap, acquire, longer};
 
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +33,9 @@ pub enum Wave {
     /// Noncoherent MFSK (`decarq_phy::mfsk`), for a channel that changes too
     /// fast for the coherent levels. The guard is in samples.
     Mfsk { tones: usize, guard: usize, groups: usize },
+    /// Short-symbol OFDM with pilots (`decarq_phy::sofdm`), QPSK, for a
+    /// channel that changes fast and has a short delay span.
+    Sofdm,
 }
 
 /// One step of the ladder.
@@ -60,10 +64,14 @@ const fn mfsk(tones: usize, guard: usize, groups: usize, frame: FrameType, frame
     Level { wave: Wave::Mfsk { tones, guard, groups }, frame, frames, bits, snr_db }
 }
 
+const fn sofdm(frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Sofdm, frame: FrameType::Long, frames, bits, snr_db }
+}
+
 /// The levels of the 2400 profile (draft): six DSSS levels, nine OFDM levels
 /// with the clip levels of DESIGN.md section 4, then three MFSK levels (the
 /// flutter family). The receiver selects the family from the Doppler spread.
-pub const LEVELS: [Level; 22] = [
+pub const LEVELS: [Level; 24] = [
     // The lowest level has no level below it. Its figure is where it works
     // with less than 5 % repeats (measured on AWGN, `decarq arq --level 1`).
     dsss(12, false, FrameType::Tiny, 2, 256, -14.0),
@@ -95,7 +103,22 @@ pub const LEVELS: [Level; 22] = [
     mfsk(16, 48, 4, FrameType::Long, 2, 2048, 2.0),
     mfsk(16, 48, 4, FrameType::Long, 2, 1536, 4.0),
     mfsk(16, 48, 4, FrameType::Long, 3, 1280, 8.0),
+    // Short-symbol OFDM for a flutter path with a short delay span (Rory:
+    // "Yes, add levels"). SNR for 10 % frame errors on the flutter channel:
+    // 5.9 dB at rate 1/2, 9.7 dB at rate 2/3 (measured, `decarq ffofdm`).
+    // The figures are about 1.5 dB under these, as for the MFSK levels.
+    // The sender uses them only when the delay span is short (`SOFDM_SPAN_MS`).
+    sofdm(3, 2048, 4.5),
+    sofdm(4, 1536, 8.5),
 ];
+
+/// The first short-symbol OFDM level. It is in the flutter family.
+pub const FIRST_SOFDM: usize = 22;
+
+/// The sender uses the short-symbol OFDM levels only below this delay span
+/// (ms). Its guard is 1.3 ms; each candidate failed on the ITU channels with
+/// 3 to 7 ms delay span (measured). Draft figure.
+const SOFDM_SPAN_MS: f32 = 1.0;
 
 /// The long MFSK guard, samples: 8 ms. On the 7 ms, 30 Hz channel the 4 ms
 /// guard fails at each level with more than one tone group (measured).
@@ -182,6 +205,10 @@ impl Level {
         self.frames * self.bits
     }
 
+    pub fn sofdm(&self) -> Option<Sofdm> {
+        matches!(self.wave, Wave::Sofdm).then(Sofdm::default)
+    }
+
     pub fn mfsk(&self) -> Option<Mfsk> {
         match self.wave {
             Wave::Mfsk { tones, guard, groups } => Some(Mfsk { tones, guard, groups }),
@@ -203,7 +230,7 @@ impl Level {
     pub fn fast_wave_guard(&self, guard: Guard) -> Option<fast::Wave> {
         match self.wave {
             Wave::Ofdm { qam, clip_db } => Some(fast::Wave::ofdm(qam, Some(clip_db), guard)),
-            Wave::Dsss { .. } | Wave::Mfsk { .. } => None,
+            Wave::Dsss { .. } | Wave::Mfsk { .. } | Wave::Sofdm => None,
         }
     }
 
@@ -214,6 +241,7 @@ impl Level {
             Wave::Dsss { sf, qpsk } => (self.burst_bits() * sf) as f64 / (profile.chip_rate() * if qpsk { 2.0 } else { 1.0 }),
             Wave::Ofdm { .. } => self.fast_wave().unwrap().ofdm_len(self.burst_bits()) as f64 / decarq_core::FS,
             Wave::Mfsk { .. } => self.mfsk().unwrap().burst_len(self.burst_bits()) as f64 / decarq_core::FS,
+            Wave::Sofdm => self.sofdm().unwrap().burst_len(self.burst_bits()) as f64 / decarq_core::FS,
         };
         (self.frames * self.frame.payload_bytes() * 8) as f64 / seconds
     }
@@ -226,7 +254,7 @@ fn preamble(profile: Profile, level: usize) -> Preamble {
 fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
     let (sf, qpsk) = match LEVELS[level].wave {
         Wave::Dsss { sf, qpsk } => (sf, qpsk),
-        Wave::Ofdm { .. } | Wave::Mfsk { .. } => (1, false),
+        Wave::Ofdm { .. } | Wave::Mfsk { .. } | Wave::Sofdm => (1, false),
     };
     Dsss { pre: preamble(profile, level), sf, qpsk, code }
 }
@@ -249,12 +277,14 @@ pub(crate) fn flutter_burst(profile: Profile, word: u16, body: &[C32]) -> Vec<C3
     fast::band_filter(&tx).iter().map(|v| v * scale).collect()
 }
 
-/// The header word of an MFSK data burst: bit 11 is 0, bit 10 is the long
+/// The header word of a flutter data burst: bit 11 is 0, bit 10 is the long
 /// guard, then 3 bits level (from the first MFSK level), 2 bits size class,
 /// 1 bit for the ACK that the sender asks for, 2 bits sequence number and 2
-/// bits repeat number.
+/// bits repeat number. Level code 7 is short-symbol OFDM, which has no long
+/// guard: there bit 10 tells which of its two levels.
 fn flutter_word(long: bool, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u16 {
-    u16::from(long) << 10 | ((level - FIRST_MFSK) as u16 & 7) << 7 | u16::from(class & 3) << 5 | u16::from(fast_ack) << 4 | u16::from(seq & 3) << 2 | u16::from(rv & 3)
+    let (long, code) = if level >= FIRST_SOFDM { (level > FIRST_SOFDM, 7) } else { (long, level - FIRST_MFSK) };
+    u16::from(long) << 10 | (code as u16 & 7) << 7 | u16::from(class & 3) << 5 | u16::from(fast_ack) << 4 | u16::from(seq & 3) << 2 | u16::from(rv & 3)
 }
 
 /// A sounding for a burst with the tone pattern, which gives no path profile.
@@ -552,6 +582,16 @@ impl Sender {
         (self.guard, self.fixed_guard, self.span_ms, self.doppler_hz, self.heard_snr_db) = (old.guard, old.fixed_guard, old.span_ms, old.doppler_hz, old.heard_snr_db);
     }
 
+    /// A short-symbol OFDM level needs a short delay span. Else the MFSK
+    /// level for the same SNR or less.
+    fn fit(&self, level: usize) -> usize {
+        let span_ok = self.span_ms <= SOFDM_SPAN_MS && self.fixed_guard.unwrap_or(self.guard) != Guard::Long;
+        if level < FIRST_SOFDM || span_ok {
+            return level;
+        }
+        (FIRST_MFSK..FIRST_SOFDM).rev().find(|&l| LEVELS[l].snr_db <= LEVELS[level].snr_db).unwrap_or(FIRST_MFSK)
+    }
+
     /// The sender is at an MFSK level: the channel changes fast.
     pub fn flutter(&self) -> bool {
         self.level >= FIRST_MFSK
@@ -570,7 +610,7 @@ impl Sender {
     /// The level for the next new data. No effect on data in flight.
     pub fn set_level(&mut self, level: usize) {
         if !self.sent {
-            self.level = cap(level, self.max_level, self.profile);
+            self.level = self.fit(cap(level, self.max_level, self.profile));
         }
     }
 
@@ -636,6 +676,10 @@ impl Sender {
             let word = flutter_word(guard == Guard::Long, self.class, self.fast_ack, self.level, self.seq, self.rv);
             return flutter_burst(self.profile, word, &m.modulate(&mixed));
         }
+        if let Some(m) = l.sofdm() {
+            let word = flutter_word(false, self.class, self.fast_ack, self.level, self.seq, self.rv);
+            return flutter_burst(self.profile, word, &m.modulate(&mixed));
+        }
         match l.fast_wave_guard(guard) {
             None => modem(self.profile, self.level, code).modulate(&mixed),
             Some(wave) => {
@@ -665,7 +709,7 @@ impl Sender {
                 self.rv = 0;
                 self.codes.clear();
                 if !fixed_level {
-                    self.level = cap(usize::from(a.level), self.max_level, self.profile);
+                    self.level = self.fit(cap(usize::from(a.level), self.max_level, self.profile));
                 }
                 true
             }
@@ -677,8 +721,9 @@ impl Sender {
                 // A change of family goes at once: more bursts of the wrong
                 // family add nothing.
                 let family = (usize::from(a.level) >= FIRST_MFSK) != (self.level >= FIRST_MFSK);
-                if (self.rv >= 4 || family) && !fixed_level && cap(usize::from(a.level), self.max_level, self.profile) != self.level {
-                    self.level = cap(usize::from(a.level), self.max_level, self.profile);
+                let want = self.fit(cap(usize::from(a.level), self.max_level, self.profile));
+                if (self.rv >= 4 || family) && !fixed_level && want != self.level {
+                    self.level = want;
                     self.load();
                 }
                 false
@@ -736,6 +781,47 @@ fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits:
         })
         .collect();
     Some(wave.ofdm_receive(&part, nbits, span_ms))
+}
+
+/// The scrambling sequences of the data bursts after a preamble of one class.
+/// `kind`: 0 = DSSS, 1 = OFDM, 2 = MFSK.
+fn data_codes(short: bool, kind: u8) -> Vec<u32> {
+    let set = (0..LEVELS.len()).filter(move |&l| {
+        short_pre(l) == short
+            && kind
+                == match LEVELS[l].wave {
+                    Wave::Dsss { .. } => 0,
+                    Wave::Ofdm { .. } => 1,
+                    Wave::Mfsk { .. } | Wave::Sofdm => 2,
+                }
+    });
+    // Only an OFDM burst has a guard field.
+    let guards = if kind == 1 { 3u32 } else { 1 };
+    (0..guards).flat_map(|g| (0u32..8).flat_map(move |f| (0..16).map(move |x| g << 12 | f << 9 | x))).flat_map(|c| set.clone().map(move |l| c | (l as u32) << 4)).collect()
+}
+
+/// The most code bits, up to `total`, whose samples `len` gives are not more
+/// than `have`. `len` grows with the bits.
+fn bits_in(total: usize, have: usize, len: impl Fn(usize) -> usize) -> usize {
+    let (mut lo, mut hi) = (0, total);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if len(mid) <= have { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// A data burst that is still coming in, for a display: its mode from the
+/// header, and the equalised symbols of the part that is in.
+#[derive(Clone, Debug)]
+pub struct Live {
+    pub level: usize,
+    pub guard: Guard,
+    pub frames: usize,
+    pub repeat: u8,
+    pub points: Vec<C32>,
+    /// Code bits that are in, and code bits in the burst.
+    pub bits: (usize, usize),
 }
 
 /// What the receiver measured on the last data burst, for a display.
@@ -964,15 +1050,93 @@ impl Receiver {
         Some((self.reply(), false))
     }
 
+    /// Looks at a data burst that is still coming in, for a display only: it
+    /// changes nothing. Gives `None` before the header is in.
+    pub fn peek(&self, rx: &[C32]) -> Option<Live> {
+        if let Ok(f) = hop::find(rx) {
+            let w = u32::from(f.word);
+            if w >> 11 != 0 {
+                return None;
+            }
+            let (level, guard) = match w >> 7 & 7 {
+                7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
+                c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
+            };
+            let l = LEVELS.get(level)?;
+            let frames = frames_of(l, (w >> 5 & 3) as u8);
+            let total = frames * l.frame_bits();
+            let have = rx.len().saturating_sub(f.body);
+            let mut live = Live { level, guard, frames, repeat: (w & 3) as u8, points: Vec::new(), bits: (0, total) };
+            if let Some(m) = l.mfsk_guard(guard) {
+                let nb = bits_in(total, have, |b| m.burst_len(b));
+                if nb > 0 {
+                    let part = hop::derotate(rx, f.body, m.burst_len(nb), f.offset_hz);
+                    live.points = m.points(&part, nb, nb);
+                }
+                live.bits.0 = nb;
+            } else if let Some(m) = l.sofdm() {
+                let from = f.body.saturating_sub(sofdm::SEARCH);
+                let nb = bits_in(total, rx.len() - from, |b| m.burst_len(b) + 2 * sofdm::SEARCH);
+                if nb > 0 {
+                    live.points = m.receive(&hop::derotate(rx, from, m.burst_len(nb) + 2 * sofdm::SEARCH, f.offset_hz), nb).points;
+                }
+                live.bits.0 = nb;
+            }
+            return Some(live);
+        }
+        for short in [self.expects_short(), !self.expects_short()] {
+            let pre = ack_preamble(self.profile, short);
+            let Some((mf, s)) = acquire(&pre, rx) else { continue };
+            if short && longer(&pre, &mf, &s) {
+                continue;
+            }
+            let ofdm = data_codes(short, 1);
+            let code = if ofdm.is_empty() { None } else { detect(&pre, &mf, &s, &ofdm, HEADER_CHIPS, HEADER_P_FALSE) }
+                .or_else(|| identify(&pre, &mf, &s, &data_codes(short, 0), 6000).filter(|x| x.1 >= 1.25).map(|x| x.0))?;
+            let level = (code >> 4 & 31) as usize;
+            let l = LEVELS.get(level)?;
+            let frames = frames_of(l, (code >> 10 & 3) as u8);
+            let total = frames * l.frame_bits();
+            let guard = guard_of(code);
+            let mut live = Live { level, guard, frames, repeat: (code & 3) as u8, points: Vec::new(), bits: (0, total) };
+            let sps = pre.profile.sps();
+            if let Some(wave) = l.fast_wave_guard(guard) {
+                let head = (pre.chip_count() + HEADER_CHIPS + 2 * decarq_phy::pulse::SPAN) * sps;
+                let have = rx.len().saturating_sub(s.origin + head);
+                let nb = bits_in(total, have, |b| wave.ofdm_len(b));
+                if nb > 0
+                    && let Some((_, _, points)) = ofdm_part(&wave, rx, &pre, &s, nb)
+                {
+                    live.points = points;
+                }
+                live.bits.0 = nb;
+            } else {
+                let modem = modem(self.profile, level, code);
+                let have = mf.len().saturating_sub(s.origin);
+                let nb = bits_in(total, have, |b| modem.burst_len(b));
+                if nb > 0
+                    && let Some((_, points)) = modem.demodulate_points(&mf, &s, nb, modem.pilot_window(&s), nb)
+                {
+                    live.points = points;
+                }
+                live.bits.0 = nb;
+            }
+            return Some(live);
+        }
+        None
+    }
+
     /// Takes in an MFSK data burst that starts with the tone pattern.
     pub fn try_flutter(&mut self, rx: &[C32], f: &hop::Found) -> Tried {
         let w = u32::from(f.word);
-        let level = FIRST_MFSK + (w >> 7 & 7) as usize;
+        let (level, guard) = match w >> 7 & 7 {
+            7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
+            c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
+        };
         if w >> 11 != 0 || level >= LEVELS.len() {
             return Tried::No;
         }
         let fast = w >> 4 & 1 != 0;
-        let guard = if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium };
         let code = code_of(guard, (w >> 5 & 3) as u8, fast, level, (w >> 2 & 3) as u8, (w & 3) as u8);
         self.cut_short = false;
         self.need = 0;
@@ -996,21 +1160,7 @@ impl Receiver {
         if !short {
             self.note_doppler(s.doppler_hz);
         }
-        // `kind`: 0 = DSSS, 1 = OFDM, 2 = MFSK.
-        let codes_of = |kind: u8| -> Vec<u32> {
-            let set = (0..LEVELS.len()).filter(move |&l| {
-                short_pre(l) == short
-                    && kind
-                        == match LEVELS[l].wave {
-                            Wave::Dsss { .. } => 0,
-                            Wave::Ofdm { .. } => 1,
-                            Wave::Mfsk { .. } => 2,
-                        }
-            });
-            // Only an OFDM burst has a guard field.
-            let guards = if kind == 1 { 3u32 } else { 1 };
-            (0..guards).flat_map(|g| (0u32..8).flat_map(move |f| (0..16).map(move |x| g << 12 | f << 9 | x))).flat_map(|c| set.clone().map(move |l| c | (l as u32) << 4)).collect()
-        };
+        let codes_of = |kind: u8| data_codes(short, kind);
         // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
         // under the data, through the burst.
         let at = s.clone();
@@ -1062,6 +1212,7 @@ impl Receiver {
                     (Some(wave), _) => head + wave.ofdm_len(nbits),
                     // The sounding of a tone-pattern burst has its origin at the body.
                     (_, Some(m)) => m.burst_len(nbits),
+                    _ if l.sofdm().is_some() => l.sofdm().unwrap().burst_len(nbits) + sofdm::SEARCH,
                     _ => modem(self.profile, level, code).burst_len(nbits),
                 };
             if self.stream && rx.len() < end {
@@ -1091,12 +1242,27 @@ impl Receiver {
                 }
                 let part = hop::derotate(rx, h.body, len, h.offset_hz);
                 self.fade_hz = m.fade_hz(&part, nbits);
-                (m.demodulate(&part, nbits), None, m.points(&part, nbits, 3000))
+                (m.demodulate(&part, nbits), None, m.points(&part, nbits, nbits))
+            }
+            None if l.sofdm().is_some() => {
+                let m = l.sofdm().unwrap();
+                let h = hop?;
+                // The timing search needs SEARCH samples on each side.
+                let len = m.burst_len(nbits) + 2 * sofdm::SEARCH;
+                let from = h.body.saturating_sub(sofdm::SEARCH);
+                if from + len > rx.len() {
+                    self.need = from + len;
+                    self.cut_short = true;
+                    return None;
+                }
+                let r = m.receive(&hop::derotate(rx, from, len, h.offset_hz), nbits);
+                self.fade_hz = r.doppler_hz;
+                (r.llr, Some(r.snr_db), r.points)
             }
             None => {
                 // The scrambling sequence of the burst has the ACK bit too.
                 let modem = modem(self.profile, level, code);
-                let Some((llr, points)) = modem.demodulate_points(mf, s, nbits, modem.pilot_window(s), 6000) else {
+                let Some((llr, points)) = modem.demodulate_points(mf, s, nbits, modem.pilot_window(s), nbits) else {
                     self.need = s.origin + modem.burst_len(nbits);
                     self.cut_short = true;
                     return None;

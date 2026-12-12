@@ -69,6 +69,7 @@ fn level_name(i: usize) -> String {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
         Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
+        Wave::Sofdm => "SOFDM QPSK".to_string(),
     };
     format!("{}, {wave}", i + 1)
 }
@@ -81,16 +82,16 @@ fn rate_name(r: f32) -> String {
         .map_or(format!("{r:.2}"), |(a, b)| format!("{a}/{b}"))
 }
 
-/// The received mode in a few words: the large name, the code rate, then
-/// tags of (text, colour) for the level, the interval, the guard, the frames
-/// and the rate.
 /// A tag of the mode block: its text and colour.
 type Tag = (String, Color32);
 
-fn mode_tags(r: &decarq_link::DataReport) -> Option<(String, String, Vec<Tag>)> {
-    let l = LEVELS.get(r.level)?;
+/// The received mode in a few words: the large name, the code rate, then
+/// tags of (text, colour) for the level, the interval, the guard, the frames
+/// and the rate.
+fn mode_tags(level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<Tag>)> {
+    let l = LEVELS.get(level)?;
     let rate = l.frame.k() as f32 / l.bits as f32;
-    let mut tags = vec![(format!("L{}", r.level + 1), GOOD)];
+    let mut tags = vec![(format!("L{}", level + 1), GOOD)];
     let name = match l.wave {
         Wave::Dsss { sf, qpsk } => {
             tags.push((format!("SF {sf}"), BLUE));
@@ -98,16 +99,22 @@ fn mode_tags(r: &decarq_link::DataReport) -> Option<(String, String, Vec<Tag>)> 
             format!("DSSS {}", if qpsk { "QPSK" } else { "BPSK" })
         }
         Wave::Ofdm { qam, .. } => {
-            let guard = r.guard.unwrap_or(Guard::Medium);
+            let guard = guard.unwrap_or(Guard::Medium);
             tags.push((format!("{:.0} Hz", decarq_core::FS / guard.n() as f64), BLUE));
             tags.push((format!("guard {:.0} ms", guard.guard_ms()), BLUE));
             format!("OFDM {}", qam.name())
         }
         Wave::Mfsk { tones, groups, .. } => {
-            let m = l.mfsk_guard(r.guard.unwrap_or(Guard::Medium))?;
+            let m = l.mfsk_guard(guard.unwrap_or(Guard::Medium))?;
             tags.push((format!("{:.0} Hz", m.spacing_hz()), BLUE));
             tags.push((format!("guard {:.0} ms", m.guard as f64 / decarq_core::FS * 1e3), BLUE));
             if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") }
+        }
+        Wave::Sofdm => {
+            let m = l.sofdm()?;
+            tags.push((format!("{:.0} Hz", m.interval_hz()), BLUE));
+            tags.push((format!("guard {:.1} ms", m.guard_ms()), BLUE));
+            "SOFDM QPSK".to_string()
         }
     };
     tags.push((format!("{} frame{}", l.frames, if l.frames == 1 { "" } else { "s" }), DIM));
@@ -488,11 +495,15 @@ impl App {
         p.rect_stroke(rect, 2.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
         // The newest burst: a data burst has its symbols in the report; each
         // other burst has the chips of its preamble and its control symbols.
-        let other = self.view.heard.as_ref().filter(|h| h.what != "DATA" && !h.points.is_empty());
-        let r = self.view.report.as_ref().filter(|_| other.is_none());
-        let title = match (other, r) {
-            (Some(h), _) => format!("{} symbols, {}", h.points.len(), h.what),
-            (None, Some(r)) => format!("{} symbols, level {}", r.points.len(), level_name(r.level)),
+        // A data burst that is still coming in comes first: its symbols
+        // build up while the burst comes in.
+        let live = self.view.live.as_ref();
+        let other = self.view.heard.as_ref().filter(|h| h.what != "DATA" && !h.points.is_empty() && live.is_none());
+        let r = self.view.report.as_ref().filter(|_| other.is_none() && live.is_none());
+        let title = match (live, other, r) {
+            (Some(l), _, _) => format!("{} symbols in, {:.0} %, level {}", l.points.len(), 100.0 * l.bits.0 as f32 / l.bits.1.max(1) as f32, level_name(l.level)),
+            (_, Some(h), _) => format!("{} symbols, {}", h.points.len(), h.what),
+            (_, None, Some(r)) => format!("{} symbols, level {}", r.points.len(), level_name(r.level)),
             _ => "Symbols".to_string(),
         };
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
@@ -506,16 +517,18 @@ impl App {
         p.line_segment([sq.left_center(), sq.right_center()], Stroke::new(1.0, EDGE));
         // Scale: the corner point of 256QAM is at 1.15 for unit mean power.
         let scale = side / 2.0 / 1.45;
-        let (points, mut colour) = match (other, r) {
-            (Some(h), _) => (&h.points, GOOD),
-            (None, Some(r)) => (&r.points, if r.frames_ok == r.frames { GOOD } else { WARN }),
+        let (points, mut colour, level) = match (live, other, r) {
+            // Not decoded yet: the colour of the text.
+            (Some(l), _, _) => (&l.points, TEXT, Some(l.level)),
+            (_, Some(h), _) => (&h.points, GOOD, None),
+            (_, None, Some(r)) => (&r.points, if r.frames_ok == r.frames { GOOD } else { WARN }, Some(r.level)),
             _ => return,
         };
         // An MFSK burst shows two bands of bit decisions, at +0.8 and -0.8.
         // The colour is from the mean distance of the points to their band.
-        let mfsk = other.is_none() && r.is_some_and(|r| matches!(LEVELS.get(r.level).map(|l| l.wave), Some(Wave::Mfsk { .. })));
+        let mfsk = level.is_some_and(|l| matches!(LEVELS.get(l).map(|l| l.wave), Some(Wave::Mfsk { .. })));
         let scale = if mfsk { side / 2.0 / 1.0 } else { scale };
-        if mfsk && !points.is_empty() {
+        if mfsk && !points.is_empty() && live.is_none() {
             let far = points.iter().map(|z| (0.8 - z.im.abs()).abs() / 0.8).sum::<f32>() / points.len() as f32;
             colour = if far < 0.2 { GOOD } else if far < 0.45 { WARN } else { BAD };
         }
@@ -527,10 +540,14 @@ impl App {
         }
     }
 
-    /// The mode of the last data burst in: the large name and code rate,
-    /// then two rows of tags.
+    /// The mode of the data burst that comes in (from its header), else of
+    /// the last one: the large name and code rate, then two rows of tags.
     fn mode(&self, p: &egui::Painter, rect: Rect) {
-        let Some((name, rate, tags)) = self.view.report.as_ref().and_then(mode_tags) else {
+        let found = match &self.view.live {
+            Some(l) => mode_tags(l.level, Some(l.guard)),
+            None => self.view.report.as_ref().and_then(|r| mode_tags(r.level, r.guard)),
+        };
+        let Some((name, rate, tags)) = found else {
             p.text(rect.left_top(), Align2::LEFT_TOP, "No data burst yet", FontId::proportional(12.0), DIM);
             return;
         };
@@ -723,6 +740,7 @@ impl App {
                 decarq_link::Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
                 decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
                 decarq_link::Wave::Mfsk { tones, .. } => format!("MFSK {tones}"),
+                decarq_link::Wave::Sofdm => "SOFDM QPSK".to_string(),
             };
             let text = format!("Level {}: {wave}, {:.0} bit/s", i + 1, l.net_rate(decarq_core::Profile::P2400));
             if i == top { format!("No limit ({text})") } else { text }

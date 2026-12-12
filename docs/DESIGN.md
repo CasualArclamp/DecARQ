@@ -1250,7 +1250,8 @@ frames in a burst and the rate on air. The window is 74 pixels taller.
 
 Rory asked: "is there something better than MFSK for flutter". `decarq ffofdm`
 measures two OFDM receivers with short symbols, QPSK and one long LDPC frame,
-with the burst timing given. No level of the link uses them yet.
+with the burst timing given. Levels 23 and 24 use the QPSK+pil receiver (next
+section).
 
 - **DQPSK-f:** each carrier carries the phase step from the carrier below it. The receiver needs no channel estimate.
 - **QPSK+pil:** a pilot on each third carrier, moved by one carrier each symbol. Linear interpolation in frequency, then a 3-symbol smoothing in time.
@@ -1280,4 +1281,56 @@ Result:
 - On a flutter path with a short delay span, the 64-point QPSK+pil OFDM gives 3.4 times the rate of MFSK 16x4 1/2, for 4.8 dB more peak power. At the same peak power as level 22 (15.6 dB), it gives about 2.2 times the rate.
 - On a path with a delay span of 3 ms or more, MFSK stays the only family that works at 10 to 30 Hz.
 - To use it in the link: send the tone pattern and header word first, and select it when the Doppler is above 12 Hz and the delay span is below about 1 ms. The receiver must find the symbol timing itself; this measurement gives it.
+
+### Short-symbol OFDM levels (23 and 24)
+
+Rory: "Yes, add levels". `decarq_phy::sofdm`: the 64-point QPSK+pil modem of
+the measurement above, with a timing search.
+
+| Level | Code | Frames | Rate on air, bit/s | Selected from |
+|---|---|---|---|---|
+| 23 | LDPC long, 1/2 | 3 | 1257 | 4.5 dB |
+| 24 | LDPC long, 2/3 | 4 | 1677 | 8.5 dB |
+
+- **Burst:** the tone pattern and header word, then the OFDM symbols, through the band filter. Out-of-band power: -103.6 dB (-16.9 dB without the filter). Crest factor 8.7 dB (99.9 % point).
+- **Header word:** level code 7 is short-symbol OFDM. It has no long guard, so bit 10 tells which of the two levels.
+- **Timing:** the tone pattern gives the body start to about 8 samples. The receiver tries -16 to +16 samples in steps of 2 and keeps the timing with the smallest error of the data cells.
+- **Doppler reading:** from the correlation of each pilot with itself three symbols later (20 ms), corrected for the noise. It keeps the receiver in the flutter family.
+- **Selection:** the receiver asks for a level by SNR, as for MFSK. The sender uses levels 23 and 24 only when its delay span is at most 1 ms and its guard is not long. Else it sends the MFSK level with the same SNR figure or less (level 21 or 22).
+
+Link throughput with rate control, payload bit/s, 400 s for each point, no
+wrong byte on all ten channels:
+
+| Channel | 4 dB | 8 dB | 12 dB | 16 dB | 20 dB |
+|---|---|---|---|---|---|
+| Auroral flutter (25 Hz), MFSK only | 202 | 255 | 338 | 355 | 349 |
+| Auroral flutter (25 Hz), now | 202 | 530 | 702 | 752 | 731 |
+| High-latitude disturbed (7 ms, 30 Hz) | 104 | 175 | 205 | 220 | 218 |
+
+Fixed level on flutter at 12 dB: level 23 601 bit/s, level 24 802 bit/s
+(level 22: 387). The other channels do not use levels 23 and 24, and their
+figures are as before. Sessions of 3000 bytes each way on flutter at 12 dB (6
+runs): 195 s before, 121 s now. Stream mode at 8 and 12 dB: complete, no
+overlap.
+
+Open:
+
+- Nobody has listened to the new levels on a radio. A 30 s WAV of level 24 is in `out/demo` (not in git).
+- The 1 ms delay-span limit is a draft figure. A two-path flutter channel with 0.5 to 1 ms between the paths is not measured.
+- The receiver does not know the delay span. When the sender reads a short span but the path to the receiver is longer, the first bursts at level 23 fail before the rate control goes down.
+
+### Live mode and constellation
+
+Rory: "show the mode the modem is reciving after it heres the preamble and
+also show the const diagram real time", and "build up all the symbols in the
+frame". `Receiver::peek` reads the header of a data burst that is still coming
+in and demodulates the part that is in. It changes no state. The simulated link
+calls it each 0.25 s of audio while a burst of the far station plays; the
+sound-card station calls it each 0.25 s while its listener holds a burst.
+
+- The mode tags show the mode from the header, before the data is in.
+- The title shows the symbols that are in and the part of the burst in per cent.
+- The points are in the text colour while the burst comes in, then in the colour of the result (green: all frames decoded).
+- The display now keeps all symbols of a burst: up to 8960 OFDM cells (level 15), each MFSK bit and each DSSS symbol. Before, it kept 3000 or 6000.
+- The DSSS levels show their mode only when the receiver can identify the scrambling sequence, which needs part of the data.
 
