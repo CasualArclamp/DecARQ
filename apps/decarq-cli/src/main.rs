@@ -17,6 +17,7 @@ const USAGE: &str = "usage:
                [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
   decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single] [--top] [--bridge]
   decarq session --channel KEY --snr DB [--script a:2000,b:4000] [--together] [--runs N] [--seed N] [--wav FILE]
+  decarq stream --channel KEY --snr DB [--runs N] [--max S] [--log]
   decarq mfsk  --channel KEY [--frames N]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
@@ -124,6 +125,30 @@ fn main() {
                 errs as f64 / total.max(1) as f64,
                 q_func((2.0 * ebn0).sqrt())
             );
+        }
+        Some("stream") => {
+            // Two stations on a continuous channel, as sound cards give it.
+            let model = model();
+            let runs: u64 = args.num("--runs", 1);
+            let max: f64 = args.num("--max", 600.0);
+            for seed in 1..=runs {
+                let r = decarq_link::stream::run(&model, snr, &[(0, 600), (1, 1500), (0, 200)], seed, max);
+                if args.flag("--log") {
+                    r.log.iter().for_each(|l| println!("{l}"));
+                }
+                println!(
+                    "{} {snr} dB seed {seed}: connected {} closed {} right {} delivered {:?} overlaps {} bursts {} time {:.0} s load {:.3}",
+                    model.key,
+                    r.connected,
+                    r.closed,
+                    r.right,
+                    r.delivered,
+                    r.overlaps,
+                    r.log.len(),
+                    r.seconds,
+                    r.load
+                );
+            }
         }
         Some("levels") => {
             println!("level  waveform    frame        frames  code bits  payload bit/s  select at dB");

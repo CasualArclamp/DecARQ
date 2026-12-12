@@ -209,6 +209,16 @@ pub struct Heard {
     pub taps: Vec<(f32, f32)>,
 }
 
+/// What [`Station::hear_stream`] found in the samples.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seen {
+    /// A burst, read and acted on.
+    Read,
+    /// A preamble, but no burst that the station can read (yet).
+    Preamble,
+    Nothing,
+}
+
 pub struct Station {
     profile: Profile,
     pub call: String,
@@ -461,6 +471,14 @@ impl Station {
 
     /// What the radio heard, and the time at which it ended.
     pub fn hear(&mut self, rx: &[C32], end: f64) {
+        self.hear_stream(rx, end, true);
+    }
+
+    /// As [`Station::hear`], for samples that can end before the burst does.
+    /// With `last` false, a burst that the station cannot read yet changes
+    /// nothing: the caller gives the samples again when there are more.
+    pub fn hear_stream(&mut self, rx: &[C32], end: f64, last: bool) -> Seen {
+        self.rx.stream = !last;
         let short_first = match self.state {
             State::Sending => self.tx.fast_ack,
             State::Offering | State::Receiving => self.rx.expects_short(),
@@ -500,8 +518,11 @@ impl Station {
                     taps: s.taps.iter().map(|t| (t.delay as f32 / FS as f32 * 1e3, t.power)).collect(),
                 });
                 self.handle(event, s.snr_db, end);
-                return;
+                return Seen::Read;
             }
+        }
+        if !last {
+            return if heard { Seen::Preamble } else { Seen::Nothing };
         }
         // A burst that this station cannot read: it answers with its ACK, so
         // the sender does not wait for nothing.
@@ -510,6 +531,7 @@ impl Station {
             self.earliest = end + SWITCH_S;
             self.answer(false);
         }
+        if heard { Seen::Preamble } else { Seen::Nothing }
     }
 
     fn read(&mut self, rx: &[C32], short: bool, pre: &Preamble, mf: &[C32], s: &Sounding) -> Option<Event> {
@@ -538,7 +560,7 @@ impl Station {
             match self.rx.try_data(rx, short, pre, mf, s, &control) {
                 Tried::Data { fast } => return Some(Event::Data { fast }),
                 Tried::Other(code) => code,
-                Tried::No => return None,
+                Tried::No | Tried::Wait => return None,
             }
         } else {
             if short {

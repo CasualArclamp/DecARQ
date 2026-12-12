@@ -14,6 +14,7 @@
 
 pub mod sim;
 pub mod station;
+pub mod stream;
 
 use decarq_core::{C32, Profile, Rng};
 use decarq_fec::frame::{Frame, FrameType};
@@ -490,6 +491,8 @@ pub enum Tried {
     Data { fast: bool },
     /// One of the extra sequence numbers.
     Other(u32),
+    /// A data burst that is not all in the samples yet (stream reception).
+    Wait,
     No,
 }
 
@@ -514,6 +517,9 @@ pub struct Receiver {
     pub not_identified: usize,
     pub last: Option<DataReport>,
     bursts_added: u8,
+    /// Stream reception: the samples can end before the burst does.
+    pub stream: bool,
+    cut_short: bool,
 }
 
 impl Receiver {
@@ -535,6 +541,8 @@ impl Receiver {
             not_identified: 0,
             last: None,
             bursts_added: 0,
+            stream: false,
+            cut_short: false,
         }
     }
 
@@ -622,7 +630,12 @@ impl Receiver {
             return Tried::Other(code);
         }
         // An OFDM burst gives a better SNR figure than its short preamble.
-        let snr = self.take(rx, pre, mf, s, code).unwrap_or(s.snr_db);
+        self.cut_short = false;
+        let snr = self.take(rx, pre, mf, s, code);
+        if self.cut_short && self.stream {
+            return Tried::Wait;
+        }
+        let snr = snr.unwrap_or(s.snr_db);
         self.note_snr(snr);
         Tried::Data { fast: code & 256 != 0 }
     }
@@ -652,7 +665,10 @@ impl Receiver {
             None => {
                 // The scrambling sequence of the burst has the ACK bit too.
                 let modem = modem(self.profile, level, code);
-                let llr = modem.demodulate(mf, s, nbits, modem.pilot_window(s))?;
+                let Some(llr) = modem.demodulate(mf, s, nbits, modem.pilot_window(s)) else {
+                    self.cut_short = true;
+                    return None;
+                };
                 // The soft bits as points: one axis for BPSK, two for QPSK.
                 let qpsk = matches!(l.wave, Wave::Dsss { qpsk: true, .. });
                 let scale = llr.iter().map(|v| v.abs()).sum::<f32>() / llr.len().max(1) as f32;
@@ -665,7 +681,10 @@ impl Receiver {
                 (llr, None, points)
             }
             Some(wave) => {
-                let (llr, snr, points) = ofdm_part(&wave, rx, pre, s, nbits)?;
+                let Some((llr, snr, points)) = ofdm_part(&wave, rx, pre, s, nbits) else {
+                    self.cut_short = true;
+                    return None;
+                };
                 (llr, Some(snr), points)
             }
         };
