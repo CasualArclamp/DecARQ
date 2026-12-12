@@ -6,7 +6,7 @@ DecARQ mail has three parts. Part 1 is built. Parts 2 and 3 are the plan.
 |---|---|---|
 | 1 | Mail between stations through a mailbox station | Built, tested through audio cables |
 | 2 | An internet gateway at the mailbox, for real email addresses | Design |
-| 3 | A mail window | Mockups first |
+| 3 | A mail window (`decarq-mail`) | Built, tested through audio cables |
 
 ## Part 1: the mailbox station
 
@@ -67,8 +67,13 @@ Each unit is a header line and a body:
 | `DEL id` | `OK id`, or `ERR reason` |
 | `BYE` | `BYE` |
 
-A visit is: `HELLO`, one `SEND` for each message of the outbox, `LIST`, then `GET` and `DEL` for each message, then `BYE`.
-The user station deletes a message at the mailbox only after it has the message on its disk.
+A visit has three groups of commands, because each turn of the link costs air time:
+
+1. `HELLO`, one `SEND` for each message of the outbox, and `LIST`.
+2. One `GET` for each message of the listing.
+3. One `DEL` for each message that is on the disk of the user station, and `BYE`.
+
+The mailbox answers the commands in their sequence.
 
 ### Rules of the mailbox
 
@@ -135,7 +140,13 @@ A mail server at the gateway itself is not practical. Most home internet provide
 
 ## Part 3: the mail window
 
-A window for mail (inbox, write, sync) comes after a selection from mockups.
+`decarq-mail` is a window with three panes: the folders, the list of messages, and the message.
+
+- **Write** opens a message. **Put in Outbox** keeps it until the next visit.
+- Type the callsign of the mailbox in **Mailbox** and click **Send / Receive**. That is one visit.
+- A new message is green in the inbox until you select it. A message in the outbox is amber.
+- **Delete** moves a message to the folder **Deleted**. **Delete** in that folder removes the file.
+- The window and `decarq-mail-cli` use the same mail folder.
 
 ## Sources
 

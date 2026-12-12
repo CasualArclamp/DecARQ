@@ -342,30 +342,36 @@ impl Sync {
         Sync { store, out, to_get: Vec::new(), report: Report::default() }
     }
 
-    /// The first frames, after the link is up.
+    /// How many messages are still to send, and still to get.
+    pub fn left(&self) -> (usize, usize) {
+        (self.out.len(), self.to_get.len())
+    }
+
+    /// The first frames, after the link is up. The commands go in groups, not
+    /// one for each turn of the link, because each turn costs air time.
     pub fn start(&mut self) -> Vec<Frame> {
-        vec![Frame::new("HELLO", &["1"])]
+        let mut frames = vec![Frame::new("HELLO", &["1"])];
+        frames.extend(self.out.iter().map(|m| Frame::new("SEND", &[]).with(deflate(m.text().as_bytes()))));
+        frames.push(Frame::new("LIST", &[]));
+        frames
     }
 
-    fn next_send(&mut self) -> Vec<Frame> {
-        match self.out.first() {
-            Some(m) => vec![Frame::new("SEND", &[]).with(deflate(m.text().as_bytes()))],
-            None => vec![Frame::new("LIST", &[])],
+    /// One answer to a GET is here. After the last one: delete what is safe
+    /// on the disk here, and end the visit.
+    fn got_one(&mut self) -> Vec<Frame> {
+        if !self.to_get.is_empty() {
+            return Vec::new();
         }
+        let mut frames: Vec<Frame> = self.report.received.iter().map(|id| Frame::new("DEL", &[id])).collect();
+        frames.push(Frame::new("BYE", &[]));
+        frames
     }
 
-    fn next_get(&mut self) -> Vec<Frame> {
-        match self.to_get.first() {
-            Some(id) => vec![Frame::new("GET", &[id])],
-            None => vec![Frame::new("BYE", &[])],
-        }
-    }
-
-    /// The answer to one frame of the mailbox.
+    /// The answer to one frame of the mailbox. The mailbox answers the
+    /// commands in their sequence.
     pub fn on_frame(&mut self, frame: &Frame) -> Vec<Frame> {
         match frame.verb.as_str() {
-            "HELLO" => self.next_send(),
-            // The answer to SEND (messages wait in `out`) or to DEL.
+            // The answer to a SEND.
             "OK" | "ERR" if !self.out.is_empty() => {
                 let m = self.out.remove(0);
                 if frame.verb == "OK" {
@@ -374,32 +380,30 @@ impl Sync {
                 } else {
                     self.report.refused.push((m.id, frame.arg(0).to_string()));
                 }
-                self.next_send()
+                Vec::new()
             }
             "LISTING" => {
                 self.to_get = String::from_utf8_lossy(&frame.body).lines().filter_map(|l| l.split(' ').next().map(str::to_string)).filter(|id| !id.is_empty()).collect();
-                self.next_get()
-            }
-            "MSG" => {
-                let message = inflate(&frame.body).and_then(|b| String::from_utf8(b).ok()).and_then(|t| Message::parse(&t));
-                let id = if self.to_get.is_empty() { String::new() } else { self.to_get.remove(0) };
-                match message {
-                    // Delete at the mailbox only what is safe on the disk here.
-                    Some(m) if self.store.put("inbox", &m).is_ok() => {
-                        self.report.received.push(m.id.clone());
-                        vec![Frame::new("DEL", &[&m.id])]
-                    }
-                    _ => {
-                        self.report.refused.push((id, "cannot read or keep the message".to_string()));
-                        self.next_get()
-                    }
+                if self.to_get.is_empty() {
+                    return vec![Frame::new("BYE", &[])];
                 }
+                self.to_get.iter().map(|id| Frame::new("GET", &[id])).collect()
             }
-            "OK" | "ERR" => self.next_get(),
+            // The answer to a GET.
+            "MSG" | "ERR" if !self.to_get.is_empty() => {
+                let id = self.to_get.remove(0);
+                let message = if frame.verb == "MSG" { inflate(&frame.body).and_then(|b| String::from_utf8(b).ok()).and_then(|t| Message::parse(&t)) } else { None };
+                match message {
+                    Some(m) if m.id == id && self.store.put("inbox", &m).is_ok() => self.report.received.push(id),
+                    _ => self.report.refused.push((id, "cannot read or keep the message".to_string())),
+                }
+                self.got_one()
+            }
             "BYE" => {
                 self.report.done = true;
                 Vec::new()
             }
+            // HELLO, and the answers to DEL.
             _ => Vec::new(),
         }
     }
