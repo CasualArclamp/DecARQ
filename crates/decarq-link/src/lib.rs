@@ -50,9 +50,9 @@ const fn ofdm(qam: Qam, clip_db: f32, frames: usize, bits: usize, snr_db: f32) -
     Level { wave: Wave::Ofdm { qam, clip_db }, frame: FrameType::ExtraLong, frames, bits, snr_db }
 }
 
-/// The levels of the 2400 profile (draft): six DSSS levels, then seven OFDM
+/// The levels of the 2400 profile (draft): six DSSS levels, then nine OFDM
 /// levels with the clip levels of DESIGN.md section 4.
-pub const LEVELS: [Level; 13] = [
+pub const LEVELS: [Level; 15] = [
     dsss(12, false, FrameType::Tiny, 2, 256, -99.0),
     dsss(6, false, FrameType::Short, 1, 1024, -11.5),
     dsss(6, false, FrameType::Short, 2, 512, -8.5),
@@ -60,7 +60,9 @@ pub const LEVELS: [Level; 13] = [
     dsss(2, false, FrameType::Long, 2, 2048, -5.0),
     dsss(2, true, FrameType::ExtraLong, 1, 8192, -2.0),
     ofdm(Qam::Qpsk, 2.0, 2, 8192, 3.0),
+    ofdm(Qam::Psk8, 4.0, 3, 8192, 6.0),
     ofdm(Qam::Qam16, 2.0, 4, 8192, 9.0),
+    ofdm(Qam::Qam32, 4.0, 5, 8192, 11.0),
     ofdm(Qam::Qam64, 4.0, 6, 8192, 13.0),
     ofdm(Qam::Qam64, 5.0, 8, 6144, 16.5),
     ofdm(Qam::Qam64, 6.0, 10, 5120, 19.5),

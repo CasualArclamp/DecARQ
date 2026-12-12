@@ -305,7 +305,8 @@ dB, 100 frames, AWGN / mid-latitude moderate.
 
 - A hard clip is worth up to 4.9 dB of peak power against a 9 dB clip
   (QPSK on AWGN). The code corrects the clip products.
-- The levels in use: 2 dB for QPSK and 16QAM, 4 dB for 64QAM at rate 1/2,
+- The levels in use: 2 dB for QPSK and 16QAM, 4 dB for 8PSK and 32QAM
+  (from a sweep of 1 to 6 dB), 4 dB for 64QAM at rate 1/2,
   5 dB for 64QAM at rate 2/3. This agrees with the decision "different for
   each level".
 - The receiver knows the clip products as a noise term in its soft bits.
@@ -538,12 +539,14 @@ of a burst is on the air.
 | 5 | DSSS BPSK, SF 2 | 2 long | 1/2 | 484 bit/s | -5.0 dB |
 | 6 | DSSS QPSK, SF 2 | 1 extra long | 1/2 | 992 bit/s | -2.0 dB |
 | 7 | OFDM QPSK, clip 2 dB | 2 extra long | 1/2 | 1654 bit/s | 3.0 dB |
-| 8 | OFDM 16QAM, clip 2 dB | 4 extra long | 1/2 | 3308 bit/s | 9.0 dB |
-| 9 | OFDM 64QAM, clip 4 dB | 6 extra long | 1/2 | 4961 bit/s | 13.0 dB |
-| 10 | OFDM 64QAM, clip 5 dB | 8 extra long | 2/3 | 6615 bit/s | 16.5 dB |
-| 11 | OFDM 64QAM, clip 6 dB | 10 extra long | 4/5 | 7942 bit/s | 19.5 dB |
-| 12 | OFDM 256QAM, clip 7 dB | 12 extra long | 2/3 | 8831 bit/s | 21.5 dB |
-| 13 | OFDM 256QAM, clip 8 dB | 14 extra long | 4/5 | 10 594 bit/s | 25.0 dB |
+| 8 | OFDM 8PSK, clip 4 dB | 3 extra long | 1/2 | 2481 bit/s | 6.0 dB |
+| 9 | OFDM 16QAM, clip 2 dB | 4 extra long | 1/2 | 3308 bit/s | 9.0 dB |
+| 10 | OFDM 32QAM, clip 4 dB | 5 extra long | 1/2 | 4135 bit/s | 11.0 dB |
+| 11 | OFDM 64QAM, clip 4 dB | 6 extra long | 1/2 | 4961 bit/s | 13.0 dB |
+| 12 | OFDM 64QAM, clip 5 dB | 8 extra long | 2/3 | 6615 bit/s | 16.5 dB |
+| 13 | OFDM 64QAM, clip 6 dB | 10 extra long | 4/5 | 7942 bit/s | 19.5 dB |
+| 14 | OFDM 256QAM, clip 7 dB | 12 extra long | 2/3 | 8831 bit/s | 21.5 dB |
+| 15 | OFDM 256QAM, clip 8 dB | 14 extra long | 4/5 | 10 594 bit/s | 25.0 dB |
 
 An OFDM burst is the short preamble, a pilot-only header of 512 chips
 (0.26 s) and 4.9 to 5.5 s of OFDM symbols. The scrambling sequence of the
@@ -573,16 +576,16 @@ is at the mean power; the crest factor of a level is not in it.
 | -7 dB | 131 | 33 | 45 | 40 |
 | -4 dB | 259 | 80 | 91 | 108 |
 | -1 dB | 516 | 142 | 210 | 207 |
-| 2 dB | 672 | 261 | 366 | 409 |
-| 5 dB | 1164 | 550 | 592 | 547 |
-| 8 dB | 1232 | 1011 | 1165 | 1048 |
-| 11 dB | 2288 | 1381 | 1364 | 1040 |
-| 14 dB | 3411 | 2039 | 2075 | 1742 |
-| 17 dB | 4586 | 2572 | 2614 | 1999 |
-| 20 dB | 5534 | 3474 | 3682 | 2809 |
-| 23 dB | 6419 | 4509 | 4049 | 3530 |
-| 26 dB | 7322 | 5461 | 5300 | 5344 |
-| 29 dB | 7644 | 6452 | 6322 | 5441 |
+| 2 dB | 598 | 243 | 369 | 310 |
+| 5 dB | 1151 | 517 | 582 | 542 |
+| 8 dB | 1699 | 1068 | 1118 | 985 |
+| 11 dB | 2721 | 1465 | 1523 | 1378 |
+| 14 dB | 3411 | 2026 | 1940 | 1325 |
+| 17 dB | 4586 | 2654 | 2654 | 2174 |
+| 20 dB | 5534 | 3474 | 3682 | 2782 |
+| 23 dB | 6419 | 4509 | 4049 | 3363 |
+| 26 dB | 7322 | 5461 | 4966 | 5344 |
+| 29 dB | 7644 | 6452 | 5844 | 5441 |
 | 32 dB | 7644 | 7156 | 6157 | 5119 |
 | 35 dB | 7644 | 7344 | 6224 | 5872 |
 | 38 dB | 7644 | 7344 | 6421 | 5294 |
@@ -593,9 +596,24 @@ is at the mean power; the crest factor of a level is not in it.
   link: the fixed parts of a cycle take 28 %.
 - The 10 kbps target in the link needs less cycle overhead: longer bursts
   on steady channels, shorter gaps, or a repeat of only the failed frames.
-- The clip levels of levels 11 to 13 come from a sweep of 4 to 12 dB on
+- The clip levels of levels 13 to 15 come from a sweep of 4 to 12 dB on
   AWGN and on the quiet channel (`decarq fast --top --only ofdm --clip
   DB`). Their crest factors are 6.8, 7.5 and 8.3 dB.
+
+**The 8PSK and 32QAM levels (levels 8 and 10).** The steps from QPSK to
+16QAM and from 16QAM to 64QAM were 6 dB and 4 dB. 8PSK has Gray labels.
+32QAM is a cross: the Gray labels of an 8 by 4 rectangle, with the outer
+columns moved above and below the middle. Measured (`decarq fast --bridge
+--only ofdm --clip DB`, and `decarq arq`, 600 s):
+
+- Peak Eb/N0 for 10 % frame errors on AWGN, clip 4 dB: 10.3 dB for 8PSK
+  (QPSK 8.0, 16QAM 11.0) and 13.1 dB for 32QAM (64QAM at rate 1/2 14.3).
+- On AWGN the link gives 1699 bit/s at 8 dB (1232 before) and 2721 bit/s
+  at 11 dB (2288 before).
+- On the fading channels the change is from -24 % to +33 % at single
+  points, and near zero in the mean. That is inside the spread between
+  runs, which is about 10 %.
+- The level field has 4 bits, so 16 levels is the limit of this format.
 
 History of the top figure on AWGN: 477 bit/s with the long preamble and a
 coded 2.6 s ACK, 685 bit/s with the short preamble and a coded fast ACK,
@@ -809,7 +827,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected, four OFDM levels in the ladder and the ARQ. |
 | M1.5 | MFSK levels | Modem done and measured. Open: sync, ACK and the link for flutter paths. |
-| M1.6 | ARQ with incremental redundancy and rate control | Done on 13 levels, with connect, turn and disconnect. See the open lists in section 6. |
+| M1.6 | ARQ with incremental redundancy and rate control | Done on 15 levels, with connect, turn and disconnect. See the open lists in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
 | M3 | GUI | Open |

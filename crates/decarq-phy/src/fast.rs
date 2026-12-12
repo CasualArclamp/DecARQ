@@ -70,32 +70,77 @@ fn dft(x: &[C32], inverse: bool) -> Vec<C32> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Qam {
     Qpsk,
+    Psk8,
     Qam16,
+    Qam32,
     Qam64,
     Qam256,
 }
 
+/// The points of 8PSK and of the 32QAM cross; the index is the bit label, first
+/// bit on top. The square constellations need no table.
+fn tables() -> &'static [Vec<C32>; 2] {
+    static TABLES: std::sync::OnceLock<[Vec<C32>; 2]> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        // 8PSK: Gray labels round the circle.
+        let mut psk = vec![C32::ZERO; 8];
+        for k in 0..8usize {
+            let a = (k as f32 + 0.5) * std::f32::consts::FRAC_PI_4;
+            psk[k ^ (k >> 1)] = C32::new(a.cos(), a.sin());
+        }
+        // 32QAM: the Gray labels of an 8 by 4 rectangle. The two outer columns
+        // then go above and below the middle, so the shape is a cross (a 6 by
+        // 6 square with no corners). Most neighbours still differ in one bit.
+        // Mean power of the odd-integer points: 20.
+        let mut cross = vec![C32::ZERO; 32];
+        for ix in 0..8usize {
+            for iy in 0..4usize {
+                let (x, y) = (2.0 * ix as f32 - 7.0, 2.0 * iy as f32 - 3.0);
+                let (x, y) = if x.abs() > 6.0 { (x.signum() * (4.0 - y.abs()), y.signum() * 5.0) } else { (x, y) };
+                cross[(ix ^ (ix >> 1)) << 2 | (iy ^ (iy >> 1))] = C32::new(x, y) / 20f32.sqrt();
+            }
+        }
+        [psk, cross]
+    })
+}
+
 impl Qam {
     pub fn bits(self) -> usize {
-        2 * self.axis().0
+        match self {
+            Qam::Psk8 => 3,
+            Qam::Qam32 => 5,
+            _ => 2 * self.axis().0,
+        }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Qam::Qpsk => "QPSK",
+            Qam::Psk8 => "8PSK",
             Qam::Qam16 => "16QAM",
+            Qam::Qam32 => "32QAM",
             Qam::Qam64 => "64QAM",
             Qam::Qam256 => "256QAM",
         }
     }
 
-    /// Bits on one axis, and the scale of the odd-integer levels.
+    fn table(self) -> Option<&'static [C32]> {
+        match self {
+            Qam::Psk8 => Some(&tables()[0]),
+            Qam::Qam32 => Some(&tables()[1]),
+            _ => None,
+        }
+    }
+
+    /// Bits on one axis, and the scale of the odd-integer levels. For the
+    /// square constellations only.
     fn axis(self) -> (usize, f32) {
         match self {
             Qam::Qpsk => (1, 1.0 / 2f32.sqrt()),
             Qam::Qam16 => (2, 1.0 / 10f32.sqrt()),
             Qam::Qam64 => (3, 1.0 / 42f32.sqrt()),
             Qam::Qam256 => (4, 1.0 / 170f32.sqrt()),
+            Qam::Psk8 | Qam::Qam32 => unreachable!("not a square constellation"),
         }
     }
 
@@ -112,12 +157,18 @@ impl Qam {
     }
 
     pub fn map(self, bits: &[u8]) -> C32 {
+        if let Some(table) = self.table() {
+            return table[bits[..self.bits()].iter().fold(0usize, |v, &b| v << 1 | usize::from(b))];
+        }
         let b = self.axis().0;
         C32::new(self.level(&bits[..b]), self.level(&bits[b..2 * b]))
     }
 
     /// The constellation point nearest to `z`.
     pub fn nearest(self, z: C32) -> C32 {
+        if let Some(table) = self.table() {
+            return *table.iter().min_by(|a, b| (*a - z).norm_sqr().total_cmp(&(*b - z).norm_sqr())).unwrap();
+        }
         let (b, scale) = self.axis();
         let top = ((1 << b) - 1) as f32;
         let snap = |v: f32| (((v / scale + top) / 2.0).round().clamp(0.0, top) * 2.0 - top) * scale;
@@ -127,8 +178,21 @@ impl Qam {
     /// Soft bits of one point (max-log; a positive value is bit 0). `nvar` is the
     /// noise variance of the complex point.
     pub fn llr(self, z: C32, nvar: f32, out: &mut Vec<f32>) {
-        let (b, scale) = self.axis();
         let nvar = nvar.max(1e-9);
+        if let Some(table) = self.table() {
+            let b = self.bits();
+            let mut best = [[f32::MAX; 2]; 5];
+            for (label, p) in table.iter().enumerate() {
+                let d = (z - p).norm_sqr();
+                for (i, slot) in best.iter_mut().enumerate().take(b) {
+                    let bit = label >> (b - 1 - i) & 1;
+                    slot[bit] = slot[bit].min(d);
+                }
+            }
+            out.extend(best.iter().take(b).map(|s| ((s[1] - s[0]) / nvar).clamp(-50.0, 50.0)));
+            return;
+        }
+        let (b, scale) = self.axis();
         for v in [z.re, z.im] {
             let mut best = [[f32::MAX; 2]; 4];
             for idx in 0..1usize << b {
@@ -710,7 +774,7 @@ mod tests {
     #[test]
     fn qam_soft_bits_have_the_sign_of_the_bits() {
         let mut rng = Rng::new(4);
-        for qam in [Qam::Qpsk, Qam::Qam16, Qam::Qam64, Qam::Qam256] {
+        for qam in [Qam::Qpsk, Qam::Psk8, Qam::Qam16, Qam::Qam32, Qam::Qam64, Qam::Qam256] {
             let mut power = 0.0;
             for _ in 0..2000 {
                 let bits: Vec<u8> = (0..qam.bits()).map(|_| rng.bit()).collect();
