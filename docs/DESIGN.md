@@ -88,7 +88,7 @@ Rory answered 50 questions on 2026-12-11. These are the results.
 | TX/RX switch time | Measured at connect. The default is 150 ms. |
 | Software | Rust: a core, a headless CLI, and an egui GUI |
 | CPU | PC first. Keep a Raspberry Pi 4 possible. |
-| VARA comparison | Two licensed VARA instances through the same QSB channels |
+| VARA comparison | Dropped (Rory, 2026-12-12). The measure is our own curves on the channel models |
 | On-air tests | The simulator, then one-way tests through public KiwiSDRs. Rory keys the transmitter. |
 
 ## 2. Signal profiles
