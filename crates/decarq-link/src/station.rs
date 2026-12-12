@@ -14,7 +14,8 @@
 //! The station has no clock of its own: the caller gives it the time, asks
 //! it for a burst at its deadline, and gives it what the radio heard.
 
-use crate::{Ack, DataReport, FAST_ACK_SNR_DB, HEADER_CHIPS, HEADER_P_FALSE, Receiver, Sender, Tried, ack_chips, ack_preamble, body_part, detect_moved, shuffle};
+use crate::{Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, flutter_burst, hop_sounding, shuffle};
+use decarq_phy::hop;
 use decarq_phy::mfsk::Mfsk;
 use decarq_core::{C32, FS, Profile};
 use decarq_fec::frame::{Frame, FrameType};
@@ -52,8 +53,6 @@ const CTRL_CODE: u32 = 32768 + 256;
 /// A control burst is two tiny frames, with the spread factor of level 1.
 const CTRL_SF: usize = 12;
 const CTRL_BITS: usize = 256;
-/// Sequence numbers of the control frames with an MFSK body.
-const FCTRL_CODE: u32 = CTRL_CODE + 256;
 /// The MFSK body of a control frame: the tones of level 16.
 const CTRL_MFSK: Mfsk = Mfsk { tones: 32, guard: 64 };
 /// Connect bursts in the coherent form. The next ones have the MFSK body
@@ -138,31 +137,32 @@ impl Control {
         Control::modem(profile, Control::code(self.kind, self.level)).modulate(&mixed)
     }
 
-    /// The burst for a channel that changes fast: the long preamble, a pilot
-    /// header with the kind and the level, then the same frames as MFSK tones.
-    /// The receiver needs no phase reference for more than 8 ms.
+    /// The burst for a channel that changes fast: the tone pattern, a header
+    /// word with the kind and the level (bit 11 is 1), then the same frames
+    /// as MFSK tones. The receiver needs no phase reference.
     pub fn burst_flutter(&self, profile: Profile) -> Vec<C32> {
         let frame = Frame::new(FrameType::Tiny, CTRL_BITS);
         let mut bits = frame.encode(&pack_call(&self.to).expect("callsign"));
         bits.extend(frame.encode(&pack_call(&self.from).expect("callsign")));
         let order = shuffle(bits.len());
         let mixed: Vec<u8> = order.iter().map(|&i| bits[i]).collect();
-        let code = FCTRL_CODE + ((self.kind as u32) << 5 | u32::from(self.level & 31));
-        let mut tx = tone(&Preamble::connect(profile), code, HEADER_CHIPS);
-        let scale = 1.0 / (profile.sps() as f32).sqrt();
-        tx.extend(decarq_phy::fast::band_filter(&CTRL_MFSK.modulate(&mixed)).iter().map(|v| v * scale));
-        tx
+        let word = 1 << 11 | (self.kind as u16) << 5 | u16::from(self.level & 31);
+        flutter_burst(profile, word, &CTRL_MFSK.modulate(&mixed))
     }
 
-    fn flutter_codes(kinds: &[Kind]) -> Vec<u32> {
-        kinds.iter().flat_map(|&k| (0..crate::LEVELS.len() as u32).map(move |l| FCTRL_CODE + ((k as u32) << 5 | l))).collect()
-    }
-
-    /// The frames of a burst with an MFSK body. `Err` gives the samples that
-    /// the burst needs (0: the burst is all there, but it does not decode).
-    fn read_flutter(code: u32, rx: &[C32], pre: &Preamble, s: &Sounding) -> Result<(Control, Vec<C32>), usize> {
+    /// The frames of a burst with the tone pattern. `Err` gives the samples
+    /// that the burst needs (0: the burst is all there, but it is not a
+    /// control burst or it does not decode).
+    fn read_flutter(f: &hop::Found, rx: &[C32]) -> Result<(Control, Vec<C32>), usize> {
+        if f.word >> 11 != 1 {
+            return Err(0);
+        }
         let nbits = 2 * CTRL_BITS;
-        let part = body_part(rx, pre, s, CTRL_MFSK.burst_len(nbits))?;
+        let len = CTRL_MFSK.burst_len(nbits);
+        if f.body + len > rx.len() {
+            return Err(f.body + len);
+        }
+        let part = hop::derotate(rx, f.body, len, f.offset_hz);
         let llr = CTRL_MFSK.demodulate(&part, nbits);
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
@@ -170,9 +170,8 @@ impl Control {
         let frame = Frame::new(FrameType::Tiny, CTRL_BITS);
         let call = |soft: &[f32]| frame.decode(soft).and_then(|b| unpack_call(&b));
         let (Some(to), Some(from)) = (call(&plain[..CTRL_BITS]), call(&plain[CTRL_BITS..])) else { return Err(0) };
-        let word = code - FCTRL_CODE;
-        let kind = *KINDS.get((word >> 5) as usize).ok_or(0usize)?;
-        Ok((Control { kind, level: (word & 31) as u8, to, from }, CTRL_MFSK.points(&part, nbits, 3000)))
+        let kind = *KINDS.get(usize::from(f.word >> 5 & 3)).ok_or(0usize)?;
+        Ok((Control { kind, level: (f.word & 31) as u8, to, from }, CTRL_MFSK.points(&part, nbits, 3000)))
     }
 
     /// Sequence numbers of some kinds.
@@ -582,6 +581,47 @@ impl Station {
             _ => &[false, true],
         };
         let mut heard = false;
+        // A burst with the tone pattern: MFSK data or an MFSK control burst.
+        match hop::find(rx) {
+            Ok(f) => {
+                heard = true;
+                self.control_points.clear();
+                if let Some((event, points, doppler_hz)) = self.read_hop(rx, &f) {
+                    let s = hop_sounding(&f, doppler_hz);
+                    self.heard = Some(Heard {
+                        points,
+                        time: end,
+                        what: match &event {
+                            Event::Control(c) => match c.kind {
+                                Kind::Connect => "CONNECT MFSK",
+                                Kind::Accept => "ACCEPT MFSK",
+                                Kind::Disconnect => "DISCONNECT MFSK",
+                            },
+                            _ => "DATA",
+                        },
+                        snr_db: s.snr_db,
+                        offset_hz: s.carrier_hz,
+                        span_ms: 0.0,
+                        doppler_hz,
+                        taps: Vec::new(),
+                        profile: (0.0, Vec::new()),
+                    });
+                    self.handle(event, s.snr_db, end);
+                    return Seen::Read;
+                }
+                if !last && self.rx.need > 0 {
+                    return Seen::Preamble;
+                }
+            }
+            Err(need) if need > 0 => {
+                heard = true;
+                if !last {
+                    self.rx.need = need;
+                    return Seen::Preamble;
+                }
+            }
+            Err(_) => {}
+        }
         for &short in classes {
             let pre = ack_preamble(self.profile, short);
             let Some((mf, s)) = acquire(&pre, rx) else { continue };
@@ -640,6 +680,38 @@ impl Station {
         if heard { Seen::Preamble } else { Seen::Nothing }
     }
 
+    /// A burst with the tone pattern. Gives the event, points for a display
+    /// and the Doppler spread from the tones.
+    fn read_hop(&mut self, rx: &[C32], f: &hop::Found) -> Option<(Event, Vec<C32>, f32)> {
+        if f.word >> 11 == 0 {
+            if !matches!(self.state, State::Offering | State::Receiving) {
+                return None;
+            }
+            return match self.rx.try_flutter(rx, f) {
+                Tried::Data { fast } => Some((Event::Data { fast }, Vec::new(), self.rx.fade_hz())),
+                _ => None,
+            };
+        }
+        let kinds: &[Kind] = match self.state {
+            State::Idle | State::Receiving => &[Kind::Connect, Kind::Disconnect],
+            State::Calling => &[Kind::Accept],
+            _ => &[Kind::Disconnect],
+        };
+        match Control::read_flutter(f, rx) {
+            Ok((control, points)) if kinds.contains(&control.kind) => {
+                self.heard_flutter = true;
+                Some((Event::Control(control), points, 0.0))
+            }
+            Ok(_) => None,
+            Err(need) => {
+                if need > 0 && self.rx.stream {
+                    self.rx.need = need;
+                }
+                None
+            }
+        }
+    }
+
     fn read(&mut self, rx: &[C32], short: bool, pre: &Preamble, mf: &[C32], s: &Sounding) -> Option<Event> {
         // The bursts with a pilot only: the ACK and the turn burst.
         let mut tones = Vec::new();
@@ -680,26 +752,7 @@ impl Station {
             self.heard_flutter = false;
             return Some(Event::Control(control));
         }
-        if short {
-            return None;
-        }
-        // The same kinds with the MFSK body.
-        let (code, moved) = detect_moved(pre, mf, s, &Control::flutter_codes(kinds), HEADER_CHIPS, HEADER_P_FALSE)?;
-        match Control::read_flutter(code, rx, pre, &moved) {
-            Ok((control, points)) => {
-                self.control_points = points;
-                self.heard_flutter = true;
-                Some(Event::Control(control))
-            }
-            Err(need) => {
-                // On a stream: wait for the end of the burst.
-                if need > 0 && self.rx.stream {
-                    self.rx.need = need;
-                    self.rx.cut_short = true;
-                }
-                None
-            }
-        }
+        None
     }
 
     fn answer(&mut self, fast: bool) {

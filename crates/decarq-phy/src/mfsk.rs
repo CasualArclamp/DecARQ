@@ -52,6 +52,54 @@ impl Mfsk {
         nbits.div_ceil(self.bits()) * self.symbol_len()
     }
 
+    /// The Doppler spread (twice the standard deviation of the Doppler
+    /// spectrum, Hz) from how the power of the strongest tone changes from
+    /// symbol to symbol. For a Gaussian spectrum of deviation s, the power of
+    /// a fading path has the correlation exp(-4 pi^2 s^2 t^2) at the lag t.
+    /// The noise makes the correlation smaller by the same factor at each
+    /// lag, so the ratio of lag 1 to lag 2 gives s. A steady signal gives 0,
+    /// and so does a channel so fast that lag 1 has no correlation left
+    /// (above about 45 Hz with 16 tones).
+    pub fn fade_hz(&self, rx: &[C32], nbits: usize) -> f32 {
+        let symbols = nbits.div_ceil(self.bits());
+        let period = self.period();
+        let power: Vec<f32> = (0..symbols)
+            .filter_map(|s| {
+                let start = s * self.symbol_len() + self.guard;
+                let part = rx.get(start..start + period)?;
+                (0..self.tones)
+                    .map(|k| {
+                        part.iter()
+                            .enumerate()
+                            .map(|(n, v)| {
+                                let a = -TAU * self.tone_hz(k) * n as f64 / FS;
+                                v * C32::new(a.cos() as f32, a.sin() as f32)
+                            })
+                            .sum::<C32>()
+                            .norm_sqr()
+                    })
+                    .reduce(f32::max)
+            })
+            .collect();
+        if power.len() < 32 {
+            return 0.0;
+        }
+        let mean = power.iter().sum::<f32>() / power.len() as f32;
+        let cov = |lag: usize| power.iter().zip(&power[lag..]).map(|(a, b)| (a - mean) * (b - mean)).sum::<f32>() / (power.len() - lag) as f32;
+        let (c1, c2) = (cov(1), cov(2));
+        // The noise changes the power from symbol to symbol with no
+        // correlation, so only the lags 1 and 2 count. A Rayleigh path gives
+        // a covariance near the square of the mean at a small lag; a steady
+        // path gives none.
+        if c1 <= 0.1 * mean * mean {
+            return 0.0;
+        }
+        let t = self.symbol_len() as f64 / FS;
+        let ratio = f64::from(c1 / c2.max(c1 * 1e-3));
+        let s = (ratio.ln().max(0.0) / 3.0).sqrt() / (TAU * t);
+        (2.0 * s) as f32
+    }
+
     /// Points for a display, one for each bit: two bands, as on an FSK tuning
     /// display. Across: the place of the bit in the burst. Up: the decision,
     /// (P0 - P1) / (P0 + P1), where P0 and P1 are the strongest tone powers

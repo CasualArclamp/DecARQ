@@ -1105,3 +1105,58 @@ Open:
 - An MFSK preamble (a tone pattern that the receiver finds by power). The preamble of today is found on these channels, but its timing needs the period search.
 - The top MFSK level gives 112 bit/s.
 - On the flutter channel the first connect burst often works, and the first three tries cost 27 s when it does not.
+
+### The MFSK preamble (tone pattern)
+
+The flutter bursts (MFSK data and the MFSK control burst) start with a tone
+pattern, not with the DSSS preamble. The receiver finds it by tone power only.
+The ACK and the turn burst keep the DSSS preamble.
+
+- **Pattern:** 48 symbols of one tone each, from 16 tones 150 Hz apart. A symbol is a 5.3 ms guard and a 6.7 ms tone period. The pattern takes 0.576 s. The DSSS preamble took 1.0 s.
+- **Search:** steps of 1.3 ms in time and of 23 Hz in frequency, to +-117 Hz. The pattern is found when its tone is the strongest of the 16 in 18 or more of the 48 symbols. In noise that has a probability of 1.6e-9 for each position (derived, binomial tail).
+- **Header word:** 12 bits in 32 tones (0.384 s). The word is a Reed-Solomon code word over GF(16) of 3 symbols in 16, sent two times with a different symbol order. The receiver adds the tone powers of each of the 4096 words. The word is accepted with 9 or more of its 32 tones the strongest (not derived, a first value).
+- **Word of a data burst:** level, size class, ACK class, sequence number and repeat number. **Word of a control burst:** kind and level.
+- **Doppler:** the receiver reads the Doppler spread from the power of the strongest tone, symbol to symbol, with the lags 1 and 2. With that figure it goes back to the coherent levels.
+
+Measured (`cargo test -p decarq-phy hop`, 10 bursts for each point, offset 37 Hz):
+
+| Channel | SNR in 2400 Hz | Pattern and word found |
+|---|---|---|
+| AWGN | -8 dB | 10 of 10 |
+| Auroral flutter (25 Hz) | -6 dB | 10 of 10 |
+| High-latitude disturbed (7 ms, 30 Hz) | -4 dB | 10 of 10 |
+
+Doppler reading from the tones (8 bursts): 0 Hz on AWGN at -4, 2 and 12 dB;
+18 to 28 Hz on the 25 Hz channel (one of 8 reads 45 Hz); 26 Hz or more on
+the 30 Hz channel. The first form of the estimator read 40 Hz on a steady path
+at -4 dB; a test now covers that.
+
+Power outside +-1500 Hz: -113.9 dB. Crest factor: 1.4 dB (measured).
+
+Link throughput, payload bit/s, 400 s for each point, before and after (no
+wrong byte in any run):
+
+| Channel | -4 dB | 2 dB | 8 dB | 14 dB | 20 dB |
+|---|---|---|---|---|---|
+| Auroral flutter (25 Hz) | 35 to 39 | 101 to 105 | 111 to 115 | 112 to 119 | 112 to 117 |
+| High-latitude disturbed (7 ms, 30 Hz) | 28 to 16 | 84 to 88 | 113 to 117 | 113 to 111 | 109 to 112 |
+| Low-latitude disturbed (6 ms, 10 Hz) | 59 to 73 | 218 to 248 | 314 to 314 | 231 to 231 | 245 to 245 |
+| High-latitude moderate (3 ms, 10 Hz) | 61 to 66 | 225 to 305 | 455 to 589 | 676 to 676 | 769 to 769 |
+
+AWGN, mid-latitude quiet, moderate and disturbed, `nvis` and `fast` have the
+same figures as before. The 16 bit/s point is one run; the spread between
+runs is not measured.
+
+Sessions (6 runs, 300 bytes each way): all complete at 4 and 12 dB on the
+three channels, 70 to 78 s on the two flutter channels (before: 72 to 82 s).
+Stream mode at 8 dB: flutter 180 s, high-latitude disturbed 196 s, no overlap
+(before: 191 s and 203 s).
+
+Open:
+
+- The gain is small. The body of the burst, not the preamble, sets the rate of the MFSK levels.
+- Connect tries 1 to 3 are still coherent. They cost 27 s when they fail.
+- The window shows no path profile for a burst with the tone pattern.
+- The limit of 9 tones for the header word is a first value.
+- A long noise-only input was tested for 10 s only.
+

@@ -21,7 +21,8 @@ use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{BLOCK_FAST, Dsss, detect, detect_block, identify, tone};
 use decarq_phy::mfsk::Mfsk;
 use decarq_phy::fast::{self, Guard, Qam};
-use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
+use decarq_phy::hop;
+use decarq_phy::probe::{Preamble, Sounding, Tap, acquire, longer};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Wave {
@@ -220,6 +221,39 @@ fn code_of(guard: Guard, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u
     guard_field(guard) << 12 | u32::from(class & 3) << 10 | u32::from(fast_ack) << 9 | (level as u32 & 31) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
 }
 
+/// A flutter burst: the tone pattern, the header word and a body of MFSK
+/// tones, through the band filter, at the mean power of the other bursts.
+pub(crate) fn flutter_burst(profile: Profile, word: u16, body: &[C32]) -> Vec<C32> {
+    let mut tx = hop::head(word);
+    tx.extend_from_slice(body);
+    let scale = 1.0 / (profile.sps() as f32).sqrt();
+    fast::band_filter(&tx).iter().map(|v| v * scale).collect()
+}
+
+/// The header word of an MFSK data burst: bit 11 is 0, then 2 bits level
+/// (from the first MFSK level), 2 bits size class, 1 bit for the ACK that the
+/// sender asks for, 2 bits sequence number and 2 bits repeat number.
+fn flutter_word(class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u16 {
+    ((level - FIRST_MFSK) as u16 & 3) << 7 | u16::from(class & 3) << 5 | u16::from(fast_ack) << 4 | u16::from(seq & 3) << 2 | u16::from(rv & 3)
+}
+
+/// A sounding for a burst with the tone pattern, which gives no path profile.
+pub(crate) fn hop_sounding(f: &hop::Found, doppler_hz: f32) -> Sounding {
+    Sounding {
+        origin: f.body,
+        offset_hz: 0.0,
+        carrier_hz: f.offset_hz,
+        snr_db: f.snr_db,
+        delay_span_ms: 0.0,
+        delay_rms_ms: 0.0,
+        doppler_hz,
+        quality: f.hits as f32,
+        taps: vec![Tap { delay: 0, power: 1.0 }],
+        profile: Vec::new(),
+        profile_start: 0,
+    }
+}
+
 fn guard_field(guard: Guard) -> u32 {
     match guard {
         Guard::Medium => 0,
@@ -320,29 +354,6 @@ fn ack_preamble(profile: Profile, fast: bool) -> Preamble {
 pub fn ack_code(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], fast: bool, flutter: bool) -> Option<u32> {
     detect(pre, mf, s, codes, ack_chips(fast), ACK_P_FALSE)
         .or_else(|| if flutter { detect_moved(pre, mf, s, codes, ack_chips(fast), ACK_P_FALSE).map(|x| x.0) } else { None })
-}
-
-/// The samples of the part of a burst after its pilot header (MFSK tones),
-/// with the carrier offset taken off. `Err` gives the samples that the burst
-/// needs when `rx` ends before it does.
-pub(crate) fn body_part(rx: &[C32], pre: &Preamble, s: &Sounding, len: usize) -> Result<Vec<C32>, usize> {
-    let sps = pre.profile.sps();
-    let top = s.taps.iter().map(|t| t.power).fold(0.0, f32::max);
-    let early = s.taps.iter().filter(|t| t.power >= 0.1 * top).map(|t| t.delay).min().unwrap_or(0).min(0);
-    let head = (pre.chip_count() + HEADER_CHIPS) * sps + 2 * decarq_phy::pulse::SPAN * sps;
-    let start = s.origin as isize - (decarq_phy::pulse::SPAN * sps) as isize + early + head as isize;
-    if start < 0 || start as usize + len > rx.len() {
-        return Err(start.max(0) as usize + len);
-    }
-    let step = -std::f64::consts::TAU * f64::from(s.carrier_hz) / decarq_core::FS;
-    Ok(rx[start as usize..start as usize + len]
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let ph = step * i as f64;
-            v * C32::new(ph.cos() as f32, ph.sin() as f32)
-        })
-        .collect())
 }
 
 /// As `detect` with the short blocks, for a channel that changes fast. There
@@ -597,12 +608,7 @@ impl Sender {
         let guard = if matches!(l.wave, Wave::Ofdm { .. }) { self.fixed_guard.unwrap_or(self.guard) } else { Guard::Medium };
         let code = code_of(guard, self.class, self.fast_ack, self.level, self.seq, self.rv);
         if let Some(m) = l.mfsk() {
-            // Preamble and header, then the tones at the same mean power. The
-            // band filter takes off what the tone changes put outside the band.
-            let mut tx = tone(&preamble(self.profile, self.level), code, HEADER_CHIPS);
-            let scale = 1.0 / (self.profile.sps() as f32).sqrt();
-            tx.extend(fast::band_filter(&m.modulate(&mixed)).iter().map(|v| v * scale));
-            return tx;
+            return flutter_burst(self.profile, flutter_word(self.class, self.fast_ack, self.level, self.seq, self.rv), &m.modulate(&mixed));
         }
         match l.fast_wave_guard(guard) {
             None => modem(self.profile, self.level, code).modulate(&mixed),
@@ -756,6 +762,8 @@ pub struct Receiver {
     /// Data bursts for which the MFSK family stays, whatever the Doppler
     /// reading is.
     hold: u8,
+    /// Doppler spread from the tones of the last MFSK burst, Hz.
+    fade_hz: f32,
     held_level: usize,
     /// Soft bits of the whole code of each frame of the sequence number that the
     /// receiver waits for, and the highest repeat number seen.
@@ -790,6 +798,7 @@ impl Receiver {
             doppler_hz: f32::NAN,
             misses: 0,
             hold: 0,
+            fade_hz: 0.0,
             held_level: usize::MAX,
             soft: Vec::new(),
             top_rv: 0,
@@ -880,6 +889,11 @@ impl Receiver {
         self.hold = FLUTTER_HOLD;
     }
 
+    /// Doppler spread from the tones of the last MFSK burst, Hz.
+    pub fn fade_hz(&self) -> f32 {
+        self.fade_hz
+    }
+
     /// The receiver asks for the MFSK levels.
     pub fn flutter(&self) -> bool {
         self.flutter
@@ -896,6 +910,12 @@ impl Receiver {
         // The receiver does not know which preamble the burst has. It tries the
         // one of the level that it asked for first. A burst counts as found with
         // the wrong preamble too; the scrambling sequence then does not show.
+        // An MFSK burst has the tone pattern, not a preamble.
+        if let Ok(f) = hop::find(rx)
+            && let Tried::Data { fast } = self.try_flutter(rx, &f)
+        {
+            return Some((self.reply(), fast));
+        }
         let want_short = self.expects_short();
         let mut heard = false;
         for short in [want_short, !want_short] {
@@ -916,6 +936,31 @@ impl Receiver {
         }
         self.note_miss();
         Some((self.reply(), false))
+    }
+
+    /// Takes in an MFSK data burst that starts with the tone pattern.
+    pub fn try_flutter(&mut self, rx: &[C32], f: &hop::Found) -> Tried {
+        let w = u32::from(f.word);
+        let level = FIRST_MFSK + (w >> 7 & 3) as usize;
+        if w >> 11 != 0 || level >= LEVELS.len() {
+            return Tried::No;
+        }
+        let fast = w >> 4 & 1 != 0;
+        let code = code_of(Guard::Medium, (w >> 5 & 3) as u8, fast, level, (w >> 2 & 3) as u8, (w & 3) as u8);
+        self.cut_short = false;
+        self.need = 0;
+        let s = hop_sounding(f, 0.0);
+        self.take(rx, &Preamble::connect(self.profile), &[], &s, code, Some(f));
+        if self.cut_short {
+            return if self.stream { Tried::Wait } else { Tried::No };
+        }
+        // The sender went to MFSK by its own rule.
+        if !self.flutter {
+            self.force_flutter();
+        }
+        self.note_snr(f.snr_db);
+        self.note_doppler(self.fade_hz);
+        Tried::Data { fast }
     }
 
     /// Looks for a data burst after a preamble of one class, and takes it in.
@@ -941,23 +986,9 @@ impl Receiver {
         };
         // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
         // under the data, through the burst.
-        let mut at = s.clone();
+        let at = s.clone();
         let header = codes_of(1);
         let mut code = if header.is_empty() { None } else { detect(pre, mf, s, &header, HEADER_CHIPS, HEADER_P_FALSE) };
-        // An MFSK burst has the same header. The channel changes fast there, so
-        // the short blocks find it.
-        let flutter = codes_of(2);
-        if code.is_none()
-            && !flutter.is_empty()
-            && let Some((c, moved)) = detect_moved(pre, mf, s, &flutter, HEADER_CHIPS, HEADER_P_FALSE)
-        {
-            code = Some(c);
-            at = moved;
-            // The sender went to MFSK by its own rule.
-            if !self.flutter {
-                self.force_flutter();
-            }
-        }
         let s = &at;
         if code.is_none() {
             let mut list = codes_of(0);
@@ -971,7 +1002,7 @@ impl Receiver {
         // An OFDM burst gives a better SNR figure than its short preamble.
         self.cut_short = false;
         self.need = 0;
-        let snr = self.take(rx, pre, mf, s, code);
+        let snr = self.take(rx, pre, mf, s, code, None);
         if self.cut_short && self.stream {
             return Tried::Wait;
         }
@@ -981,7 +1012,7 @@ impl Receiver {
     }
 
     /// Takes a burst in. Gives the SNR from the pilots of an OFDM burst.
-    fn take(&mut self, rx: &[C32], pre: &Preamble, mf: &[C32], s: &Sounding, code: u32) -> Option<f32> {
+    fn take(&mut self, rx: &[C32], pre: &Preamble, mf: &[C32], s: &Sounding, code: u32, hop: Option<&hop::Found>) -> Option<f32> {
         let (level, seq, rv) = ((code >> 4 & 31) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
         if level >= LEVELS.len() {
             return None;
@@ -1002,7 +1033,8 @@ impl Receiver {
             let end = s.origin
                 + match (l.fast_wave_guard(guard_of(code)), l.mfsk()) {
                     (Some(wave), _) => head + wave.ofdm_len(nbits),
-                    (_, Some(m)) => head + m.burst_len(nbits),
+                    // The sounding of a tone-pattern burst has its origin at the body.
+                    (_, Some(m)) => m.burst_len(nbits),
                     _ => modem(self.profile, level, code).burst_len(nbits),
                 };
             if self.stream && rx.len() < end {
@@ -1022,27 +1054,16 @@ impl Receiver {
         let (llr, snr, points) = match l.fast_wave_guard(guard_of(code)) {
             None if l.mfsk().is_some() => {
                 let m = l.mfsk().unwrap();
-                let sps = pre.profile.sps();
-                // As for an OFDM burst: the tones start after the header.
-                let top = s.taps.iter().map(|t| t.power).fold(0.0, f32::max);
-                let early = s.taps.iter().filter(|t| t.power >= 0.1 * top).map(|t| t.delay).min().unwrap_or(0).min(0);
-                let head = (pre.chip_count() + HEADER_CHIPS) * sps + 2 * decarq_phy::pulse::SPAN * sps;
-                let start = s.origin as isize - (decarq_phy::pulse::SPAN * sps) as isize + early + head as isize;
+                // The tones start after the header word of the tone pattern.
+                let h = hop?;
                 let len = m.burst_len(nbits);
-                if start < 0 || start as usize + len > rx.len() {
-                    self.need = (start.max(0) as usize) + len;
+                if h.body + len > rx.len() {
+                    self.need = h.body + len;
                     self.cut_short = true;
                     return None;
                 }
-                let step = -std::f64::consts::TAU * f64::from(s.carrier_hz) / decarq_core::FS;
-                let part: Vec<C32> = rx[start as usize..start as usize + len]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let ph = step * i as f64;
-                        v * C32::new(ph.cos() as f32, ph.sin() as f32)
-                    })
-                    .collect();
+                let part = hop::derotate(rx, h.body, len, h.offset_hz);
+                self.fade_hz = m.fade_hz(&part, nbits);
                 (m.demodulate(&part, nbits), None, m.points(&part, nbits, 3000))
             }
             None => {
