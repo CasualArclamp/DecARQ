@@ -980,6 +980,6 @@ the waterfall moves 1 pixel in 175 of 179 frames, and 60.04 rows a second go to 
 
 ## Applications
 
-The modem has a TCP interface for applications, and `decarq-chat` is the first one: a console chat program with file transfer.
+The modem has a TCP interface for applications, and `decarq-chat` is the first one: a chat window with file transfer (`decarq-chat-cli` for a console).
 See [HOST-API.md](HOST-API.md). The KISS port is not done.
 

@@ -38,9 +38,21 @@ The modem answers a line that it does not know with `ERROR text`.
 
 ## decarq-chat
 
-`decarq-chat` is a console program on this interface. Start `decarq-gui` first.
+`decarq-chat` is a chat window on this interface. Start `decarq-gui` first.
 
     decarq-chat [--host H] [--port P] [--dir D]
+
+- Type the callsign of the other station and click **Connect**.
+- Type a line and push Enter to send it.
+- Click **Send File**, or drop a file on the window.
+- **Setup** has the address and the port of the modem, and the folder for received files (default `Downloads\DecARQ`).
+- The settings are in `%APPDATA%\DecARQ\chat.txt`.
+
+For a run with nobody at the keyboard: `--connect CALL`, `--say TEXT` and `--file PATH`, done in this sequence.
+
+## decarq-chat-cli
+
+`decarq-chat-cli` is the same program for a console and for scripts. It takes the same three flags; its default folder is `received`.
 
 | Input | Function |
 |---|---|
@@ -51,7 +63,7 @@ The modem answers a line that it does not know with `ERROR text`.
 | `/wait SECONDS`, `/wait sent` | Wait, for a script on standard input |
 | `/quit` | Leave the program |
 
-Received files go to the folder `received`, or to the folder of `--dir`.
+## The chat protocol
 
 A line of text is UTF-8 with a line feed. A file is a header line and then its bytes:
 
@@ -60,5 +72,5 @@ A line of text is UTF-8 with a line feed. A file is a header line and then its b
 The name has `%XX` for each byte that is not a letter, a digit, `.`, `_` or `-`. The size is decimal. The CRC-32 (IEEE 802.3) is 8 hexadecimal digits.
 The text box of `decarq-gui` sends plain lines, so the two can talk to each other.
 
-Measured through two VB-Audio cables (two modems, two chat programs, no PTT):
+Measured through two VB-Audio cables (two modems, two chat windows and one console program, no PTT):
 text in the two directions, and a 20 000 byte file in 15 s with the correct checksum.

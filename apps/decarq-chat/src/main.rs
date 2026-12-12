@@ -1,346 +1,447 @@
-//! `decarq-chat`: chat and file transfer through a DecARQ modem.
+//! `decarq-chat`: a chat window with file transfer, on the TCP interface of
+//! the DecARQ modem (`decarq-gui`, see `docs/HOST-API.md`).
 //!
-//! The program connects to the TCP interface of `decarq-gui` (see
-//! `docs/HOST-API.md`). A line of text goes to the other station. A file goes
-//! as a header line and then its bytes:
-//!
-//!   0x01 "FILE" name-in-percent-code size crc32-hex "\n" bytes
-//!
-//! Flags: --host H (127.0.0.1), --port P (8515; the data port is P + 1),
-//! --dir D (where received files go; default `received`).
-//!
-//! Commands: /connect CALL, /disconnect, /send PATH, /wait SECONDS,
-//! /wait sent, /help, /quit. `/wait` is for a script on standard input.
+//! Flags: --host H, --port P, --dir D. For a run with nobody at the keyboard:
+//! --connect CALL, --say TEXT, --file PATH (done in this sequence).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use decarq_chat::{Client, Event};
+use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextEdit, Ui, vec2};
+use std::path::PathBuf;
 
-const HELP: &str = "\
-  text              send a line to the other station
-  /connect CALL     call a station
-  /disconnect       end the link
-  /send PATH        send a file
-  /wait SECONDS     wait (for scripts)
-  /wait sent        wait until the other station has all data
-  /quit             leave the program";
+const GOOD: Color32 = Color32::from_rgb(110, 220, 110);
+const WARN: Color32 = Color32::from_rgb(240, 200, 80);
+const BAD: Color32 = Color32::from_rgb(230, 110, 110);
+const DIM: Color32 = Color32::from_gray(140);
 
-/// CRC-32 (IEEE 802.3), bit by bit.
-fn crc32(crc: u32, bytes: &[u8]) -> u32 {
-    let mut c = !crc;
-    for &b in bytes {
-        c ^= u32::from(b);
-        for _ in 0..8 {
-            c = (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1));
-        }
-    }
-    !c
+#[derive(Clone, PartialEq)]
+struct Settings {
+    host: String,
+    port: u16,
+    dir: String,
+    to: String,
 }
 
-/// A file name with only safe characters; all others as %XX.
-fn encode(name: &str) -> String {
-    name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"._-".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+fn settings_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("DecARQ").join("chat.txt"))
 }
 
-fn decode(text: &str) -> String {
-    let b = text.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        let hex = (b[i] == b'%').then(|| text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
-        match hex {
-            Some(v) => {
-                out.push(v);
-                i += 3;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-/// A path in `dir` for a received file: the name with no folders, and a
-/// number added if a file of that name is there.
-fn target(dir: &Path, name: &str) -> PathBuf {
-    let name = Path::new(name).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty() && *n != "..").unwrap_or("file").to_string();
-    let mut path = dir.join(&name);
-    let mut n = 1;
-    while path.exists() {
-        n += 1;
-        let p = Path::new(&name);
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-        path = dir.join(match p.extension().and_then(|e| e.to_str()) {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        });
-    }
-    path
-}
-
-#[derive(Default)]
-struct Shared {
-    /// Bytes that the other station did not confirm: from BUFFER lines.
-    /// `usize::MAX` after a write, until the modem reports.
-    buffer: AtomicUsize,
-    connected: AtomicBool,
-    peer: Mutex<String>,
-    call: Mutex<String>,
-    closed: AtomicBool,
-}
-
-/// What comes in on the data port: lines of text, and files.
-struct Incoming {
-    dir: PathBuf,
-    line: Vec<u8>,
-    file: Option<FileIn>,
-}
-
-struct FileIn {
-    name: String,
-    path: PathBuf,
-    out: std::fs::File,
-    size: u64,
-    got: u64,
-    crc: u32,
-    want_crc: u32,
-    start: Instant,
-    shown: u64,
-}
-
-impl Incoming {
-    fn feed(&mut self, mut bytes: &[u8], peer: &str) {
-        while !bytes.is_empty() {
-            if let Some(f) = &mut self.file {
-                let n = ((f.size - f.got).min(bytes.len() as u64)) as usize;
-                let _ = f.out.write_all(&bytes[..n]);
-                f.crc = crc32(f.crc, &bytes[..n]);
-                f.got += n as u64;
-                bytes = &bytes[n..];
-                let tenth = f.got * 10 / f.size.max(1);
-                if tenth > f.shown && f.got < f.size {
-                    f.shown = tenth;
-                    println!("  {}: {} %", f.name, tenth * 10);
-                }
-                if f.got == f.size {
-                    let f = self.file.take().unwrap();
-                    let s = f.start.elapsed().as_secs_f64().max(0.001);
-                    if f.crc == f.want_crc {
-                        println!("* file received: {} ({} bytes, {:.0} s, {:.0} bit/s)", f.path.display(), f.size, s, f.size as f64 * 8.0 / s);
-                    } else {
-                        println!("* file {} has a wrong checksum: it is kept as {}", f.name, f.path.display());
-                    }
-                }
-                continue;
-            }
-            let Some(end) = bytes.iter().position(|&b| b == b'\n') else {
-                self.line.extend_from_slice(bytes);
-                return;
-            };
-            self.line.extend_from_slice(&bytes[..end]);
-            bytes = &bytes[end + 1..];
-            let line = std::mem::take(&mut self.line);
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end_matches('\r');
-            match text.strip_prefix("\u{1}FILE ") {
-                Some(header) => self.open(header),
-                None => println!("{peer}> {text}"),
-            }
-        }
-    }
-
-    fn open(&mut self, header: &str) {
-        let w: Vec<&str> = header.split(' ').collect();
-        let parsed = (w.len() == 3).then(|| Some((decode(w[0]), w[1].parse::<u64>().ok()?, u32::from_str_radix(w[2], 16).ok()?))).flatten();
-        let Some((name, size, want_crc)) = parsed else {
-            println!("* a file header that this program cannot read: {header}");
-            return;
-        };
-        let _ = std::fs::create_dir_all(&self.dir);
-        let path = target(&self.dir, &name);
-        match std::fs::File::create(&path) {
-            Ok(out) => {
-                println!("* file comes in: {name}, {size} bytes");
-                self.file = Some(FileIn { name, path, out, size, got: 0, crc: 0, want_crc, start: Instant::now(), shown: 0 });
-                if size == 0 {
-                    self.feed(&[], "");
-                    let f = self.file.take().unwrap();
-                    println!("* file received: {} (0 bytes)", f.path.display());
-                }
-            }
-            Err(why) => println!("* cannot write {}: {why}", path.display()),
-        }
-    }
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("decarq-chat [--host H] [--port P] [--dir D]\n{HELP}");
-        return;
-    }
-    let host = value("--host").unwrap_or_else(|| "127.0.0.1".to_string());
-    let port: u16 = value("--port").and_then(|v| v.parse().ok()).unwrap_or(8515);
-    let dir = PathBuf::from(value("--dir").unwrap_or_else(|| "received".to_string()));
-
-    let open = |p: u16| TcpStream::connect((host.as_str(), p)).map_err(|e| format!("no modem on {host}:{p} ({e}). Start decarq-gui first."));
-    let (mut control, mut data) = match (open(port), open(port + 1)) {
-        (Ok(c), Ok(d)) => (c, d),
-        (Err(why), _) | (_, Err(why)) => {
-            eprintln!("{why}");
-            std::process::exit(1);
-        }
-    };
-    let _ = data.set_nodelay(true);
-    let shared = Arc::new(Shared::default());
-
-    // Events of the modem.
-    {
-        let (shared, stream) = (shared.clone(), control.try_clone().expect("socket"));
-        std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                let mut w = line.split_whitespace();
-                match (w.next(), w.next(), w.next()) {
-                    (Some("MYCALL"), Some(call), _) => {
-                        *shared.call.lock().unwrap() = call.to_string();
-                        println!("* modem of {call}. /help shows the commands.");
-                    }
-                    (Some("BUFFER"), Some(n), _) => shared.buffer.store(n.parse().unwrap_or(0), Ordering::SeqCst),
-                    (Some("STATE"), Some(state), peer) => {
-                        // A link that closes is still a link.
-                        let was = shared.connected.swap(state == "CONNECTED" || state == "CLOSING", Ordering::SeqCst);
-                        if let Some(p) = peer {
-                            *shared.peer.lock().unwrap() = p.to_string();
-                        }
-                        let peer = shared.peer.lock().unwrap().clone();
-                        match state {
-                            "CONNECTED" if !was => println!("* connected to {peer}"),
-                            "CALLING" => println!("* calls {peer}"),
-                            "IDLE" if was => println!("* disconnected from {peer}"),
-                            "IDLE" => println!("* not connected"),
-                            _ => {}
-                        }
-                    }
-                    (Some("ERROR"), _, _) => println!("* modem: {line}"),
+impl Settings {
+    fn load() -> Settings {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        let mut s = Settings { host: "127.0.0.1".into(), port: 8515, dir: home.join("Downloads").join("DecARQ").display().to_string(), to: String::new() };
+        if let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+                match k {
+                    "host" => s.host = v.to_string(),
+                    "port" => s.port = v.parse().unwrap_or(s.port),
+                    "dir" => s.dir = v.to_string(),
+                    "to" => s.to = v.to_string(),
                     _ => {}
                 }
             }
-            shared.closed.store(true, Ordering::SeqCst);
-            println!("* the modem closed the connection");
-        });
-    }
-    // Data from the other station.
-    {
-        let (shared, mut stream) = (shared.clone(), data.try_clone().expect("socket"));
-        let mut incoming = Incoming { dir, line: Vec::new(), file: None };
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stream.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let peer = shared.peer.lock().unwrap().clone();
-                incoming.feed(&buf[..n], &peer);
-            }
-        });
+        }
+        s
     }
 
-    let mut write = |bytes: &[u8]| {
-        shared.buffer.store(usize::MAX, Ordering::SeqCst);
-        if data.write_all(bytes).is_err() {
-            println!("* the modem closed the connection");
-        }
-    };
-    let warn = |shared: &Shared| {
-        if !shared.connected.load(Ordering::SeqCst) {
-            println!("* not connected: the modem keeps this until a link is up");
-        }
-    };
-    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-        if shared.closed.load(Ordering::SeqCst) {
-            break;
-        }
-        let line = line.trim_end_matches(['\r', '\n']);
-        let (cmd, rest) = line.split_once(' ').map_or((line, ""), |(a, b)| (a, b.trim()));
-        match cmd {
-            "" => {}
-            "/quit" | "/exit" => break,
-            "/help" => println!("{HELP}"),
-            "/connect" if !rest.is_empty() => {
-                let _ = control.write_all(format!("CONNECT {rest}\n").as_bytes());
-            }
-            "/disconnect" => {
-                let _ = control.write_all(b"DISCONNECT\n");
-            }
-            "/wait" if rest == "sent" => {
-                // The modem reports a buffer after each write; then it must be empty.
-                while shared.buffer.load(Ordering::SeqCst) != 0 && !shared.closed.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            "/wait" => std::thread::sleep(Duration::from_secs_f64(rest.parse().unwrap_or(1.0))),
-            "/send" if !rest.is_empty() => {
-                let path = Path::new(rest.trim_matches('"'));
-                match std::fs::read(path) {
-                    Ok(bytes) => {
-                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                        warn(&shared);
-                        write(format!("\u{1}FILE {} {} {:08x}\n", encode(name), bytes.len(), crc32(0, &bytes)).as_bytes());
-                        write(&bytes);
-                        println!("* file goes out: {name}, {} bytes. /wait sent waits for the end.", bytes.len());
-                    }
-                    Err(why) => println!("* cannot read {}: {why}", path.display()),
-                }
-            }
-            c if c.starts_with('/') => println!("* not a command: {line}\n{HELP}"),
-            _ => {
-                warn(&shared);
-                write(format!("{line}\n").as_bytes());
-                println!("{}> {line}", shared.call.lock().unwrap());
-            }
-        }
+    fn save(&self) {
+        let Some(p) = settings_path() else { return };
+        let _ = p.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(p, format!("host={}\nport={}\ndir={}\nto={}\n", self.host, self.port, self.dir, self.to));
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Who a line of the window is from.
+#[derive(Clone, Copy, PartialEq)]
+enum Who {
+    Me,
+    Them,
+    Note,
+}
 
-    #[test]
-    fn the_checksum_is_crc32() {
-        assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(crc32(0, b"1234"), b"56789"), 0xCBF4_3926);
-    }
+struct Transfer {
+    name: String,
+    size: u64,
+    done: u64,
+    out: bool,
+}
 
-    #[test]
-    fn a_name_goes_through_the_header() {
-        let name = "my file (1) ü.txt";
-        assert!(!encode(name).contains(' '));
-        assert_eq!(decode(&encode(name)), name);
-    }
+struct App {
+    settings: Settings,
+    draft: Settings,
+    setup_open: bool,
+    help_open: bool,
+    client: Client,
+    ctx: egui::Context,
+    tcp: bool,
+    call: String,
+    peer: String,
+    state: String,
+    buffer: usize,
+    lines: Vec<(Who, String)>,
+    /// The station of the last line, for the `>CALL` and `<CALL` headers.
+    last: Option<Who>,
+    entry: String,
+    transfer: Option<Transfer>,
+    /// The steps of a run with nobody at the keyboard.
+    script: Vec<(&'static str, String)>,
+}
 
-    /// Text, a file in pieces, then text: the stream comes apart correctly,
-    /// and a name with folders stays in the folder for received files.
-    #[test]
-    fn a_stream_with_text_and_a_file_comes_apart() {
-        let dir = std::env::temp_dir().join(format!("decarq-chat-test-{}", std::process::id()));
-        let body: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let mut stream = b"hello\n".to_vec();
-        stream.extend(format!("\u{1}FILE {} {} {:08x}\n", encode("../up/data.bin"), body.len(), crc32(0, &body)).bytes());
-        stream.extend(&body);
-        stream.extend(b"bye\n");
-        let mut incoming = Incoming { dir: dir.clone(), line: Vec::new(), file: None };
-        for piece in stream.chunks(333) {
-            incoming.feed(piece, "X");
+fn clock() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("{:02}:{:02}:{:02} UTC", s / 3600 % 24, s / 60 % 60, s % 60)
+}
+
+impl App {
+    fn new(ctx: egui::Context, settings: Settings, script: Vec<(&'static str, String)>) -> App {
+        let client = App::client(&ctx, &settings);
+        App {
+            draft: settings.clone(),
+            settings,
+            setup_open: false,
+            help_open: false,
+            client,
+            ctx,
+            tcp: false,
+            call: String::new(),
+            peer: String::new(),
+            state: "IDLE".into(),
+            buffer: 0,
+            lines: Vec::new(),
+            last: None,
+            entry: String::new(),
+            transfer: None,
+            script,
         }
-        assert!(incoming.file.is_none() && incoming.line.is_empty());
-        assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), body);
-        std::fs::remove_file(dir.join("data.bin")).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
     }
+
+    fn client(ctx: &egui::Context, s: &Settings) -> Client {
+        let ctx = ctx.clone();
+        Client::start(&s.host, s.port, PathBuf::from(&s.dir), move || ctx.request_repaint())
+    }
+
+    fn linked(&self) -> bool {
+        self.state == "CONNECTED" || self.state == "CLOSING"
+    }
+
+    fn note(&mut self, text: String) {
+        self.lines.push((Who::Note, text));
+        self.last = Some(Who::Note);
+    }
+
+    fn say(&mut self, who: Who, text: String) {
+        if self.last != Some(who) {
+            let call = if who == Who::Me { format!(">{}", self.call) } else { format!("<{}", self.peer) };
+            self.lines.push((who, call));
+            self.last = Some(who);
+        }
+        self.lines.push((who, text));
+    }
+
+    fn events(&mut self) {
+        loop {
+            let Ok(e) = self.client.events.lock().unwrap().try_recv() else { break };
+            match e {
+                Event::Tcp(up) => {
+                    self.tcp = up;
+                    if !up {
+                        self.state = "IDLE".into();
+                    }
+                }
+                Event::MyCall(call) => self.call = call,
+                Event::Buffer(n) => {
+                    self.buffer = n;
+                    if let Some(t) = self.transfer.as_mut().filter(|t| t.out) {
+                        t.done = t.size.saturating_sub(n as u64);
+                    }
+                    if n == 0 && self.transfer.as_ref().is_some_and(|t| t.out) {
+                        let t = self.transfer.take().unwrap();
+                        self.note(format!("file sent: {} ({} bytes)", t.name, t.size));
+                    }
+                }
+                Event::State { state, peer } => {
+                    let was = self.linked();
+                    self.peer = peer;
+                    self.state = state;
+                    match (was, self.linked()) {
+                        (false, true) => self.note(format!("******* {} <-> {} *******  {}", self.call, self.peer, clock())),
+                        (true, false) => self.note(format!("******* disconnected from {} *******  {}", self.peer, clock())),
+                        _ => {}
+                    }
+                }
+                Event::Text(text) => self.say(Who::Them, text),
+                Event::FileStart { name, size } => {
+                    self.note(format!("file comes in: {name} ({size} bytes)"));
+                    self.transfer = Some(Transfer { name, size, done: 0, out: false });
+                }
+                Event::FileProgress { got, .. } => {
+                    if let Some(t) = self.transfer.as_mut().filter(|t| !t.out) {
+                        t.done = got;
+                    }
+                }
+                Event::FileDone { name, path, size, seconds, ok } => {
+                    self.transfer = None;
+                    self.note(if ok {
+                        format!("file received: {} ({size} bytes, {seconds:.0} s, {:.0} bit/s)", path.display(), size as f64 * 8.0 / seconds.max(0.001))
+                    } else {
+                        format!("file {name} has a wrong checksum; it is kept as {}", path.display())
+                    });
+                }
+                Event::Note(text) => self.note(text),
+            }
+        }
+    }
+
+    fn connect(&mut self) {
+        let to = self.settings.to.trim().to_uppercase();
+        if to.is_empty() {
+            return;
+        }
+        if !self.client.command(&format!("CONNECT {to}")) {
+            self.note("no modem: start decarq-gui first".into());
+        }
+        self.settings.to = to;
+        self.settings.save();
+    }
+
+    fn send_line(&mut self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.client.send_text(&text);
+        self.say(Who::Me, text);
+    }
+
+    fn send_file(&mut self, path: &std::path::Path) {
+        match self.client.send_file(path) {
+            Ok((name, size)) => {
+                self.note(format!("file goes out: {name} ({size} bytes)"));
+                self.transfer = Some(Transfer { name, size: size as u64, done: 0, out: true });
+            }
+            Err(why) => self.note(why),
+        }
+    }
+
+    /// One step of the script when its condition holds.
+    fn run_script(&mut self) {
+        let Some((kind, arg)) = self.script.first().cloned() else { return };
+        let ready = match kind {
+            "connect" => self.tcp && !self.call.is_empty(),
+            _ => self.state == "CONNECTED" && self.transfer.is_none(),
+        };
+        if !ready {
+            return;
+        }
+        self.script.remove(0);
+        match kind {
+            "connect" => {
+                self.settings.to = arg;
+                self.connect();
+            }
+            "say" => self.send_line(arg),
+            _ => self.send_file(std::path::Path::new(&arg)),
+        }
+    }
+
+    fn menu(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Setup").clicked() {
+                self.draft = self.settings.clone();
+                self.setup_open = true;
+            }
+            ui.separator();
+            let busy = self.linked() || self.state == "CALLING";
+            ui.add_enabled(!busy, TextEdit::singleline(&mut self.settings.to).hint_text("Callsign").desired_width(90.0));
+            if ui.add_enabled(self.tcp && !busy, egui::Button::new("Connect")).clicked() {
+                self.connect();
+            }
+            if ui.add_enabled(self.tcp && busy, egui::Button::new("Disconnect")).clicked() {
+                self.client.command("DISCONNECT");
+            }
+            ui.separator();
+            if ui.add_enabled(self.tcp && self.transfer.is_none(), egui::Button::new("Send File")).clicked()
+                && let Some(path) = rfd::FileDialog::new().set_title("Send a file").pick_file()
+            {
+                self.send_file(&path);
+            }
+            if ui.button("Clear").clicked() {
+                self.lines.clear();
+                self.last = None;
+            }
+            if ui.button("Help").clicked() {
+                self.help_open = true;
+            }
+        });
+    }
+
+    fn status(&self, ui: &mut Ui) {
+        let lamp = |ui: &mut Ui, colour: Color32| {
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 1.0, colour);
+        };
+        ui.horizontal(|ui| {
+            let (colour, text) = match self.state.as_str() {
+                "CONNECTED" => (GOOD, format!("Connected to {}", self.peer)),
+                "CALLING" => (WARN, format!("Calls {}", self.peer)),
+                "CLOSING" => (WARN, format!("Disconnects from {}", self.peer)),
+                _ => (Color32::from_gray(70), "Disconnected".to_string()),
+            };
+            lamp(ui, colour);
+            ui.label(text);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                lamp(ui, if self.tcp { GOOD } else { BAD });
+                ui.label(if self.tcp { format!("TCP {}", self.settings.port) } else { "No modem".to_string() });
+                ui.separator();
+                ui.label(RichText::new(format!("{} bytes in the queue", self.buffer)).color(DIM));
+            });
+        });
+    }
+
+    fn windows(&mut self, ui: &mut Ui) {
+        let mut apply = false;
+        let mut open = self.setup_open;
+        egui::Window::new("Setup").open(&mut open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+            egui::Grid::new("setup").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Modem address");
+                ui.add(TextEdit::singleline(&mut self.draft.host).desired_width(140.0));
+                ui.end_row();
+                ui.label("Command port");
+                ui.add(egui::DragValue::new(&mut self.draft.port).range(1..=65534));
+                ui.end_row();
+                ui.label("Folder for received files");
+                ui.horizontal(|ui| {
+                    ui.add(TextEdit::singleline(&mut self.draft.dir).desired_width(300.0));
+                    if ui.button("Browse").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.draft.dir = dir.display().to_string();
+                    }
+                });
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            apply = ui.button("Apply").clicked();
+        });
+        self.setup_open = open && !apply;
+        if apply {
+            self.draft.to = self.settings.to.clone();
+            self.settings = self.draft.clone();
+            self.settings.save();
+            self.client = App::client(&self.ctx, &self.settings);
+            self.tcp = false;
+        }
+        egui::Window::new("Help").open(&mut self.help_open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+            ui.label("1. Start decarq-gui (the modem).");
+            ui.label("2. Type the callsign of the other station and click Connect.");
+            ui.label("3. Type a line and push Enter to send it.");
+            ui.label("4. Click Send File, or drop a file on the window.");
+            ui.label("Received files go to the folder in Setup.");
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.events();
+        self.run_script();
+        // The events wake the window. This is for a modem that goes away with no event.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        // A file that the user drops on the window goes out.
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for path in dropped {
+            if self.transfer.is_none() {
+                self.send_file(&path);
+            }
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.menu(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(3.0);
+            self.status(ui);
+            ui.add_space(3.0);
+        });
+        egui::Panel::bottom("entry").show(ui, |ui| {
+            ui.add_space(6.0);
+            if let Some(t) = &self.transfer {
+                let frac = t.done as f32 / t.size.max(1) as f32;
+                let text = format!("{} {}: {} of {} bytes", if t.out { "Sends" } else { "Receives" }, t.name, t.done, t.size);
+                ui.add(egui::ProgressBar::new(frac).text(text).fill(if t.out { WARN.gamma_multiply(0.45) } else { GOOD.gamma_multiply(0.45) }).corner_radius(1));
+                ui.add_space(4.0);
+            }
+            let edit = TextEdit::singleline(&mut self.entry).font(FontId::monospace(14.0)).text_color(WARN).hint_text("Type a line and push Enter").desired_width(f32::INFINITY);
+            let r = ui.add(edit);
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let text = std::mem::take(&mut self.entry);
+                self.send_line(text);
+                r.request_focus();
+            }
+            ui.add_space(6.0);
+        });
+        self.windows(ui);
+        egui::CentralPanel::default().show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(rect, 1.0, Color32::from_gray(12));
+            ui.painter().rect_stroke(rect, 1.0, Stroke::new(1.0, Color32::from_gray(60)), egui::StrokeKind::Inside);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    for (who, text) in &self.lines {
+                        let colour = match who {
+                            Who::Me => WARN,
+                            Who::Them => GOOD,
+                            Who::Note => DIM,
+                        };
+                        ui.label(RichText::new(text).font(FontId::monospace(14.0)).color(colour));
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let mut settings = Settings::load();
+    if let Some(v) = value("--host") {
+        settings.host = v;
+    }
+    if let Some(v) = value("--port").and_then(|v| v.parse().ok()) {
+        settings.port = v;
+    }
+    if let Some(v) = value("--dir") {
+        settings.dir = v;
+    }
+    let script: Vec<(&'static str, String)> =
+        [("connect", "--connect"), ("say", "--say"), ("file", "--file")].into_iter().filter_map(|(kind, flag)| value(flag).map(|v| (kind, v))).collect();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([620.0, 460.0]).with_min_inner_size([460.0, 300.0]).with_title("DecARQ Chat"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DecARQ Chat",
+        options,
+        Box::new(move |cc| {
+            // The look of the modem window: dark, one grey, almost square corners.
+            let mut visuals = egui::Visuals::dark();
+            let corner = egui::CornerRadius::same(1);
+            let w = &mut visuals.widgets;
+            for part in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                part.corner_radius = corner;
+            }
+            let ground = Color32::from_gray(27);
+            visuals.panel_fill = ground;
+            visuals.window_fill = ground;
+            visuals.extreme_bg_color = Color32::from_gray(12);
+            visuals.window_corner_radius = corner;
+            visuals.menu_corner_radius = corner;
+            cc.egui_ctx.set_visuals(visuals);
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), settings, script)))
+        }),
+    )?;
+    Ok(())
 }

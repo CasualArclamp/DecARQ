@@ -1,10 +1,20 @@
 [package]
 name = "decarq-chat"
-description = "DecARQ: a console chat program with file transfer, on the TCP interface of the modem"
+description = "DecARQ: a chat program with file transfer, on the TCP interface of the modem"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "decarq-chat"
+path = "src/main.rs"
+
+[[bin]]
+name = "decarq-chat-cli"
+path = "src/bin/cli.rs"
+
 [dependencies]
+eframe = { version = "0.36.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.17.2"

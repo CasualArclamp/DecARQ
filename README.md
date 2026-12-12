@@ -12,6 +12,6 @@ Read [docs/DESIGN.md](docs/DESIGN.md) for the decisions, the draft air
 interface and the plan.
 
 Read [docs/HOST-API.md](docs/HOST-API.md) for the TCP interface and the
-`decarq-chat` program.
+`decarq-chat` window.
 
 Licence: GPL-3.0-or-later.
