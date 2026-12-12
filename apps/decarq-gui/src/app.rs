@@ -240,7 +240,7 @@ impl App {
         p.rect_filled(rect, 6.0, PANEL);
         p.rect_stroke(rect, 6.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
         let r = self.view.report.as_ref();
-        let title = r.map_or("Constellation".to_string(), |r| format!("Constellation, level {}", level_name(r.level)));
+        let title = r.map_or("Symbols".to_string(), |r| format!("{} symbols, level {}", r.points.len(), level_name(r.level)));
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
         let side = (rect.width() - 24.0).min(rect.height() - 40.0);
         let sq = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 10.0 - side / 2.0), vec2(side, side));
@@ -253,7 +253,7 @@ impl App {
         for z in &r.points {
             let q = pos2(sq.center().x + z.re * scale, sq.center().y - z.im * scale);
             if sq.contains(q) {
-                p.circle_filled(q, 1.5, colour);
+                p.rect_filled(Rect::from_center_size(q, vec2(1.2, 1.2)), 0.0, colour.gamma_multiply(0.75));
             }
         }
     }
@@ -341,7 +341,10 @@ impl App {
         }
         for hz in [500, 1000, 1500, 2000, 2500] {
             let x = rect.left() + hz as f32 / 3000.0 * rect.width();
-            p.text(pos2(x, rect.top() + 2.0), Align2::CENTER_TOP, format!("{hz}"), FontId::monospace(11.0), DIM);
+            let text = p.layout_no_wrap(format!("{hz}"), FontId::monospace(11.0), TEXT);
+            let at = pos2(x - text.size().x / 2.0, rect.top() + 2.0);
+            p.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 2.0, Color32::from_black_alpha(190));
+            p.galley(at, text, TEXT);
         }
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
     }
@@ -353,7 +356,7 @@ impl App {
                 ui.vertical(|ui| {
                     egui::ScrollArea::vertical().id_salt("term").max_height(height - 30.0).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                         for (own, text) in &self.view.terminal {
-                            let shown: String = if text.len() > 90 { format!("{} ... ({} bytes)", &text[..60], text.len()) } else { text.clone() };
+                            let shown: String = if text.chars().count() > 56 { format!("{} ... ({} bytes)", text.chars().take(40).collect::<String>(), text.len()) } else { text.clone() };
                             ui.label(RichText::new(format!("{} {shown}", if *own { ">" } else { "<" })).monospace().color(if *own { WARN } else { GOOD }));
                         }
                     });

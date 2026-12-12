@@ -210,7 +210,7 @@ impl Qam {
 }
 
 /// Equalised points that the OFDM receiver keeps for a display.
-const POINTS: usize = 500;
+const POINTS: usize = 6000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -558,6 +558,8 @@ impl Wave {
 
     fn ofdm_rx(&self, rx: &[C32], nbits: usize, span_ms: f32, out: &mut Vec<f32>, points: &mut Vec<C32>) -> f32 {
         let symbols = ofdm_symbols(nbits.div_ceil(self.qam.bits()));
+        let stride = nbits.div_ceil(self.qam.bits()).div_ceil(POINTS).max(1);
+        let mut cell = 0usize;
         let pilots = ofdm_pilots();
         let ks = carriers(K_OFDM);
         let even: Vec<usize> = (0..K_OFDM).step_by(2).collect();
@@ -614,8 +616,9 @@ impl Wave {
                 // The pilots hold the clip products too.
                 let known = nv / g;
                 self.qam.llr(y[s][c] / h[c], known.max(left / g.max(gain * 0.05)), out);
-                // Some equalised points, for a display.
-                if points.len() < POINTS && (s + c) % 3 == 0 {
+                // Equalised data symbols from all of the burst, for a display.
+                cell += 1;
+                if cell % stride == 0 && points.len() < POINTS {
                     points.push(y[s][c] / h[c]);
                 }
             }

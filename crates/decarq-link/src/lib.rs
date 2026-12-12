@@ -477,7 +477,8 @@ pub struct DataReport {
     pub bit_errors: usize,
     /// Bursts of this sequence number that the receiver added together.
     pub bursts_added: u8,
-    /// Received points: equalised OFDM cells, or the soft bits of a DSSS burst.
+    /// Received symbols after the equaliser, at unit mean power: OFDM data
+    /// cells, or the despread symbols of a DSSS burst. Not raw samples.
     pub points: Vec<C32>,
     /// SNR from the OFDM pilots.
     pub pilot_snr_db: Option<f32>,
@@ -654,11 +655,11 @@ impl Receiver {
                 let llr = modem.demodulate(mf, s, nbits, modem.pilot_window(s))?;
                 // The soft bits as points: one axis for BPSK, two for QPSK.
                 let qpsk = matches!(l.wave, Wave::Dsss { qpsk: true, .. });
-                let scale = llr.iter().take(1000).map(|v| v.abs()).sum::<f32>() / llr.len().clamp(1, 1000) as f32;
+                let scale = llr.iter().map(|v| v.abs()).sum::<f32>() / llr.len().max(1) as f32;
                 let scale = if qpsk { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 } / scale.max(1e-9);
                 let points = llr
                     .chunks(if qpsk { 2 } else { 1 })
-                    .take(500)
+                    .take(6000)
                     .map(|c| C32::new(c[0], c.get(1).copied().unwrap_or(0.0)) * scale)
                     .collect();
                 (llr, None, points)
