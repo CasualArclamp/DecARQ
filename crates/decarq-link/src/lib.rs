@@ -1408,6 +1408,30 @@ mod tests {
         }
     }
 
+    /// The display of an ACK: despread symbols of the preamble periods and
+    /// of the pilot. On a clean channel each sits at +1 or -1. At -12 dB the
+    /// mean distance to the nearest of the two stays small.
+    #[test]
+    fn the_despread_ack_symbols_sit_at_plus_or_minus_one() {
+        let ack = Ack { expect: 1, level: 3, got_level: 2, turn: false };
+        for (key, snr, worst) in [("awgn", 40.0, 0.05), ("awgn", -12.0, 0.45), ("mm", 10.0, 0.35)] {
+            for fast in [false, true] {
+                let model = decarq_chan::model(key).unwrap();
+                let rx = pass(&ack.burst(Profile::P2400, fast), &model, snr, 20.0, 7);
+                let pre = ack_preamble(Profile::P2400, fast);
+                let (mf, s) = acquire(&pre, &rx).unwrap();
+                let mut points = decarq_phy::probe::period_points(&pre, &mf, &s);
+                assert_eq!(points.len(), pre.periods());
+                let pilot = decarq_phy::dsss::pilot_points(&pre, &mf, &s, ack.code(fast), ack_chips(fast), 64).unwrap();
+                assert_eq!(pilot.len(), ack_chips(fast) / 64);
+                points.extend(pilot);
+                let far = points.iter().map(|z| (C32::new(z.re.signum(), 0.0) - z).norm()).sum::<f32>() / points.len() as f32;
+                println!("{key} {snr} dB fast {fast}: {} points, mean distance {far:.3}", points.len());
+                assert!(far < worst, "{key} {snr} {fast}: {far}");
+            }
+        }
+    }
+
     #[test]
     fn a_burst_that_is_not_an_ack_gives_no_ack() {
         // The preamble is right, but the sequence is one of a data burst.

@@ -90,6 +90,16 @@ pub struct Tap {
 /// equaliser in the frequency domain then removes the echoes. With the
 /// strongest path only, a second path showed as four groups of points.
 pub fn chip_points(pre: &Preamble, mf: &[C32], s: &Sounding, max: usize) -> Vec<C32> {
+    equalised(pre, mf, s, max, false)
+}
+
+/// As [`chip_points`], despread: one symbol for each period of the
+/// preamble, at +1 or -1 (the signs of the tail) on a clean channel.
+pub fn period_points(pre: &Preamble, mf: &[C32], s: &Sounding) -> Vec<C32> {
+    equalised(pre, mf, s, usize::MAX, true)
+}
+
+fn equalised(pre: &Preamble, mf: &[C32], s: &Sounding, max: usize, despread: bool) -> Vec<C32> {
     let sps = pre.profile.sps();
     let chips = pre.chips();
     let n = pre.code_len();
@@ -143,7 +153,12 @@ pub fn chip_points(pre: &Preamble, mf: &[C32], s: &Sounding, max: usize) -> Vec<
         let eq = dft(&x, true);
         // Bin 0 is the mean of the chips, 1 / n of a sequence: put it back.
         let dc = sign * code.iter().sum::<f32>() / n as f32;
-        out.extend(eq.iter().enumerate().filter(|(j, _)| (base + j).is_multiple_of(stride)).map(|(_, v)| v + dc));
+        if despread {
+            // One symbol for the period: the chips times the sequence.
+            out.push(eq.iter().zip(&code).map(|(v, c)| (v + dc) * *c).sum::<C32>() / n as f32);
+        } else {
+            out.extend(eq.iter().enumerate().filter(|(j, _)| (base + j).is_multiple_of(stride)).map(|(_, v)| v + dc));
+        }
     }
     // The equaliser makes the signal smaller at a low SNR. The mean of |re| is
     // the amplitude of the BPSK chips: scale it to 1.

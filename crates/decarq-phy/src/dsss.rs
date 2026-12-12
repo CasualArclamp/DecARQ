@@ -197,6 +197,46 @@ pub fn scores(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: us
     scores_block(pre, mf, s, codes, chips, BLOCK)
 }
 
+/// The pilot of an ACK or a turn burst with sequence `code`, despread in
+/// blocks of `block` chips, for a display. Each finger's blocks are combined
+/// with the mean of its blocks nearby (the pilot is its own channel
+/// estimate). The pilot is at +1 on a clean channel.
+pub fn pilot_points(pre: &Preamble, mf: &[C32], s: &Sounding, code: u32, chips: usize, block: usize) -> Option<Vec<C32>> {
+    let sps = pre.profile.sps();
+    let first = s.origin as isize + (pre.chip_count() * sps) as isize;
+    let step = -TAU * f64::from(s.offset_hz) / FS;
+    let scr = scramble(code, chips);
+    let blocks = chips / block.max(1);
+    let mut out = vec![C32::ZERO; blocks];
+    for &d in &s.fingers(sps, 8) {
+        let base = first + d;
+        if base < 0 || base as usize + (chips - 1) * sps >= mf.len() {
+            return None;
+        }
+        let base = base as usize;
+        let sums: Vec<C32> = (0..blocks)
+            .map(|b| {
+                (b * block..(b + 1) * block)
+                    .map(|j| {
+                        let idx = base + j * sps;
+                        let ph = step * (idx as f64 - s.origin as f64);
+                        mf[idx] * C32::new(ph.cos() as f32, ph.sin() as f32) * pilot_sign(j) * scr[j].conj()
+                    })
+                    .sum()
+            })
+            .collect();
+        // Channel of each block: the mean of the 2 blocks each side, without
+        // the block itself, so its own noise does not pull it to +1.
+        for (b, v) in sums.iter().enumerate() {
+            let near: Vec<C32> = (b.saturating_sub(2)..(b + 3).min(blocks)).filter(|&k| k != b).map(|k| sums[k]).collect();
+            let h = near.iter().sum::<C32>() / near.len().max(1) as f32;
+            out[b] += v * h.conj();
+        }
+    }
+    let axis = out.iter().map(|v| v.re.abs()).sum::<f32>() / blocks.max(1) as f32;
+    Some(out.into_iter().map(|v| v / axis.max(1e-30)).collect())
+}
+
 /// As [`scores`], with `block` chips added in phase.
 pub fn scores_block(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, block: usize) -> Option<(Vec<(f32, u32)>, usize)> {
     let sps = pre.profile.sps();

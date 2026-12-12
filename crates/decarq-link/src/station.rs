@@ -25,6 +25,12 @@ use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
 /// Time for a radio to go from transmit to receive or back (DESIGN.md: the
 /// default before the stations measure it).
 pub const SWITCH_S: f64 = 0.15;
+/// Chips in one displayed symbol of an ACK or a turn burst: 64, about one
+/// period of the preamble (63 chips), so the two parts of the diagram have the
+/// same despread gain. The fast ACK (512 chips) gives 8 symbols, the long one
+/// (2048 chips) 32. For the display only.
+const ACK_BLOCK: usize = 64;
+
 /// Allowance for the delay of the path and of the filters, s.
 const AIR_S: f64 = 0.2;
 /// The longest data burst, s (a test checks it). An MFSK level with the 8 ms
@@ -188,9 +194,7 @@ impl Control {
     /// The frame, and its despread symbols (BPSK) for a display.
     fn read(profile: Profile, code: u32, mf: &[C32], s: &Sounding) -> Option<(Control, Vec<C32>)> {
         let modem = Control::modem(profile, code);
-        let llr = modem.demodulate(mf, s, 2 * CTRL_BITS, modem.pilot_window(s))?;
-        let scale = llr.len() as f32 / llr.iter().map(|v| v.abs()).sum::<f32>().max(1e-9);
-        let points = llr.iter().map(|v| C32::new(v * scale, 0.0)).collect();
+        let (llr, points) = modem.demodulate_points(mf, s, 2 * CTRL_BITS, modem.pilot_window(s), 2 * CTRL_BITS)?;
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
         order.iter().zip(&llr).for_each(|(&i, &v)| plain[i] = v);
@@ -648,7 +652,10 @@ impl Station {
             }
             self.control_points.clear();
             if let Some(event) = self.read(rx, short, &pre, &mf, &s) {
-                let mut points = decarq_phy::probe::chip_points(&pre, &mf, &s, 3000);
+                // Despread symbols: one for each period of the preamble, then
+                // those of the burst (Rory: "change the symbol diagram on DSS
+                // to despead symbols"). Before, the preamble gave 3000 chips.
+                let mut points = decarq_phy::probe::period_points(&pre, &mf, &s);
                 points.append(&mut self.control_points);
                 self.heard = Some(Heard {
                     points,
@@ -741,6 +748,7 @@ impl Station {
         if !tones.is_empty()
             && let Some(code) = crate::ack_code(pre, mf, s, &tones, short, self.tx.flutter() || self.rx.flutter())
         {
+            self.control_points = decarq_phy::dsss::pilot_points(pre, mf, s, code, crate::ack_chips(short), ACK_BLOCK).unwrap_or_default();
             return Some(if code >= TURN_CODE { Event::Turn((code & 31) as u8) } else { Event::Ack(Ack::from_code(code)) });
         }
         // Control frames have the long preamble.

@@ -1429,3 +1429,22 @@ that the radio sends by itself (destination not `E0`).
 - `cat.rs` tests run both protocols against fake radios, also with the CI-V echo and a Transceive frame in the way.
 - `decarq-gui-test` and `decarq-gui` take `DECARQ_FAKE_RADIO=1`: the CAT port is then a fake radio, for a check of the window with no radio. With it, the top bar showed "FT-710 7.047.500 Set DATA-U" and "IC-7300 7.047.500 Set USB DATA".
 - A test with a real FT-710 or IC-7300 is not done. Radio tests are for the operator.
+
+### Despread symbols in the DSSS diagram
+
+Rory: "can you change the symbol diagram on DSS to despead symbols". The data
+bursts of the DSSS levels already showed despread symbols after the path
+combiner. The ACK, turn and control bursts did not: the diagram showed up to
+3000 equalised chips of the preamble. Now it shows:
+
+- one despread symbol for each period of the preamble (63 chips): 32 for the long preamble, 12 for the short one;
+- the pilot of an ACK or a turn burst, despread in blocks of 64 chips: 32 for the long ACK, 8 for the fast one;
+- the despread symbols of a control frame, complex (before: the soft bits on the real axis only).
+
+The test `the_despread_ack_symbols_sit_at_plus_or_minus_one` gives the mean
+distance of these symbols from +1 or -1 (measured): 0.001 at 40 dB, 0.30 at
+-12 dB (awgn), 0.25 on the mm channel at 10 dB.
+
+The low DSSS levels show a cloud of data symbols at a low SNR. This is
+correct: SF 2 at -6 dB gives about -2 dB per symbol, and the rate 1/4 code
+works below 0 dB per symbol.
