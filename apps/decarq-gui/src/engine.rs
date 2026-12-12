@@ -47,13 +47,11 @@ pub enum Cmd {
     Snr(f32),
     Speed(f32),
     /// CAT: set the dial frequency of the radio, Hz.
-    #[expect(dead_code, reason = "the radio controls come with the layout that Rory picks")]
     Tune(u64),
 }
 
 /// The radio on CAT, for the window.
 #[derive(Clone, Debug)]
-#[expect(dead_code, reason = "the radio controls come with the layout that Rory picks")]
 pub struct RadioView {
     pub name: &'static str,
     /// Dial frequency, Hz; `None` before the first answer.

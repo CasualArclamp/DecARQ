@@ -63,6 +63,29 @@ pub struct App {
     speakers: Option<Result<(cpal::Stream, String), String>>,
     /// The test window: Setup can select the simulated link.
     test: bool,
+    /// The frequency box of the radio, and the serial ports for Setup.
+    freq_entry: String,
+    ports: Vec<String>,
+}
+
+/// Dial frequency as the radio shows it: "14.105.000" (MHz.kHz.Hz).
+fn show_hz(hz: u64) -> String {
+    format!("{}.{:03}.{:03}", hz / 1_000_000, hz / 1000 % 1000, hz % 1000)
+}
+
+/// A typed frequency: "14.105.000" or "14105000" is Hz, "14.105" is MHz,
+/// "14105" is kHz, "14" is MHz.
+fn parse_hz(text: &str) -> Option<u64> {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    match t.matches('.').count() {
+        0 => {
+            let v: u64 = t.parse().ok()?;
+            Some(if v < 100 { v * 1_000_000 } else if v < 100_000 { v * 1000 } else { v })
+        }
+        1 => Some((t.parse::<f64>().ok()? * 1e6).round() as u64),
+        2 => t.replace('.', "").parse().ok(),
+        _ => None,
+    }
 }
 
 fn level_name(i: usize) -> String {
@@ -174,6 +197,8 @@ impl App {
             monitor,
             speakers: None,
             test,
+            freq_entry: String::new(),
+            ports: Vec::new(),
         }
     }
 
@@ -227,7 +252,32 @@ impl App {
             if ui.button("Setup").clicked() {
                 self.draft = self.settings.clone();
                 self.devices = crate::audio::devices();
+                self.ports = serialport::available_ports().map(|p| p.into_iter().map(|p| p.port_name).collect()).unwrap_or_default();
                 self.setup_open = true;
+            }
+            if let Some(r) = self.view.radio.clone() {
+                // Layout 1 (Rory's choice): radio name, frequency box, Set
+                // and the mode in the top bar.
+                ui.separator();
+                ui.label(RichText::new(r.name).color(TEXT));
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.freq_entry).font(egui::TextStyle::Monospace).desired_width(92.0).hint_text("MHz"));
+                if !edit.has_focus() && !edit.lost_focus() {
+                    self.freq_entry = r.hz.map(show_hz).unwrap_or_default();
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Set").on_hover_text("Tune the radio; it changes while the station does not send").clicked() || enter)
+                    && let Some(hz) = parse_hz(&self.freq_entry)
+                {
+                    self.send(Cmd::Tune(hz));
+                }
+                if !r.mode.is_empty() {
+                    egui::Frame::new().stroke(Stroke::new(1.0, BLUE)).inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| {
+                        ui.label(RichText::new(r.mode).color(BLUE));
+                    });
+                }
+                if let Some(why) = &r.error {
+                    ui.label(RichText::new(why).color(BAD));
+                }
             }
             if self.view.real {
                 ui.label(RichText::new(&self.view.channel).color(DIM));
@@ -889,22 +939,52 @@ impl App {
                 ui.label("Drive");
                 ui.add(egui::Slider::new(&mut d.drive, 0.0..=1.0));
                 ui.end_row();
-                ui.label("PTT");
-                egui::ComboBox::from_id_salt("ptt").selected_text(match d.ptt.as_str() {
-                    "rigctld" => "Hamlib rigctld",
-                    "rts" => "Serial RTS",
-                    "dtr" => "Serial DTR",
-                    _ => "None (VOX)",
-                })
-                .show_ui(ui, |ui| {
-                    for (key, name) in [("none", "None (VOX)"), ("rigctld", "Hamlib rigctld"), ("rts", "Serial RTS"), ("dtr", "Serial DTR")] {
+                ui.label("Radio control");
+                const KINDS: [(&str, &str); 6] = [
+                    ("none", "None (VOX)"),
+                    ("rigctld", "Hamlib rigctld"),
+                    ("rts", "Serial RTS"),
+                    ("dtr", "Serial DTR"),
+                    ("ft710", "Yaesu FT-710 (CAT)"),
+                    ("ic7300", "Icom IC-7300 (CI-V, address 94h)"),
+                ];
+                let shown = KINDS.iter().find(|k| k.0 == d.ptt).map_or("None (VOX)", |k| k.1);
+                egui::ComboBox::from_id_salt("ptt").width(240.0).selected_text(shown).show_ui(ui, |ui| {
+                    for (key, name) in KINDS {
                         ui.selectable_value(&mut d.ptt, key.to_string(), name);
                     }
                 });
                 ui.end_row();
                 if d.ptt != "none" {
                     ui.label(if d.ptt == "rigctld" { "rigctld address" } else { "Serial port" });
-                    ui.add(egui::TextEdit::singleline(&mut d.ptt_target).hint_text(if d.ptt == "rigctld" { "127.0.0.1:4532" } else { "COM3" }).desired_width(160.0));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut d.ptt_target).hint_text(if d.ptt == "rigctld" { "127.0.0.1:4532" } else { "COM3" }).desired_width(120.0));
+                        if d.ptt != "rigctld" {
+                            for p in &self.ports {
+                                if ui.small_button(p).clicked() {
+                                    d.ptt_target.clone_from(p);
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+                let rig = match d.ptt.as_str() {
+                    "ft710" => Some(crate::cat::Rig::Ft710),
+                    "ic7300" => Some(crate::cat::Rig::Ic7300),
+                    _ => None,
+                };
+                if let Some(rig) = rig {
+                    ui.label("Baud");
+                    let name = |b: u32| if b == 0 { format!("Radio default ({})", rig.baud()) } else { b.to_string() };
+                    egui::ComboBox::from_id_salt("baud").selected_text(name(d.cat_baud)).show_ui(ui, |ui| {
+                        for b in [0, 4800, 9600, 19200, 38400, 57600, 115200] {
+                            ui.selectable_value(&mut d.cat_baud, b, name(b));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("At start");
+                    ui.checkbox(&mut d.data_mode, format!("Set data mode ({})", rig.data_mode()));
                     ui.end_row();
                 }
                 ui.label("TX delay");
@@ -1022,5 +1102,23 @@ impl eframe::App for App {
             ui.add_space(6.0);
             self.terminal(ui, term_h - 4.0);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_frequencies() {
+        assert_eq!(parse_hz("14.105.000"), Some(14_105_000));
+        assert_eq!(parse_hz("14.105"), Some(14_105_000));
+        assert_eq!(parse_hz("7.0475"), Some(7_047_500));
+        assert_eq!(parse_hz("14105"), Some(14_105_000));
+        assert_eq!(parse_hz("14"), Some(14_000_000));
+        assert_eq!(parse_hz("3585000"), Some(3_585_000));
+        assert_eq!(parse_hz("abc"), None);
+        assert_eq!(show_hz(14_105_000), "14.105.000");
+        assert_eq!(show_hz(3_585_500), "3.585.500");
     }
 }

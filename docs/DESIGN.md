@@ -1386,3 +1386,46 @@ burst, no gap in the monitor audio and no energy above 5 kHz (the signal ends
 at about 2.9 kHz). The test `a_stall_in_the_audio_makes_no_click` feeds a tone
 with stops of 20 to 300 ms. The largest step between two output samples stays
 at the step of the tone itself.
+
+## CAT control (FT-710 and IC-7300)
+
+Rory: "can you add cat control for ft-710 and ic-7300". His answers: PTT plus
+frequency and mode, on the USB cable with the default settings of each radio.
+He picked layout 1 of five mockups: the radio in the top bar.
+
+### What the station does
+
+- PTT by CAT. The station keys the radio with a CAT command, not with VOX or a serial line.
+- At the start it puts the radio in its data mode, if "Set data mode" is on. The radio then takes the audio from the USB sound card.
+- Each second, while the station does not send, it reads the dial frequency. The top bar shows it.
+- Type a frequency in the top bar, then push Set or Enter. The radio changes frequency at the next time the station does not send.
+- The station opens the port with RTS and DTR down. A radio menu can make these lines key the radio.
+- If the radio does not answer at the start, the station does not start, and the log gives the cause.
+
+### Commands
+
+| | FT-710 | IC-7300 |
+|---|---|---|
+| Port | Enhanced COM port of the USB cable | USB COM port |
+| Default baud | 38400 | 115200 |
+| Frame | ASCII, ends in `;` | CI-V `FE FE 94 E0 cmd data FD` |
+| PTT on / off | `TX1;` / `TX0;` | `1C 00 01` / `1C 00 00` |
+| Read frequency | `FA;` gives `FA` + 9 digits | `03` gives 5 BCD bytes, low byte first |
+| Set frequency | `FA014105000;` | `05` + 5 BCD bytes |
+| Data mode | `MD0C;` (DATA-U) | `06 01 01` (USB), then `1A 06 01 01` (data on) |
+| Fault reply | `?;` | `FA` (NG) |
+
+The IC-7300 code skips the echo of its own frames and the Transceive frames
+that the radio sends by itself (destination not `E0`).
+
+### Radio menus
+
+- FT-710: set DATA MOD SOURCE (DATA mode) to USB.
+- IC-7300: set DATA MOD to USB. The CI-V address must be 94h (the default).
+- Set the CAT or CI-V baud rate in the radio to the value in Setup. The radio default is the Setup default.
+
+### Checks
+
+- `cat.rs` tests run both protocols against fake radios, also with the CI-V echo and a Transceive frame in the way.
+- `decarq-gui-test` and `decarq-gui` take `DECARQ_FAKE_RADIO=1`: the CAT port is then a fake radio, for a check of the window with no radio. With it, the top bar showed "FT-710 7.047.500 Set DATA-U" and "IC-7300 7.047.500 Set USB DATA".
+- A test with a real FT-710 or IC-7300 is not done. Radio tests are for the operator.

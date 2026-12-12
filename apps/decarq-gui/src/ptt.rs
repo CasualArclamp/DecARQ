@@ -12,8 +12,12 @@ use std::time::Duration;
 
 use crate::cat::{Cat, Rig};
 
+/// A CAT port: the serial port, or a fake radio.
+pub trait Port: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> Port for T {}
+
 /// The CAT port of the radio.
-pub type CatPort = Cat<Box<dyn serialport::SerialPort>>;
+pub type CatPort = Cat<Box<dyn Port>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -30,6 +34,17 @@ impl Method {
     /// From the settings: `none`, `rigctld`, `rts`, `dtr`, `ft710` or
     /// `ic7300`, the address or the port name, and the CAT baud rate (0: the
     /// default of the radio).
+    /// For the log.
+    pub fn describe(&self) -> String {
+        match self {
+            Method::None => "none (VOX)".to_string(),
+            Method::Rigctld(a) => format!("rigctld at {a}"),
+            Method::Rts(p) => format!("RTS of {p}"),
+            Method::Dtr(p) => format!("DTR of {p}"),
+            Method::Cat(rig, p, baud) => format!("{} CAT on {p} at {baud} baud", rig.name()),
+        }
+    }
+
     pub fn from_parts(kind: &str, target: &str, baud: u32) -> Method {
         let cat = |rig: Rig| Method::Cat(rig, target.to_string(), if baud == 0 { rig.baud() } else { baud });
         match kind {
@@ -73,11 +88,17 @@ impl Ptt {
                 Line::Serial(p, matches!(method, Method::Rts(_)))
             }
             Method::Cat(rig, port, baud) => {
-                // A short read time limit: the CAT code waits by itself.
-                let mut p = serialport::new(port, *baud).timeout(Duration::from_millis(10)).open().map_err(|e| format!("{port}: {e}"))?;
-                // RTS and DTR down: a radio menu can make them key the radio.
-                p.write_request_to_send(false).map_err(|e| e.to_string())?;
-                p.write_data_terminal_ready(false).map_err(|e| e.to_string())?;
+                let p: Box<dyn Port> = if std::env::var_os("DECARQ_FAKE_RADIO").is_some() {
+                    // A check of the window with no radio (decarq-gui-test).
+                    Box::new(crate::cat::fake::Radio::new(*rig))
+                } else {
+                    // A short read time limit: the CAT code waits by itself.
+                    let mut p = serialport::new(port, *baud).timeout(Duration::from_millis(10)).open().map_err(|e| format!("{port}: {e}"))?;
+                    // RTS and DTR down: a radio menu can make them key the radio.
+                    p.write_request_to_send(false).map_err(|e| e.to_string())?;
+                    p.write_data_terminal_ready(false).map_err(|e| e.to_string())?;
+                    Box::new(p)
+                };
                 let mut cat = Cat::new(p, *rig);
                 // The radio must answer before the station uses it.
                 cat.freq().map_err(|e| format!("{} on {port} at {baud} baud: {e}", rig.name()))?;

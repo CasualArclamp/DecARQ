@@ -90,7 +90,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     };
     log(0.0, format!("in: {}", input.name));
     log(0.0, format!("out: {out_name}"));
-    log(0.0, format!("PTT: {method:?}, TX delay {} ms", cfg.tx_delay_ms));
+    log(0.0, format!("PTT: {}, TX delay {} ms", method.describe(), cfg.tx_delay_ms));
     let host = crate::host::get();
     match host.map(|h| &h.port) {
         Some(Ok(port)) => log(0.0, format!("TCP: commands on {port}, data on {}", port + 1)),

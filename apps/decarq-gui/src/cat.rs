@@ -257,10 +257,10 @@ fn hz_bcd(mut hz: u64) -> [u8; 5] {
     b
 }
 
-#[cfg(test)]
 pub mod fake {
-    //! Fake radios for the tests: they take the commands of the real ones
-    //! and answer as the manuals give. No radio is keyed.
+    //! Fake radios for the tests and for `decarq-gui-test` with
+    //! `DECARQ_FAKE_RADIO=1`: they take the commands of the real ones and
+    //! answer as the manuals give. No radio is keyed.
     use super::*;
     use std::collections::VecDeque;
 
