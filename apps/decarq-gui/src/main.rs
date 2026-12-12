@@ -50,6 +50,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for part in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
                 part.corner_radius = corner;
             }
+            // One background for all of the window.
+            let ground = eframe::egui::Color32::from_gray(27);
+            visuals.panel_fill = ground;
+            visuals.window_fill = ground;
+            visuals.extreme_bg_color = eframe::egui::Color32::from_gray(18);
             visuals.window_corner_radius = corner;
             visuals.menu_corner_radius = corner;
             cc.egui_ctx.set_visuals(visuals);

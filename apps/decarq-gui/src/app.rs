@@ -10,17 +10,19 @@ use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
-const PANEL: Color32 = Color32::from_rgb(0x1f, 0x22, 0x28);
-const EDGE: Color32 = Color32::from_rgb(0x33, 0x37, 0x3f);
-const DIM: Color32 = Color32::from_rgb(0x8b, 0x91, 0x9c);
-const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdb, 0xe0);
+/// The one background of the window: the neutral dark grey of the egui dark
+/// theme. No panel has a blue tint.
+const PANEL: Color32 = Color32::from_gray(27);
+const EDGE: Color32 = Color32::from_gray(60);
+const DIM: Color32 = Color32::from_gray(140);
+const TEXT: Color32 = Color32::from_gray(220);
 // The status colours of DecSAT.
 const GOOD: Color32 = Color32::from_rgb(110, 220, 110);
 const WARN: Color32 = Color32::from_rgb(240, 200, 80);
 const BAD: Color32 = Color32::from_rgb(230, 110, 110);
 const BLUE: Color32 = Color32::from_rgb(140, 185, 255);
 /// The empty part of a bar.
-const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
+const TRACK: Color32 = Color32::from_gray(44);
 
 const CHANNELS: [&str; 8] = ["awgn", "mq", "mm", "md", "nvis", "hm", "hd", "flutter"];
 
