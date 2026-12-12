@@ -968,3 +968,13 @@ Measured on 64QAM with the 4 dB clip:
 
 Measured link throughput on AWGN with the filter is the same as before: 3411, 5421, 7135 and 7644 bit/s at 14, 20, 26 and 32 dB.
 
+## Display timing and symbols
+
+- **60 Hz:** the waterfall has 60 rows a second. Each row is the spectrum of the last 1024 samples (85 ms), and a new row starts each 200 samples.
+- The engine gives rows in groups. A pacer in the window lets them out evenly, and the window draws a frame for each refresh of the display.
+- The real engine looks at the sound card each 5 ms. The clock of the simulated link follows absolute time.
+- **Symbols of each burst:** the constellation shows the newest burst. A data burst shows its equalised data symbols. Each other burst (connect, accept, ACK, turn, disconnect) shows the equalised chips of its preamble (BPSK, strongest path only), and a control frame adds its despread symbols.
+
+Measured on a film of the window at 60 frames a second (simulated link, clock 1x, display at 240 Hz):
+the waterfall moves 1 pixel in 175 of 179 frames, and 60.04 rows a second go to the screen.
+

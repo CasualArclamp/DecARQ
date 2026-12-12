@@ -34,6 +34,14 @@ pub struct App {
     image: ColorImage,
     drawn_size: [usize; 2],
     drawn_rows: u64,
+    /// Rows from the engine that are not on the screen yet. The engine gives
+    /// them in groups; the pacer lets them out evenly, 60 a second.
+    pending: std::collections::VecDeque<[u8; BINS]>,
+    /// Rows on the screen, the newest last.
+    shown: std::collections::VecDeque<[u8; BINS]>,
+    shown_total: u64,
+    credit: f64,
+    last_frame: std::time::Instant,
     entry: String,
     snr: f32,
     speed: f32,
@@ -90,6 +98,11 @@ impl App {
             image: ColorImage::filled([8, 8], heat(0)),
             drawn_size: [0, 0],
             drawn_rows: 0,
+            pending: Default::default(),
+            shown: Default::default(),
+            shown_total: 0,
+            credit: 0.0,
+            last_frame: std::time::Instant::now(),
             entry: String::new(),
             snr,
             speed,
@@ -400,18 +413,28 @@ impl App {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 2.0, PANEL);
         p.rect_stroke(rect, 2.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
-        let r = self.view.report.as_ref();
-        let title = r.map_or("Symbols".to_string(), |r| format!("{} symbols, level {}", r.points.len(), level_name(r.level)));
+        // The newest burst: a data burst has its symbols in the report; each
+        // other burst has the chips of its preamble and its control symbols.
+        let other = self.view.heard.as_ref().filter(|h| h.what != "DATA" && !h.points.is_empty());
+        let r = self.view.report.as_ref().filter(|_| other.is_none());
+        let title = match (other, r) {
+            (Some(h), _) => format!("{} symbols, {}", h.points.len(), h.what),
+            (None, Some(r)) => format!("{} symbols, level {}", r.points.len(), level_name(r.level)),
+            _ => "Symbols".to_string(),
+        };
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
         let side = (rect.width() - 24.0).min(rect.height() - 40.0);
         let sq = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 10.0 - side / 2.0), vec2(side, side));
         p.line_segment([sq.center_top(), sq.center_bottom()], Stroke::new(1.0, EDGE));
         p.line_segment([sq.left_center(), sq.right_center()], Stroke::new(1.0, EDGE));
-        let Some(r) = r else { return };
         // Scale: the corner point of 256QAM is at 1.15 for unit mean power.
         let scale = side / 2.0 / 1.45;
-        let colour = if r.frames_ok == r.frames { GOOD } else { WARN };
-        for z in &r.points {
+        let (points, colour) = match (other, r) {
+            (Some(h), _) => (&h.points, GOOD),
+            (None, Some(r)) => (&r.points, if r.frames_ok == r.frames { GOOD } else { WARN }),
+            _ => return,
+        };
+        for z in points {
             let q = pos2(sq.center().x + z.re * scale, sq.center().y - z.im * scale);
             if sq.contains(q) {
                 p.rect_filled(Rect::from_center_size(q, vec2(1.2, 1.2)), 0.0, colour.gamma_multiply(0.75));
@@ -489,13 +512,13 @@ impl App {
             pos2((response.rect.right() * ppp).round() / ppp, (response.rect.bottom() * ppp).round() / ppp),
         );
         let size = [((rect.width() * ppp).round() as usize).max(8), ((rect.height() * ppp).round() as usize).max(8)];
-        if self.view.rows_total != self.drawn_rows || size != self.drawn_size {
-            self.drawn_rows = self.view.rows_total;
+        if self.shown_total != self.drawn_rows || size != self.drawn_size {
+            self.drawn_rows = self.shown_total;
             self.drawn_size = size;
             let [w, h] = size;
             let mut pixels = vec![heat(0); w * h];
             // One row of data for each pixel row, the newest at the top.
-            for (y, row) in self.view.rows.iter().rev().take(h).enumerate() {
+            for (y, row) in self.shown.iter().rev().take(h).enumerate() {
                 for x in 0..w {
                     // The strongest of the bins in this pixel; with fewer
                     // bins than pixels, between two bins.
@@ -610,6 +633,41 @@ impl App {
 }
 
 impl App {
+    /// Lets the waterfall rows out evenly. The nominal speed is 60 rows a
+    /// second; it follows the number of rows that wait, so the picture does
+    /// not fall behind when the clock of the simulated link is fast.
+    fn pace(&mut self) {
+        let now = std::time::Instant::now();
+        let dt = (now - self.last_frame).as_secs_f64().min(0.1);
+        self.last_frame = now;
+        if self.pending.len() > 90 {
+            // Far behind (a fast clock, or the window was hidden): catch up.
+            let skip = self.pending.len() - 4;
+            self.shown_total += skip as u64;
+            self.shown.extend(self.pending.drain(..skip));
+            self.credit = 0.0;
+        }
+        // Four rows in the queue is the rest state: 67 ms of delay.
+        let speed = (1.0 + 0.08 * (self.pending.len() as f64 - 4.0)).clamp(0.7, 4.0);
+        self.credit = (self.credit + dt * 60.0 * speed).min(8.0);
+        while self.credit >= 1.0 {
+            self.credit -= 1.0;
+            let Some(row) = self.pending.pop_front() else { break };
+            self.shown.push_back(row);
+            self.shown_total += 1;
+        }
+        while self.shown.len() > 2400 {
+            self.shown.pop_front();
+        }
+        if let Some(path) = std::env::var_os("DECARQ_PACE") {
+            // For a check with nobody at the keyboard: frame time, rows shown, rows that wait.
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{:.2} {} {}", dt * 1e3, self.shown_total, self.pending.len());
+            }
+        }
+    }
+
     /// Stops the engine and starts one for the settings in use.
     fn restart(&mut self) {
         self.send(Cmd::Stop);
@@ -621,6 +679,7 @@ impl App {
             h
         };
         self.drawn_rows = u64::MAX;
+        self.pending.clear();
     }
 
     fn setup(&mut self, ui: &mut Ui) {
@@ -698,9 +757,16 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.view = self.handle.view.lock().unwrap().clone();
+        {
+            // The rows go out of the shared view: the window keeps them.
+            let mut shared = self.handle.view.lock().unwrap();
+            self.pending.extend(std::mem::take(&mut shared.rows));
+            self.view = shared.clone();
+        }
+        self.pace();
         self.script();
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        // A frame for each refresh of the display (60 Hz or more).
+        ui.ctx().request_repaint();
 
         egui::Panel::top("controls").show(ui, |ui| {
             ui.add_space(4.0);
@@ -775,7 +841,7 @@ impl eframe::App for App {
 
             // Bottom: the waterfall, then the terminal and the burst log.
             let rest = ui.available_height();
-            let term_h = (rest * 0.45).clamp(110.0, 220.0);
+            let term_h = (rest * 0.45).clamp(110.0, 140.0);
             self.waterfall(ui, (rest - term_h - 8.0).max(60.0));
             ui.add_space(6.0);
             self.terminal(ui, term_h - 4.0);

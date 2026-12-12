@@ -136,9 +136,12 @@ impl Control {
     }
 
     /// The frames of a burst with a known sequence number.
-    fn read(profile: Profile, code: u32, mf: &[C32], s: &Sounding) -> Option<Control> {
+    /// The frame, and its despread symbols (BPSK) for a display.
+    fn read(profile: Profile, code: u32, mf: &[C32], s: &Sounding) -> Option<(Control, Vec<C32>)> {
         let modem = Control::modem(profile, code);
         let llr = modem.demodulate(mf, s, 2 * CTRL_BITS, modem.pilot_window(s))?;
+        let scale = llr.len() as f32 / llr.iter().map(|v| v.abs()).sum::<f32>().max(1e-9);
+        let points = llr.iter().map(|v| C32::new(v * scale, 0.0)).collect();
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
         order.iter().zip(&llr).for_each(|(&i, &v)| plain[i] = v);
@@ -146,7 +149,7 @@ impl Control {
         let to = unpack_call(&frame.decode(&plain[..CTRL_BITS])?)?;
         let from = unpack_call(&frame.decode(&plain[CTRL_BITS..])?)?;
         let word = code - CTRL_CODE;
-        Some(Control { kind: *KINDS.get((word >> 4) as usize)?, level: (word & 15) as u8, to, from })
+        Some((Control { kind: *KINDS.get((word >> 4) as usize)?, level: (word & 15) as u8, to, from }, points))
     }
 
     /// A control burst of one of `kinds` in what a station heard.
@@ -154,7 +157,7 @@ impl Control {
         let pre = Preamble::connect(profile);
         let (mf, s) = acquire(&pre, rx)?;
         let (code, ratio) = identify(&pre, &mf, &s, &Control::codes(kinds), 6000)?;
-        (ratio >= 1.25).then(|| Control::read(profile, code, &mf, &s)).flatten().map(|c| (c, s.snr_db))
+        (ratio >= 1.25).then(|| Control::read(profile, code, &mf, &s)).flatten().map(|c| (c.0, s.snr_db))
     }
 }
 
@@ -207,6 +210,10 @@ pub struct Heard {
     pub doppler_hz: f32,
     /// Paths: delay in ms from the strongest one, and power.
     pub taps: Vec<(f32, f32)>,
+    /// Equalised symbols of the burst, for a display: the chips of the
+    /// preamble, then the symbols of a control frame. A data burst has its
+    /// symbols in the `DataReport`.
+    pub points: Vec<C32>,
 }
 
 /// What [`Station::hear_stream`] found in the samples.
@@ -244,6 +251,8 @@ pub struct Station {
     pub turns: usize,
     pub connect_tries: u32,
     pub heard: Option<Heard>,
+    /// Symbols of the last control frame.
+    control_points: Vec<C32>,
 }
 
 impl Station {
@@ -270,6 +279,7 @@ impl Station {
             turns: 0,
             connect_tries: 0,
             heard: None,
+            control_points: Vec::new(),
         })
     }
 
@@ -498,8 +508,12 @@ impl Station {
             if short && longer(&pre, &mf, &s) {
                 continue;
             }
+            self.control_points.clear();
             if let Some(event) = self.read(rx, short, &pre, &mf, &s) {
+                let mut points = decarq_phy::probe::chip_points(&pre, &mf, &s, 3000);
+                points.append(&mut self.control_points);
                 self.heard = Some(Heard {
+                    points,
                     time: end,
                     what: match &event {
                         Event::Ack(_) => "ACK",
@@ -568,7 +582,9 @@ impl Station {
             }
             identify(pre, mf, s, &control, 6000).filter(|x| x.1 >= 1.25)?.0
         };
-        Control::read(self.profile, code, mf, s).map(Event::Control)
+        let (control, points) = Control::read(self.profile, code, mf, s)?;
+        self.control_points = points;
+        Some(Event::Control(control))
     }
 
     fn answer(&mut self, fast: bool) {

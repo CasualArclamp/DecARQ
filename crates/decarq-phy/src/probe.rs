@@ -81,6 +81,40 @@ pub struct Tap {
     pub power: f32,
 }
 
+/// The chips of the preamble as equalised symbols, for a display: BPSK, at
+/// +1 and -1 on a clean channel. The strongest path only. The gain of the
+/// channel comes from each period of the code (the chips are known), so the
+/// points follow a fade. At most `max` points, spread evenly.
+pub fn chip_points(pre: &Preamble, mf: &[C32], s: &Sounding, max: usize) -> Vec<C32> {
+    let sps = pre.profile.sps();
+    let chips = pre.chips();
+    let delay = s.taps.iter().max_by(|a, b| a.power.total_cmp(&b.power)).map_or(0, |t| t.delay);
+    let step = -TAU * f64::from(s.offset_hz) / FS;
+    let at = |j: usize| -> Option<C32> {
+        let i = s.origin as isize + (j * sps) as isize + delay;
+        (i >= 0).then(|| mf.get(i as usize)).flatten().map(|v| v * rot(step * i as f64))
+    };
+    let stride = chips.len().div_ceil(max.max(1)).max(1);
+    let mut out = Vec::new();
+    for (p, period) in chips.chunks(pre.code_len()).enumerate() {
+        let base = p * pre.code_len();
+        let got: Vec<Option<C32>> = (0..period.len()).map(|j| at(base + j)).collect();
+        let (mut h, mut n) = (C32::ZERO, 0usize);
+        for (g, c) in got.iter().zip(period) {
+            if let Some(g) = g {
+                h += g * c.re;
+                n += 1;
+            }
+        }
+        if n == 0 || h.norm_sqr() == 0.0 {
+            continue;
+        }
+        let inv = (h / n as f32).inv();
+        out.extend(got.iter().enumerate().filter(|(j, _)| (base + j).is_multiple_of(stride)).filter_map(|(_, g)| g.map(|g| g * inv)));
+    }
+    out
+}
+
 /// What the receiver learns from a preamble.
 #[derive(Clone, Debug)]
 pub struct Sounding {

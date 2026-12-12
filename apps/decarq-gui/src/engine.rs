@@ -22,8 +22,10 @@ pub const FAR: &str = "XY9ZZZ/P";
 pub const BINS: usize = 1024;
 /// The FFT of a row, with zeros after the samples.
 const NFFT: usize = 4096;
-/// Samples of a row at 12 kHz: 85 ms.
+/// Samples in the spectrum of a row at 12 kHz: 85 ms.
 pub const ROW: usize = 1024;
+/// Samples from one row to the next: 60 rows a second.
+pub const HOP: usize = 200;
 /// Rows that the window keeps: one for each pixel row of a tall waterfall.
 pub const ROWS: usize = 1200;
 
@@ -111,6 +113,9 @@ pub struct Fall {
     floor_db: f32,
     /// The top of the colour scale above the floor, dB: 40 or more.
     range_db: f32,
+    /// The last `ROW` samples, and the samples since the last row.
+    hist: VecDeque<C32>,
+    fresh: usize,
 }
 
 impl Default for Fall {
@@ -121,11 +126,28 @@ impl Default for Fall {
 
 impl Fall {
     pub fn new() -> Fall {
-        Fall { floor_db: f32::NAN, range_db: 40.0 }
+        Fall { floor_db: f32::NAN, range_db: 40.0, hist: std::iter::repeat_n(C32::ZERO, ROW).collect(), fresh: 0 }
+    }
+
+    /// Takes samples and gives one row for each `HOP` of them: 60 rows a
+    /// second, each from the last `ROW` samples.
+    pub fn push(&mut self, x: &[C32], learn: bool) -> Vec<[u8; BINS]> {
+        let mut rows = Vec::new();
+        for &v in x {
+            self.hist.pop_front();
+            self.hist.push_back(v);
+            self.fresh += 1;
+            if self.fresh == HOP {
+                self.fresh = 0;
+                let chunk: Vec<C32> = self.hist.iter().copied().collect();
+                rows.push(self.row(&chunk, learn));
+            }
+        }
+        rows
     }
 
     /// `learn`: this row can move the floor.
-    pub fn row(&mut self, chunk: &[C32], learn: bool) -> [u8; BINS] {
+    fn row(&mut self, chunk: &[C32], learn: bool) -> [u8; BINS] {
         let mut x = vec![C32::ZERO; NFFT];
         for (i, (o, v)) in x.iter_mut().zip(chunk).enumerate() {
             let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / ROW as f32).cos();
@@ -153,7 +175,7 @@ impl Fall {
         let mut sorted = db.clone();
         sorted.sort_by(f32::total_cmp);
         let strong = sorted[BINS * 19 / 20] - self.floor_db + 3.0;
-        self.range_db = if strong > self.range_db { strong } else { (self.range_db - 0.05).max(40.0) };
+        self.range_db = if strong > self.range_db { strong } else { (self.range_db - 0.01).max(40.0) };
         let mut row = [0u8; BINS];
         for (o, d) in row.iter_mut().zip(&db) {
             *o = ((d - self.floor_db + 6.0) / self.range_db * 255.0).clamp(0.0, 255.0) as u8;
@@ -191,6 +213,8 @@ struct Engine {
     /// Power of a burst: the noise level comes from it.
     ref_power: f32,
     fall: Fall,
+    /// When the next chunk of audio is due on the wall clock.
+    due: std::time::Instant,
     /// Bytes through the link, for the rate.
     history: VecDeque<(f64, usize)>,
     total: usize,
@@ -220,6 +244,7 @@ impl Engine {
             n: 0,
             ref_power: power(&probe),
             fall: Fall::new(),
+            due: std::time::Instant::now(),
             history: VecDeque::new(),
             total: 0,
             local_rx: 0,
@@ -308,23 +333,31 @@ impl Engine {
     /// Puts what the local station hears into the waterfall, row by row, at
     /// the speed of the clock.
     fn air(&mut self, audio: &[C32], on_air: Option<(String, bool)>) {
-        for chunk in audio.chunks(ROW) {
+        for chunk in audio.chunks(HOP) {
             self.monitor.push(chunk, 0.25 / self.ref_power.sqrt().max(1e-9));
-            let row = self.fall.row(chunk, on_air.is_none());
+            let rows = self.fall.push(chunk, on_air.is_none());
             let level = 10.0 * (power(chunk) / self.ref_power + 1e-9).log10() - 14.0;
             {
                 let mut v = self.view.lock().unwrap();
-                v.rows.push_back(row);
+                v.rows_total += rows.len() as u64;
+                v.rows.extend(rows);
                 while v.rows.len() > ROWS {
                     v.rows.pop_front();
                 }
-                v.rows_total += 1;
                 v.audio_db = level;
                 v.on_air = on_air.clone();
                 v.time = self.now;
             }
             self.now += chunk.len() as f64 / FS;
-            std::thread::sleep(Duration::from_secs_f64(chunk.len() as f64 / FS / f64::from(self.speed)));
+            // The clock follows absolute time: a sleep for each chunk is a
+            // few percent slow (measured: 57.9 rows a second for 60).
+            self.due += Duration::from_secs_f64(chunk.len() as f64 / FS / f64::from(self.speed));
+            let now = std::time::Instant::now();
+            if self.due > now {
+                std::thread::sleep(self.due - now);
+            } else if now - self.due > Duration::from_millis(200) {
+                self.due = now;
+            }
         }
     }
 
@@ -369,8 +402,8 @@ impl Engine {
                 (Some(a), Some(b)) => usize::from(b < a),
             };
             // Nothing to send now: one row of noise, then look again.
-            if i == usize::MAX || self.st[i].deadline().unwrap() > self.now + ROW as f64 / FS {
-                let quiet = self.noise(ROW);
+            if i == usize::MAX || self.st[i].deadline().unwrap() > self.now + HOP as f64 / FS {
+                let quiet = self.noise(HOP);
                 self.air(&quiet, None);
                 continue;
             }

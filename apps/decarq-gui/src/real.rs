@@ -80,7 +80,6 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let t0 = Instant::now();
     let mut ear = Listener::new();
     let mut fall = Fall::new();
-    let mut rows_in: Vec<C32> = Vec::new();
     // The burst on the air, for the waterfall: shown at the speed of the clock.
     let mut tx_show: VecDeque<C32> = VecDeque::new();
     let mut tx: Option<(String, f64)> = None; // label, earliest end
@@ -117,6 +116,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         }
 
         // ---- Receive.
+        let mut new_rows = Vec::new();
         let x = input.take();
         if !x.is_empty() {
             audio_db = 10.0 * (power(&x) + 1e-9).log10();
@@ -137,14 +137,15 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                     let _ = input.take();
                 }
                 let n = (((now - last) * FS) as usize).min(tx_show.len());
-                rows_in.extend(tx_show.drain(..n));
+                let own: Vec<C32> = tx_show.drain(..n).collect();
+                new_rows.extend(fall.push(&own, false));
             }
             None => {
                 for chunk in x.chunks(1200) {
                     ear.push(&mut st, chunk, now);
                 }
                 speaker.push(&x, 1.0);
-                rows_in.extend_from_slice(&x);
+                new_rows.extend(fall.push(&x, true));
             }
         }
         last = now;
@@ -199,12 +200,6 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         }
 
         // ---- The window.
-        let sending = tx.is_some();
-        let mut new_rows = Vec::new();
-        while rows_in.len() >= crate::engine::ROW {
-            let chunk: Vec<C32> = rows_in.drain(..crate::engine::ROW).collect();
-            new_rows.push(fall.row(&chunk, !sending));
-        }
         while history.front().is_some_and(|h| h.0 < now - 30.0) {
             history.pop_front();
         }
@@ -214,10 +209,8 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         let counts = st.counts();
         {
             let mut v = view.lock().unwrap();
-            for row in new_rows {
-                v.rows.push_back(row);
-                v.rows_total += 1;
-            }
+            v.rows_total += new_rows.len() as u64;
+            v.rows.extend(new_rows);
             while v.rows.len() > ROWS {
                 v.rows.pop_front();
             }
@@ -242,6 +235,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 v.far = st.peer.clone();
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // 5 ms: the window gets new rows and figures for each 60 Hz frame.
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
