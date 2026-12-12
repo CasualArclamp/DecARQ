@@ -338,6 +338,17 @@ mod tests {
         session(&Script { profile: Profile::P2400, model, snr_db, seed: 4, messages, together, max_seconds: 900.0, record: false })
     }
 
+    /// Two paths 7 ms apart with a Doppler spread of 30 Hz: the coherent
+    /// connect burst gets no answer, and the fourth try has the MFSK body.
+    #[test]
+    fn a_call_on_a_flutter_channel_connects_with_the_mfsk_burst() {
+        let model = decarq_chan::model("hd").unwrap();
+        let o = session(&Script { profile: Profile::P2400, model: &model, snr_db: 12.0, seed: 1, messages: &[(0, 300), (1, 300)], together: false, max_seconds: 900.0, record: false });
+        assert!(o.complete, "{:?}", o.log);
+        assert!(o.log.iter().any(|l| l.2.contains("CONNECT MFSK")), "{:?}", o.log);
+        assert_eq!((o.delivered, o.wrong_bytes, o.collisions), ([300, 300], 0, 0));
+    }
+
     #[test]
     fn two_stations_connect_talk_in_turns_and_disconnect() {
         let model = decarq_chan::model("awgn").unwrap();

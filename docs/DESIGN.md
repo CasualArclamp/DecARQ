@@ -1073,3 +1073,35 @@ Open:
 - The long guard gives 10 to 17 % more on the quiet channel, and more at 8 and 14 dB on three others. The sender does not use that: the Doppler reading is not exact enough below 1 Hz.
 - Low-latitude disturbed (6 ms, 10 Hz): 120 to 340 bit/s with each option. The delay needs the long symbol and the fade rate needs the short one.
 - The Doppler reading is low: a median of 3.0 Hz for a 5 Hz spread.
+
+### Connect and failed tries on flutter channels
+
+Rory's rule: no answer that the station can read after three tries, then MFSK.
+
+- **Control bursts:** connect tries 1 to 3 have the coherent body. The next tries have an MFSK body: the long preamble, a pilot header with the kind and the level, then the two callsign frames as 32-tone MFSK.
+- A station always listens for the two forms. A link that started with the MFSK form, or that is at an MFSK level, sends its accept and disconnect bursts in that form.
+- **Data:** after three bursts with no ACK, a sender at level 4 or above goes to the lowest MFSK level. Below level 4 it goes one level down, because those levels work at a lower SNR than MFSK does. The lowest MFSK level goes to level 1.
+- **Receiver:** an MFSK burst or an MFSK connect makes it ask for MFSK levels for the next four data bursts at least. After that the Doppler reading decides again.
+- **Fault found:** on the 7 ms, 30 Hz channel a station took MFSK data for a turn burst. The search of the near periods looked at tones, which are not noise, so the false-alarm limit did not hold. The best sequence number must now also be 1.5 times above the second one (draft).
+
+Measured, sessions with two messages of 300 bytes, 6 calls for each line:
+
+| Channel, SNR | Before | Now |
+|---|---|---|
+| Auroral flutter (25 Hz), 12 dB | 1 of 3 connected | 6 of 6 complete, 72 s |
+| Auroral flutter (25 Hz), 4 dB | not measured | 6 of 6 complete, 75 s |
+| High-latitude disturbed (7 ms, 30 Hz), 12 dB | not measured | 6 of 6 complete, 76 s |
+| High-latitude disturbed (7 ms, 30 Hz), 4 dB | not measured | 6 of 6 complete, 82 s |
+| Low-latitude disturbed (6 ms, 10 Hz), 12 dB | not measured | 6 of 6 complete, 68 s |
+
+No wrong byte, and one collision in all (low-latitude disturbed).
+
+Stream mode at 8 dB (1500 and 800 bytes): flutter 191 s, high-latitude disturbed 203 s, no overlap. Before: 335 s with 7 overlaps, and not complete.
+
+The rate control figures of AWGN and the mid-latitude channels from -10 to 20 dB did not change.
+
+Open:
+
+- An MFSK preamble (a tone pattern that the receiver finds by power). The preamble of today is found on these channels, but its timing needs the period search.
+- The top MFSK level gives 112 bit/s.
+- On the flutter channel the first connect burst often works, and the first three tries cost 27 s when it does not.

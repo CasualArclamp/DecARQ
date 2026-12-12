@@ -97,6 +97,12 @@ pub const FIRST_MFSK: usize = 15;
 const FLUTTER_ON_HZ: f32 = 12.0;
 const FLUTTER_OFF_HZ: f32 = 10.0;
 const FLUTTER_MISS_HZ: f32 = 10.0;
+/// Data bursts for which a forced MFSK family stays (draft).
+const FLUTTER_HOLD: u8 = 4;
+/// The sender goes to MFSK after three bursts with no answer when its level is
+/// this one or above. The levels below work at a lower SNR than MFSK does:
+/// there it goes one level down.
+const MFSK_FROM_LEVEL: usize = 3;
 
 /// The level under the operator's limit `max` (a coherent level). An MFSK
 /// level stays if its rate is not above the rate of the limit; the lowest
@@ -118,13 +124,13 @@ fn short_pre(level: usize) -> bool {
 const FIRST_OFDM: usize = 6;
 
 /// Chips of the pilot-only header of an OFDM burst (0.26 s).
-const HEADER_CHIPS: usize = 512;
+pub(crate) const HEADER_CHIPS: usize = 512;
 
 /// Probability that one header sequence number passes with no header there.
 /// The list has more than 1000 numbers. With 1e-4, about one DSSS burst in ten
 /// gave a false OFDM header and was lost (measured: 213 bit/s at -4 dB on
 /// AWGN, 259 bit/s with a list of 224 numbers).
-const HEADER_P_FALSE: f64 = 1e-8;
+pub(crate) const HEADER_P_FALSE: f64 = 1e-8;
 
 /// The first level with the short preamble (draft).
 const FIRST_SHORT: usize = 3;
@@ -316,6 +322,29 @@ pub fn ack_code(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], fast: b
         .or_else(|| if flutter { detect_moved(pre, mf, s, codes, ack_chips(fast), ACK_P_FALSE).map(|x| x.0) } else { None })
 }
 
+/// The samples of the part of a burst after its pilot header (MFSK tones),
+/// with the carrier offset taken off. `Err` gives the samples that the burst
+/// needs when `rx` ends before it does.
+pub(crate) fn body_part(rx: &[C32], pre: &Preamble, s: &Sounding, len: usize) -> Result<Vec<C32>, usize> {
+    let sps = pre.profile.sps();
+    let top = s.taps.iter().map(|t| t.power).fold(0.0, f32::max);
+    let early = s.taps.iter().filter(|t| t.power >= 0.1 * top).map(|t| t.delay).min().unwrap_or(0).min(0);
+    let head = (pre.chip_count() + HEADER_CHIPS) * sps + 2 * decarq_phy::pulse::SPAN * sps;
+    let start = s.origin as isize - (decarq_phy::pulse::SPAN * sps) as isize + early + head as isize;
+    if start < 0 || start as usize + len > rx.len() {
+        return Err(start.max(0) as usize + len);
+    }
+    let step = -std::f64::consts::TAU * f64::from(s.carrier_hz) / decarq_core::FS;
+    Ok(rx[start as usize..start as usize + len]
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let ph = step * i as f64;
+            v * C32::new(ph.cos() as f32, ph.sin() as f32)
+        })
+        .collect())
+}
+
 /// As `detect` with the short blocks, for a channel that changes fast. There
 /// the sounding can have the start of the burst wrong by some periods of the
 /// preamble code: it finds the end of the preamble from the sign changes
@@ -323,7 +352,11 @@ pub fn ack_code(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], fast: b
 /// (measured on the 25 Hz flutter channel: about half of the bursts). So this
 /// tries the periods near the start: the first 512 chips find the period, then
 /// all chips make the decision. Gives the sounding with the start that fits.
-fn detect_moved(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, p_false: f64) -> Option<(u32, Sounding)> {
+/// A burst of another kind in the window (MFSK tones) is not noise, and the
+/// false-alarm limit of `detect_block` does not hold for it (measured: false
+/// turn bursts on the 7 ms, 30 Hz channel). All sequence numbers then score
+/// alike, so the best one must also be `MOVED_RATIO` above the second one.
+pub(crate) fn detect_moved(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, p_false: f64) -> Option<(u32, Sounding)> {
     let period = (pre.code_len() * pre.profile.sps()) as isize;
     let reach = (pre.periods() / 2).min(12) as isize;
     let moved = |k: isize| -> Option<Sounding> {
@@ -339,8 +372,14 @@ fn detect_moved(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: 
             Some((scores[0].0 / scores.get(1).map_or(1e-30, |x| x.0.max(1e-30)), m))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
-    detect_block(pre, mf, &best.1, codes, chips, p_false, BLOCK_FAST).map(|code| (code, best.1))
+    let code = detect_block(pre, mf, &best.1, codes, chips, p_false, BLOCK_FAST)?;
+    let (scores, _) = decarq_phy::dsss::scores_block(pre, mf, &best.1, codes, chips, BLOCK_FAST)?;
+    let clear = scores.get(1).is_none_or(|second| scores[0].0 >= MOVED_RATIO * second.0);
+    clear.then_some((code, best.1))
 }
+
+/// Draft. A pilot at 0 dB in a block of 16 chips gives a ratio of about 2.
+const MOVED_RATIO: f32 = 1.5;
 
 /// The ACK has no coded frame. It is a preamble and a pilot at full power, and
 /// the number of the scrambling sequence is the message: one of 2048 for each
@@ -616,10 +655,16 @@ impl Sender {
                 self.lost_acks += 1;
                 self.misses += 1;
                 self.rv += 1;
-                // Three cycles with no answer: one level down, from the start.
-                // The lowest level of a family stays.
-                if self.misses >= 3 && !fixed_level && self.level > 0 && self.level != FIRST_MFSK {
-                    self.level -= 1;
+                // Three cycles with no answer (Rory: then go to MFSK). A
+                // coherent level in the SNR range of MFSK goes to the lowest
+                // MFSK level. A level below that range goes one level down.
+                // The lowest MFSK level goes to the lowest level of all.
+                if self.misses >= 3 && !fixed_level && self.level > 0 {
+                    self.level = match self.level {
+                        FIRST_MFSK => 0,
+                        l if (MFSK_FROM_LEVEL..FIRST_MFSK).contains(&l) => FIRST_MFSK,
+                        l => l - 1,
+                    };
                     self.misses = 0;
                     self.load();
                 }
@@ -708,6 +753,9 @@ pub struct Receiver {
     doppler_hz: f32,
     /// Coherent bursts in sequence that the receiver could not read.
     misses: u8,
+    /// Data bursts for which the MFSK family stays, whatever the Doppler
+    /// reading is.
+    hold: u8,
     held_level: usize,
     /// Soft bits of the whole code of each frame of the sequence number that the
     /// receiver waits for, and the highest repeat number seen.
@@ -741,6 +789,7 @@ impl Receiver {
             flutter: false,
             doppler_hz: f32::NAN,
             misses: 0,
+            hold: 0,
             held_level: usize::MAX,
             soft: Vec::new(),
             top_rv: 0,
@@ -802,7 +851,7 @@ impl Receiver {
         self.doppler_hz = if self.doppler_hz.is_nan() { doppler_hz } else { 0.5 * self.doppler_hz + 0.5 * doppler_hz };
         // A link that went to MFSK after misses stays there while the spread
         // is above the lower figure.
-        self.flutter = self.doppler_hz > if self.flutter { FLUTTER_MISS_HZ.min(FLUTTER_OFF_HZ) } else { FLUTTER_ON_HZ };
+        self.flutter = self.hold > 0 || self.doppler_hz > if self.flutter { FLUTTER_MISS_HZ.min(FLUTTER_OFF_HZ) } else { FLUTTER_ON_HZ };
     }
 
     /// A burst that the receiver found but could not read. Two of them in
@@ -821,6 +870,14 @@ impl Receiver {
         if self.misses >= 2 && self.doppler_hz > FLUTTER_MISS_HZ {
             self.flutter = true;
         }
+    }
+
+    /// The other station went to MFSK: its coherent bursts got no answer, or
+    /// the connect needed the MFSK control burst. The receiver asks for the
+    /// MFSK levels for the next `FLUTTER_HOLD` data bursts at least.
+    pub fn force_flutter(&mut self) {
+        self.flutter = true;
+        self.hold = FLUTTER_HOLD;
     }
 
     /// The receiver asks for the MFSK levels.
@@ -896,6 +953,10 @@ impl Receiver {
         {
             code = Some(c);
             at = moved;
+            // The sender went to MFSK by its own rule.
+            if !self.flutter {
+                self.force_flutter();
+            }
         }
         let s = &at;
         if code.is_none() {
@@ -1076,6 +1137,7 @@ impl Receiver {
             self.got_level = level as u8;
             self.expect = (self.expect + 1) & 3;
             self.misses = 0;
+            self.hold = self.hold.saturating_sub(1);
         }
         snr
     }
