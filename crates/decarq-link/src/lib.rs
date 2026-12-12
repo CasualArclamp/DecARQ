@@ -86,6 +86,19 @@ const ACK_CODE: u32 = 4096;
 /// more (draft).
 const FAST_ACK_SNR_DB: f32 = 0.0;
 
+/// Frames in a burst of a size class. Class 0 is a full burst. A burst of the
+/// classes 1 to 3 is not full: its first two bytes are the byte count. On an
+/// OFDM level it then has one frame, half of the frames or all frames. A DSSS
+/// burst always has all frames: the receiver finds its sequence number in a
+/// fixed count of chips.
+fn frames_of(l: &Level, class: u8) -> usize {
+    match (l.wave, class) {
+        (Wave::Ofdm { .. }, 1) => 1,
+        (Wave::Ofdm { .. }, 2) => l.frames.div_ceil(2),
+        _ => l.frames,
+    }
+}
+
 impl Level {
     /// Code bits of one frame in one burst.
     pub fn frame_bits(&self) -> usize {
@@ -126,11 +139,11 @@ fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
     Dsss { pre: preamble(profile, level), sf, qpsk, code }
 }
 
-/// Scrambling sequence number of a data burst: 1 bit for a burst that is not
-/// full (its first two bytes are the byte count), 1 bit for the ACK that the
-/// sender asks for, 4 bits level, 2 bits sequence number, 2 bits repeat number.
-fn code_of(partial: bool, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
-    u32::from(partial) << 9 | u32::from(fast_ack) << 8 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
+/// Scrambling sequence number of a data burst: 2 bits size class, 1 bit for the
+/// ACK that the sender asks for, 4 bits level, 2 bits sequence number, 2 bits
+/// repeat number.
+fn code_of(class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
+    u32::from(class & 3) << 9 | u32::from(fast_ack) << 8 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
 }
 
 /// A fixed shuffle of the code bits of a burst, so a fade hits all frames and
@@ -237,8 +250,8 @@ pub struct Sender {
     queue: Vec<u8>,
     /// For the present sequence number, at each level where the sender framed
     /// it: the bytes of the queue in the burst, and if the burst has a count.
-    framed: [Option<(usize, bool)>; LEVELS.len()],
-    partial: bool,
+    framed: [Option<(usize, u8)>; LEVELS.len()],
+    class: u8,
     /// A burst of the present sequence number went out.
     sent: bool,
     /// The whole code of each frame of the present sequence number.
@@ -261,7 +274,7 @@ impl Sender {
             fast_ack: false,
             queue: Vec::new(),
             framed: [None; LEVELS.len()],
-            partial: false,
+            class: 0,
             sent: false,
             codes: Vec::new(),
             delivered_bytes: 0,
@@ -297,25 +310,31 @@ impl Sender {
     }
 
     /// Frames at the present level, from the front of the queue. A burst that
-    /// the queue cannot fill starts with a 16-bit byte count. The sender frames
-    /// a sequence number the same way each time at one level: the receiver adds
-    /// the soft bits of all bursts of one level.
+    /// the queue cannot fill starts with a 16-bit byte count, and it is as short
+    /// as its size class permits. The sender frames a sequence number the same
+    /// way each time at one level: the receiver adds the soft bits of all bursts
+    /// of one level.
     fn load(&mut self) {
         let l = &LEVELS[self.level];
         let size = l.frame.payload_bytes();
-        let room = l.frames * size;
         let waiting = self.queue.len();
-        let (count, partial) =
-            *self.framed[self.level].get_or_insert(if waiting >= room { (room, false) } else { (waiting.min(room - 2), true) });
+        let (count, class) = *self.framed[self.level].get_or_insert_with(|| {
+            if waiting >= l.frames * size {
+                return (l.frames * size, 0);
+            }
+            let class = (1..=3).find(|&c| waiting + 2 <= frames_of(l, c) * size).unwrap_or(3);
+            (waiting.min(frames_of(l, class) * size - 2), class)
+        });
+        let room = frames_of(l, class) * size;
         let mut bytes = Vec::with_capacity(room);
-        if partial {
+        if class != 0 {
             bytes.extend_from_slice(&(count as u16).to_le_bytes());
         }
         bytes.extend_from_slice(&self.queue[..count]);
         bytes.resize(room, 0);
         let frame = Frame::new(l.frame, l.frame_bits());
         self.codes = bytes.chunks(size).map(|c| frame.encode(c)).collect();
-        self.partial = partial;
+        self.class = class;
         self.rv = 0;
     }
 
@@ -327,7 +346,7 @@ impl Sender {
             self.sent = true;
         }
         let l = &LEVELS[self.level];
-        let mut bits = Vec::with_capacity(l.burst_bits());
+        let mut bits = Vec::with_capacity(self.codes.len() * l.frame_bits());
         for code in &self.codes {
             bits.extend(ring(self.rv, l.frame_bits(), code.len()).map(|i| code[i]));
         }
@@ -337,7 +356,7 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        let code = code_of(self.partial, self.fast_ack, self.level, self.seq, self.rv);
+        let code = code_of(self.class, self.fast_ack, self.level, self.seq, self.rv);
         match l.fast_wave() {
             None => modem(self.profile, self.level, code).modulate(&mixed),
             Some(wave) => {
@@ -443,7 +462,7 @@ pub enum Tried {
 pub struct Receiver {
     profile: Profile,
     expect: u8,
-    /// Level of the soft bits in `soft`.
+    /// Level and size class of the soft bits in `soft`.
     held_level: usize,
     /// Soft bits of the whole code of each frame of the sequence number that the
     /// receiver waits for, and the highest repeat number seen.
@@ -533,7 +552,7 @@ impl Receiver {
         let levels = if short { FIRST_SHORT..LEVELS.len() } else { 0..FIRST_SHORT };
         let codes_of = |ofdm: bool| -> Vec<u32> {
             let set = levels.clone().filter(|&l| matches!(LEVELS[l].wave, Wave::Ofdm { .. }) == ofdm);
-            [0u32, 256, 512, 768].iter().flat_map(|f| set.clone().flat_map(move |l| (0..16).map(move |x| f | (l as u32) << 4 | x))).collect()
+            (0u32..8).flat_map(|f| set.clone().flat_map(move |l| (0..16).map(move |x| f << 8 | (l as u32) << 4 | x))).collect()
         };
         // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
         // under the data, through the burst.
@@ -564,20 +583,24 @@ impl Receiver {
         let l = &LEVELS[level];
         let frame = Frame::new(l.frame, l.frame_bits());
         let total = frame.code_bits().1;
-        if level != self.held_level || self.soft.is_empty() {
-            self.held_level = level;
-            self.soft = vec![vec![0.0; total]; l.frames];
-            self.done = vec![None; l.frames];
+        let class = (code >> 9 & 3) as u8;
+        let frames = frames_of(l, class);
+        let nbits = frames * l.frame_bits();
+        let key = level | usize::from(class) << 4;
+        if key != self.held_level || self.soft.is_empty() {
+            self.held_level = key;
+            self.soft = vec![vec![0.0; total]; frames];
+            self.done = vec![None; frames];
             self.top_rv = 0;
         }
         let (llr, snr) = match l.fast_wave() {
             None => {
                 // The scrambling sequence of the burst has the ACK bit too.
                 let modem = modem(self.profile, level, code);
-                (modem.demodulate(mf, s, l.burst_bits(), modem.pilot_window(s))?, None)
+                (modem.demodulate(mf, s, nbits, modem.pilot_window(s))?, None)
             }
             Some(wave) => {
-                let (llr, snr) = ofdm_part(&wave, rx, pre, s, l.burst_bits())?;
+                let (llr, snr) = ofdm_part(&wave, rx, pre, s, nbits)?;
                 (llr, Some(snr))
             }
         };
@@ -603,7 +626,7 @@ impl Receiver {
         }
         if all {
             let bytes: Vec<u8> = self.done.drain(..).flatten().flatten().collect();
-            if code & 512 != 0 {
+            if class != 0 {
                 // A burst that is not full: the byte count, then the bytes.
                 let count = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
                 self.delivered.extend_from_slice(bytes.get(2..2 + count).unwrap_or(&[]));

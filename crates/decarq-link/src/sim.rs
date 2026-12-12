@@ -330,6 +330,16 @@ mod tests {
         assert!(o.turns >= 3, "{}", o.turns);
     }
 
+    /// Before a short message had a short burst, this session took 125 s.
+    #[test]
+    fn short_messages_on_a_strong_link_use_short_bursts() {
+        let model = decarq_chan::model("awgn").unwrap();
+        let o = script(&model, 25.0, &[(0, 40), (1, 40), (0, 40), (1, 40), (0, 40), (1, 40)], false);
+        assert!(o.complete, "{:?}", o.log);
+        assert_eq!((o.delivered, o.wrong_bytes), ([120, 120], 0));
+        assert!(o.seconds < 80.0, "{}", o.seconds);
+    }
+
     #[test]
     fn a_session_on_a_weak_fading_link_loses_no_data() {
         let model = decarq_chan::model("mm").unwrap();

@@ -725,8 +725,28 @@ waits 7 s (the longest data burst is 6.4 s). The new holder waits longer
 than that after its first burst. Thus the two stations do not send at the
 same time. The simulation counts such collisions; no run had one.
 
-**Bursts that are not full.** A bit in the burst header says that the
-first two bytes are the byte count. A full burst has no such field.
+**Bursts that are not full.** The burst header has a size class of 2
+bits. Class 0 is a full burst with no count. In the classes 1 to 3 the
+first two bytes are the byte count. On an OFDM level such a burst has one
+frame (class 1), half of the frames (class 2) or all frames (class 3); the
+sender uses the smallest class that holds its data. A DSSS burst always
+has all frames, because the receiver finds its sequence number in a fixed
+count of chips.
+
+Measured, mean session time of 4 runs, before and after the size classes
+(no wrong byte in any run):
+
+| Channel, SNR | Messages | Before | After |
+|---|---|---|---|
+| AWGN, 25 dB | six of 40 bytes, in turns | 125 s | 59 s |
+| Moderate, 12 dB | six of 40 bytes, in turns | 93 s | 60 s |
+| Disturbed, 20 dB | 700, 1500 and 100 bytes | 75 s | 55 s |
+| Quiet, 15 dB | 300, 300 and 60 bytes | 64 s | 41 s |
+| AWGN, 10 dB | 2000, 4000, 300 and 300 bytes | 70 s | 49 s |
+
+A 40 byte message at 25 dB now takes about 8.5 s for one turn: the burst,
+the ACK, the turn burst and the switch times. The connect and the
+disconnect take 18 s of each session.
 
 **Disconnect.** A station with the turn and an empty queue sends a
 disconnect burst, 3 times at most. The other station answers with a
@@ -748,8 +768,9 @@ connected links of 20, and the mean number of connect bursts):
   connect is sure from -12 dB. The station does not add the soft bits of
   repeated connect bursts yet.
 
-Measured, sessions (connect, messages, disconnect; no wrong byte and no
-collision in any run):
+Measured, sessions before the size classes (connect, messages,
+disconnect; no wrong byte and no collision in any run). The DSSS rows did
+not change:
 
 | Channel, SNR | Messages | Session time |
 |---|---|---|
@@ -762,8 +783,9 @@ collision in any run):
 
 Open for the station:
 
-- A short message at a high level uses a full-length burst. A 300 byte
-  message at level 8 takes 5.9 s on the air; a shorter burst can carry it.
+- The DSSS levels have no short burst.
+- The first burst after a connect or a turn often needs a repeat: the
+  level from the preamble SNR is too high there.
 - The callsign each 10 minutes on a long link.
 - The measurement of the TX/RX switch time at connect.
 - Soft bits of repeated connect bursts added together.
