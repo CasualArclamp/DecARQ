@@ -46,6 +46,22 @@ pub enum Cmd {
     Channel(String),
     Snr(f32),
     Speed(f32),
+    /// CAT: set the dial frequency of the radio, Hz.
+    #[expect(dead_code, reason = "the radio controls come with the layout that Rory picks")]
+    Tune(u64),
+}
+
+/// The radio on CAT, for the window.
+#[derive(Clone, Debug)]
+#[expect(dead_code, reason = "the radio controls come with the layout that Rory picks")]
+pub struct RadioView {
+    pub name: &'static str,
+    /// Dial frequency, Hz; `None` before the first answer.
+    pub hz: Option<u64>,
+    /// The data mode that the station selected, or empty.
+    pub mode: &'static str,
+    /// The last CAT fault, if the last command failed.
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -60,6 +76,8 @@ pub struct View {
     pub report: Option<DataReport>,
     /// A data burst that is still coming in.
     pub live: Option<decarq_link::Live>,
+    /// The radio on CAT.
+    pub radio: Option<RadioView>,
     pub queue: usize,
     pub sent_bytes: usize,
     pub received_bytes: usize,
@@ -95,6 +113,7 @@ pub fn blank_view(channel: &str, snr_db: f32) -> View {
         heard: None,
         report: None,
         live: None,
+        radio: None,
         queue: 0,
         sent_bytes: 0,
         received_bytes: 0,
@@ -231,6 +250,7 @@ struct Engine {
     far_inbox: usize,
     far_reply_at: Option<f64>,
     monitor: crate::monitor::Feed,
+    look: crate::look::Look,
 }
 
 impl Engine {
@@ -259,6 +279,7 @@ impl Engine {
             far_inbox: 0,
             far_reply_at: None,
             monitor: crate::monitor::Feed::new(monitor),
+            look: crate::look::Look::new(),
         }
     }
 
@@ -308,6 +329,8 @@ impl Engine {
                 Cmd::Limit(out, inn) => self.st[0].limit(out, inn),
                 Cmd::Snr(db) => self.snr_db = db,
                 Cmd::Speed(x) => self.speed = x.clamp(0.25, 50.0),
+                // The simulated link has no radio.
+                Cmd::Tune(_) => {}
             }
         }
     }
@@ -370,8 +393,13 @@ impl Engine {
         // that is in, each `PEEK` samples, for the live display.
         let far = on_air.as_ref().is_some_and(|(_, own)| !own);
         for (k, chunk) in audio.chunks(HOP).enumerate() {
-            if far && (k + 1) % (PEEK / HOP) == 0 {
-                let live = self.st[0].peek(&audio[..(k + 1) * HOP]);
+            if far
+                && (k + 1) % (PEEK / HOP) == 0
+                && let Some(looker) = self.st[0].looker()
+            {
+                self.look.ask(looker, &audio[..(k + 1) * HOP]);
+            }
+            if let Some(live) = self.look.take() {
                 self.view.lock().unwrap().live = live;
             }
             self.monitor.push(chunk, 0.25 / self.ref_power.sqrt().max(1e-9));
@@ -395,7 +423,9 @@ impl Engine {
             let now = std::time::Instant::now();
             if self.due > now {
                 std::thread::sleep(self.due - now);
-            } else if now - self.due > Duration::from_millis(200) {
+            // After a stall of up to 1 s (a decode, a live look) the engine
+            // catches up, so the monitor gets back its reserve.
+            } else if now - self.due > Duration::from_millis(1000) {
                 self.due = now;
             }
         }
@@ -422,6 +452,7 @@ impl Engine {
         v.heard = self.st[0].heard.clone();
         v.report = self.st[0].report().cloned();
         v.live = None;
+        self.look.clear();
         v.queue = self.st[0].waiting();
         v.sent_bytes = self.st[0].confirmed();
         v.received_bytes = self.local_rx;

@@ -561,7 +561,13 @@ impl Station {
     /// What the radio heard, and the time at which it ended.
     /// A data burst that is still coming in, for a display only.
     pub fn peek(&self, rx: &[C32]) -> Option<crate::Live> {
-        if matches!(self.state, State::Offering | State::Receiving) { self.rx.peek(rx) } else { None }
+        self.looker().and_then(|l| l.look(rx))
+    }
+
+    /// For a look on another thread: `None` when the station does not
+    /// receive data.
+    pub fn looker(&self) -> Option<crate::Looker> {
+        matches!(self.state, State::Offering | State::Receiving).then(|| self.rx.looker())
     }
 
     pub fn hear(&mut self, rx: &[C32], end: f64) {

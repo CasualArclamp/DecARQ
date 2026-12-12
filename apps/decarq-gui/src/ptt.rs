@@ -3,10 +3,17 @@
 //! - `None`: no PTT line. Use it with VOX, or for tests through audio cables.
 //! - `Rigctld`: the `T 1` and `T 0` commands of Hamlib `rigctld`, over TCP.
 //! - `Rts` and `Dtr`: a control line of a serial port.
+//! - `Cat`: the CAT command of the radio (`crate::cat`), which also gives the
+//!   frequency and the mode.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+
+use crate::cat::{Cat, Rig};
+
+/// The CAT port of the radio.
+pub type CatPort = Cat<Box<dyn serialport::SerialPort>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -15,13 +22,19 @@ pub enum Method {
     Rigctld(String),
     Rts(String),
     Dtr(String),
+    /// The radio, its serial port and the baud rate.
+    Cat(Rig, String, u32),
 }
 
 impl Method {
-    /// From the settings: `none`, `rigctld`, `rts` or `dtr`, and the address
-    /// or the port name.
-    pub fn from_parts(kind: &str, target: &str) -> Method {
+    /// From the settings: `none`, `rigctld`, `rts`, `dtr`, `ft710` or
+    /// `ic7300`, the address or the port name, and the CAT baud rate (0: the
+    /// default of the radio).
+    pub fn from_parts(kind: &str, target: &str, baud: u32) -> Method {
+        let cat = |rig: Rig| Method::Cat(rig, target.to_string(), if baud == 0 { rig.baud() } else { baud });
         match kind {
+            "ft710" => cat(Rig::Ft710),
+            "ic7300" => cat(Rig::Ic7300),
             "rigctld" => Method::Rigctld(if target.is_empty() { "127.0.0.1:4532".to_string() } else { target.to_string() }),
             "rts" => Method::Rts(target.to_string()),
             "dtr" => Method::Dtr(target.to_string()),
@@ -34,6 +47,7 @@ enum Line {
     None,
     Rig(TcpStream),
     Serial(Box<dyn serialport::SerialPort>, bool),
+    Cat(CatPort),
 }
 
 pub struct Ptt {
@@ -58,6 +72,17 @@ impl Ptt {
                 p.write_data_terminal_ready(false).map_err(|e| e.to_string())?;
                 Line::Serial(p, matches!(method, Method::Rts(_)))
             }
+            Method::Cat(rig, port, baud) => {
+                // A short read time limit: the CAT code waits by itself.
+                let mut p = serialport::new(port, *baud).timeout(Duration::from_millis(10)).open().map_err(|e| format!("{port}: {e}"))?;
+                // RTS and DTR down: a radio menu can make them key the radio.
+                p.write_request_to_send(false).map_err(|e| e.to_string())?;
+                p.write_data_terminal_ready(false).map_err(|e| e.to_string())?;
+                let mut cat = Cat::new(p, *rig);
+                // The radio must answer before the station uses it.
+                cat.freq().map_err(|e| format!("{} on {port} at {baud} baud: {e}", rig.name()))?;
+                Line::Cat(cat)
+            }
         };
         Ok(Ptt { line, keyed: false })
     }
@@ -76,9 +101,18 @@ impl Ptt {
             Line::Serial(port, rts) => {
                 if *rts { port.write_request_to_send(on) } else { port.write_data_terminal_ready(on) }.map_err(|e| e.to_string())?;
             }
+            Line::Cat(cat) => cat.ptt(on)?,
         }
         self.keyed = on;
         Ok(())
+    }
+
+    /// The radio, when the PTT is by CAT.
+    pub fn radio(&mut self) -> Option<&mut CatPort> {
+        match &mut self.line {
+            Line::Cat(cat) => Some(cat),
+            _ => None,
+        }
     }
 }
 

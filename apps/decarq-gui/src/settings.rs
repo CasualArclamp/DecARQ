@@ -14,12 +14,16 @@ pub struct Settings {
     pub output: String,
     /// Transmit audio level, 0 to 1.
     pub drive: f32,
-    /// `none`, `rigctld`, `rts` or `dtr`.
+    /// `none`, `rigctld`, `rts`, `dtr`, or CAT: `ft710` or `ic7300`.
     pub ptt: String,
     /// "host:port" for rigctld, or the serial port name.
     pub ptt_target: String,
     /// Time from PTT to the start of the audio, ms.
     pub tx_delay_ms: u32,
+    /// Baud rate of the CAT port; 0 is the default of the radio.
+    pub cat_baud: u32,
+    /// CAT: put the radio in its data mode (DATA-U, USB DATA) at the start.
+    pub data_mode: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +38,8 @@ impl Default for Settings {
             ptt: "none".to_string(),
             ptt_target: String::new(),
             tx_delay_ms: 100,
+            cat_baud: 0,
+            data_mode: true,
         }
     }
 }
@@ -64,6 +70,8 @@ impl Settings {
             "ptt" => self.ptt = v.to_string(),
             "ptt_target" => self.ptt_target = v.to_string(),
             "tx_delay_ms" => self.tx_delay_ms = v.parse().unwrap_or(self.tx_delay_ms).min(1000),
+            "cat_baud" => self.cat_baud = v.parse().unwrap_or(0),
+            "data_mode" => self.data_mode = v != "false",
             _ => {}
         }
     }
@@ -76,8 +84,8 @@ impl Settings {
         std::fs::write(
             p,
             format!(
-                "real={}\ncall={}\nto={}\ninput={}\noutput={}\ndrive={}\nptt={}\nptt_target={}\ntx_delay_ms={}\n",
-                self.real, self.call, self.to, self.input, self.output, self.drive, self.ptt, self.ptt_target, self.tx_delay_ms
+                "real={}\ncall={}\nto={}\ninput={}\noutput={}\ndrive={}\nptt={}\nptt_target={}\ntx_delay_ms={}\ncat_baud={}\ndata_mode={}\n",
+                self.real, self.call, self.to, self.input, self.output, self.drive, self.ptt, self.ptt_target, self.tx_delay_ms, self.cat_baud, self.data_mode
             ),
         )
     }

@@ -1355,3 +1355,34 @@ sound-card station calls it each 0.25 s while its listener holds a burst.
 - The display now keeps all symbols of a burst: up to 8960 OFDM cells (level 15), each MFSK bit and each DSSS symbol. Before, it kept 3000 or 6000.
 - The DSSS levels show their mode only when the receiver can identify the scrambling sequence, which needs part of the data.
 
+
+### Monitor clicks at the high levels
+
+Rory: "sometimes there is clicking sound on high modes", "its a rythmic clokc
+every 500ms". The cause was the live look. It ran on the audio thread, each
+0.25 s of a far burst. A look at the part that is in takes longer as the burst
+goes on. The table gives the time of each stop of the audio thread (measured,
+level 15, hm channel, 110 s run).
+
+| Stop | Time |
+|---|---|
+| Live look, start of a burst | 45 ms |
+| Live look, end of a burst | 125 to 140 ms |
+| Decode at the end of a burst | 130 to 340 ms |
+
+The monitor kept about 270 ms of audio on this computer, so this run had no
+gap. With more load on the CPU, the speakers ran dry at each look. Each hard
+stop and start of the sound was a click.
+
+The changes:
+
+- The live look runs on a thread of its own (`look.rs`). The audio thread gives the samples and continues. `Looker` holds the two values that the look needs, so the thread does not need the receiver.
+- The monitor starts to play with 0.4 s of audio in reserve. This covers the decode at the end of a burst.
+- If the monitor runs dry, the sound fades out in 5 ms and fades in again in 5 ms. A gap is then quiet and has no click.
+- The simulated clock catches up after a stop of up to 1 s (before: 200 ms), so the reserve comes back.
+
+After the change, a 110 s run had no stop of the audio thread during a far
+burst, no gap in the monitor audio and no energy above 5 kHz (the signal ends
+at about 2.9 kHz). The test `a_stall_in_the_audio_makes_no_click` feeds a tone
+with stops of 20 to 300 ms. The largest step between two output samples stays
+at the step of the tone itself.

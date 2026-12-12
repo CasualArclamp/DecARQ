@@ -17,8 +17,17 @@ const CENTRE_HZ: f64 = 1500.0;
 pub const MONITOR_TOP: f32 = 0.25;
 
 /// The most audio that waits for the speakers. More than this is dropped:
-/// the clock of the simulation can be faster than real time.
-const MONITOR_QUEUE: usize = 24_000;
+/// the clock of the simulation can be faster than real time. It holds the
+/// prefill and a catch-up after a stall.
+const MONITOR_QUEUE: usize = 72_000;
+/// The monitor starts to play when it has this much audio (0.4 s). The thread
+/// that makes the audio stops for up to about 0.3 s at the end of a burst:
+/// the decode of 12 to 14 frames took 250 to 300 ms (measured, levels 10 and
+/// 15). Without a reserve the speakers ran dry when the computer was busy,
+/// and each hard stop and start was a click.
+const PREFILL: usize = 19_200;
+/// Fade time at a start and at a stop of the monitor sound: 5 ms.
+const FADE: usize = 240;
 /// The transmit queue holds the longest burst (6.6 s) with a margin.
 const RADIO_QUEUE: usize = 480_000;
 
@@ -29,16 +38,19 @@ pub struct Shared {
     pub on: AtomicBool,
     volume: AtomicU32,
     max_queue: usize,
+    /// The monitor: prefill and fades. The radio output gets neither: a burst
+    /// goes into the queue whole, and the fades would change its edges.
+    smooth: bool,
 }
 
 impl Shared {
     pub fn new() -> Arc<Shared> {
-        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(false), volume: AtomicU32::new((0.3 * MONITOR_TOP).to_bits()), max_queue: MONITOR_QUEUE })
+        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(false), volume: AtomicU32::new((0.3 * MONITOR_TOP).to_bits()), max_queue: MONITOR_QUEUE, smooth: true })
     }
 
     /// The output to the radio: always on, `drive` from 0 to 1.
     pub fn radio(drive: f32) -> Arc<Shared> {
-        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(true), volume: AtomicU32::new(drive.to_bits()), max_queue: RADIO_QUEUE })
+        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(true), volume: AtomicU32::new(drive.to_bits()), max_queue: RADIO_QUEUE, smooth: false })
     }
 
     #[cfg(test)]
@@ -116,6 +128,75 @@ impl Feed {
     }
 }
 
+/// From the queue to the sound card rate, with linear interpolation. With
+/// `smooth`, it starts after `PREFILL` samples and fades in, and it fades out
+/// when the queue is about to run dry, so a gap in the audio has no click.
+struct Player {
+    step: f64,
+    smooth: bool,
+    pending: Vec<f32>,
+    pos: f64,
+    playing: bool,
+    gain: f32,
+}
+
+impl Player {
+    fn new(step: f64, smooth: bool) -> Player {
+        Player { step, smooth, pending: Vec::new(), pos: 0.0, playing: !smooth, gain: if smooth { 0.0 } else { 1.0 } }
+    }
+
+    fn play(&mut self, q: &mut VecDeque<f32>, frames: usize, out: &mut Vec<f32>) {
+        // Enough for this call and the fade after it.
+        let needed = (self.pos + self.step * frames as f64).ceil() as usize + 2 + if self.smooth { PREFILL } else { 0 };
+        if self.pending.len() < needed {
+            let take = (needed - self.pending.len()).min(q.len());
+            self.pending.extend(q.drain(..take));
+        }
+        let ramp = 1.0 / FADE as f32;
+        for _ in 0..frames {
+            let left = self.pending.len() as f64 - self.pos;
+            if self.smooth {
+                if !self.playing && left >= PREFILL as f64 {
+                    self.playing = true;
+                }
+                // Fade out while the last FADE samples play.
+                let ending = left < (FADE as f64 + 2.0) * self.step;
+                self.gain = if self.playing && !ending { (self.gain + ramp).min(1.0) } else { (self.gain - ramp).max(0.0) };
+                if ending && self.gain == 0.0 {
+                    self.playing = false;
+                }
+            }
+            let i = self.pos as usize;
+            let sample = if self.playing && i + 1 < self.pending.len() {
+                let frac = (self.pos - i as f64) as f32;
+                self.pending[i] * (1.0 - frac) + self.pending[i + 1] * frac
+            } else {
+                0.0
+            };
+            out.push(sample * self.gain);
+            if self.playing {
+                self.pos += self.step;
+            }
+        }
+        if self.smooth {
+            // The samples that did not play wait for the next start.
+            let used = (self.pos as usize).min(self.pending.len());
+            self.pending.drain(..used);
+            self.pos -= used as f64;
+        } else if self.pos as usize + 1 >= self.pending.len() {
+            // With nothing left to play, the position starts again at zero.
+            // If it did not, the silence would count as played audio, and the
+            // start of the next burst would be lost.
+            self.pending.clear();
+            self.pos = 0.0;
+        } else {
+            let used = self.pos as usize;
+            self.pending.drain(..used);
+            self.pos -= used as f64;
+        }
+    }
+}
+
 /// Opens an output device by name, or the default speakers. The stream plays
 /// while the value lives.
 pub fn open(shared: Arc<Shared>, device: Option<&str>) -> Result<(cpal::Stream, String), String> {
@@ -134,42 +215,18 @@ pub fn open(shared: Arc<Shared>, device: Option<&str>) -> Result<(cpal::Stream, 
         return Err(format!("{name}: sample format {:?} is not supported", config.sample_format()));
     }
     let channels = config.channels() as usize;
-    let step = RATE / f64::from(config.sample_rate());
-    let mut pending: Vec<f32> = Vec::new();
-    let mut pos = 0.0f64;
+    let mut player = Player::new(RATE / f64::from(config.sample_rate()), shared.smooth);
+    let mut mono = Vec::new();
     let stream = device
         .build_output_stream(
             config.config(),
             move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 let frames = out.len() / channels;
-                let needed = (pos + step * frames as f64).ceil() as usize + 2;
-                if pending.len() < needed {
-                    let mut q = shared.queue.lock().unwrap();
-                    let take = (needed - pending.len()).min(q.len());
-                    pending.extend(q.drain(..take));
-                }
+                mono.clear();
+                player.play(&mut shared.queue.lock().unwrap(), frames, &mut mono);
                 let volume = if shared.on.load(Ordering::Relaxed) { shared.volume() } else { 0.0 };
-                for frame in out.chunks_mut(channels) {
-                    let i = pos as usize;
-                    let sample = if i + 1 < pending.len() {
-                        let frac = (pos - i as f64) as f32;
-                        pending[i] * (1.0 - frac) + pending[i + 1] * frac
-                    } else {
-                        0.0
-                    };
-                    frame.fill((sample * volume).clamp(-1.0, 1.0));
-                    pos += step;
-                }
-                // With nothing left to play, the position starts again at
-                // zero. If it did not, the silence would count as played
-                // audio, and the start of the next burst would be lost.
-                if pos as usize + 1 >= pending.len() {
-                    pending.clear();
-                    pos = 0.0;
-                } else {
-                    let used = pos as usize;
-                    pending.drain(..used);
-                    pos -= used as f64;
+                for (frame, &v) in out.chunks_mut(channels).zip(&mono) {
+                    frame.fill((v * volume).clamp(-1.0, 1.0));
                 }
             },
             |e| eprintln!("audio output error: {e}"),
@@ -183,6 +240,37 @@ pub fn open(shared: Arc<Shared>, device: Option<&str>) -> Result<(cpal::Stream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tone that comes in chunks with stalls of 20 to 300 ms between
+    /// them, as the engine gives it. The largest step from one output
+    /// sample to the next stays at the step of the tone itself: no click.
+    /// Before, a stall made a step of up to the full amplitude.
+    #[test]
+    fn a_stall_in_the_audio_makes_no_click() {
+        let tone = |n: usize, at: usize| -> Vec<f32> { (at..at + n).map(|k| 0.5 * (std::f32::consts::TAU * 1500.0 * k as f32 / 48_000.0).sin()).collect() };
+        let max_step_tone = 0.5 * std::f32::consts::TAU * 1500.0 / 48_000.0;
+        let mut player = Player::new(1.0, true);
+        let mut q = VecDeque::new();
+        let mut out = Vec::new();
+        let mut made = 0;
+        // Each period of 10 ms the engine gives 10 ms of audio, except in a
+        // stall; after a stall it catches up.
+        let stalls = [(50, 2), (120, 15), (200, 30), (260, 6)];
+        for period in 0..400 {
+            let stalled = stalls.iter().any(|&(at, len)| period >= at && period < at + len);
+            if !stalled {
+                let behind = (period + 1) * 480 - made;
+                q.extend(tone(behind, made));
+                made += behind;
+            }
+            player.play(&mut q, 480, &mut out);
+        }
+        let worst = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(worst <= max_step_tone * 1.05, "{worst} {max_step_tone}");
+        // The sound plays after the prefill: most of it comes out.
+        let heard = out.iter().filter(|v| v.abs() > 1e-6).count();
+        assert!(heard > out.len() * 8 / 10, "{heard} of {}", out.len());
+    }
 
     /// A baseband tone at +300 Hz comes out at 1800 Hz with its level kept,
     /// and the first image (12 000 - 1800 Hz) is more than 40 dB down.

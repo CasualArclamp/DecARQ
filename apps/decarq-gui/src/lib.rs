@@ -21,8 +21,10 @@
 
 mod app;
 mod audio;
+mod cat;
 mod engine;
 mod host;
+mod look;
 mod ptt;
 mod real;
 mod settings;

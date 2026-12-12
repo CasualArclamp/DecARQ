@@ -57,8 +57,23 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let (_out, out_name) = monitor::open(radio.clone(), (!cfg.output.is_empty()).then_some(cfg.output.as_str()))?;
     let mut feed = Feed::new(radio.clone());
     let mut speaker = Feed::new(monitor);
-    let method = Method::from_parts(&cfg.ptt, &cfg.ptt_target);
+    let method = Method::from_parts(&cfg.ptt, &cfg.ptt_target, cfg.cat_baud);
     let mut ptt = Ptt::open(&method)?;
+    // CAT: the data mode at the start, then the frequency each second while
+    // the station does not send.
+    let mut cat_note: Option<String> = None;
+    let mut mode = "";
+    if let Some(r) = ptt.radio() {
+        if cfg.data_mode {
+            match r.set_data_mode() {
+                Ok(()) => mode = r.rig.data_mode(),
+                Err(why) => cat_note = Some(why),
+            }
+        }
+        view.lock().unwrap().radio = Some(crate::engine::RadioView { name: r.rig.name(), hz: r.freq().ok(), mode, error: cat_note.clone() });
+    }
+    let mut tune: Option<u64> = None;
+    let mut cat_at = 0.0f64;
     // `DECARQ_LOG=file`: the burst log goes to this file too, for a run with
     // nobody at the keyboard.
     let file = std::env::var_os("DECARQ_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
@@ -93,6 +108,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let mut heard_at = -1.0f64;
     // The live display: a look at the burst that comes in, each 0.25 s.
     let mut live: Option<decarq_link::Live> = None;
+    let mut look = crate::look::Look::new();
     let mut peek_at = 0.0f64;
     let mut inbox: Vec<u8> = Vec::new();
     let mut history: VecDeque<(f64, usize)> = VecDeque::new();
@@ -114,6 +130,8 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 }
                 Ok(Cmd::Disconnect) => st.disconnect(now),
                 Ok(Cmd::Limit(out, inn)) => st.limit(out, inn),
+                // The radio changes frequency only while it does not send.
+                Ok(Cmd::Tune(hz)) => tune = Some(hz),
                 Ok(Cmd::Send(text)) => {
                     if st.send(format!("{text}\n").as_bytes(), now) {
                         view.lock().unwrap().terminal.push((true, text));
@@ -123,6 +141,31 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
             }
+        }
+
+        // ---- CAT: a new frequency, and a look at the dial each second.
+        if tx.is_none()
+            && !ptt.keyed
+            && (tune.is_some() || now - cat_at >= 1.0)
+            && let Some(r) = ptt.radio()
+        {
+            cat_at = now;
+            let mut error = None;
+            if let Some(hz) = tune.take() {
+                match r.set_freq(hz) {
+                    Ok(()) => log(now, format!("{}: {:.3} kHz", r.rig.name(), hz as f64 / 1e3)),
+                    Err(why) => error = Some(why),
+                }
+            }
+            let hz = r.freq().map_err(|why| error.get_or_insert(why).clone()).ok();
+            let name = r.rig.name();
+            if error.is_some() && error != cat_note {
+                log(now, format!("CAT: {}", error.clone().unwrap_or_default()));
+            }
+            cat_note.clone_from(&error);
+            let mut v = view.lock().unwrap();
+            let old = v.radio.as_ref().and_then(|x| x.hz);
+            v.radio = Some(crate::engine::RadioView { name, hz: hz.or(old), mode, error });
         }
 
         // ---- Applications on the TCP ports.
@@ -177,13 +220,22 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 for chunk in x.chunks(1200) {
                     if ear.push(&mut st, chunk, now) {
                         live = None;
+                        look.clear();
                     }
                 }
                 if !ear.busy() {
                     live = None;
-                } else if now - peek_at >= 0.25 {
-                    peek_at = now;
-                    live = st.peek(ear.samples());
+                    look.clear();
+                } else {
+                    if let Some(x) = look.take() {
+                        live = x;
+                    }
+                    if now - peek_at >= 0.25
+                        && let Some(looker) = st.looker()
+                    {
+                        peek_at = now;
+                        look.ask(looker, ear.samples());
+                    }
                 }
                 speaker.push(&x, 1.0);
                 new_rows.extend(fall.push(&x, true));

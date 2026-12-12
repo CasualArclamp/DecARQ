@@ -1053,77 +1053,12 @@ impl Receiver {
     /// Looks at a data burst that is still coming in, for a display only: it
     /// changes nothing. Gives `None` before the header is in.
     pub fn peek(&self, rx: &[C32]) -> Option<Live> {
-        if let Ok(f) = hop::find(rx) {
-            let w = u32::from(f.word);
-            if w >> 11 != 0 {
-                return None;
-            }
-            let (level, guard) = match w >> 7 & 7 {
-                7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
-                c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
-            };
-            let l = LEVELS.get(level)?;
-            let frames = frames_of(l, (w >> 5 & 3) as u8);
-            let total = frames * l.frame_bits();
-            let have = rx.len().saturating_sub(f.body);
-            let mut live = Live { level, guard, frames, repeat: (w & 3) as u8, points: Vec::new(), bits: (0, total) };
-            if let Some(m) = l.mfsk_guard(guard) {
-                let nb = bits_in(total, have, |b| m.burst_len(b));
-                if nb > 0 {
-                    let part = hop::derotate(rx, f.body, m.burst_len(nb), f.offset_hz);
-                    live.points = m.points(&part, nb, nb);
-                }
-                live.bits.0 = nb;
-            } else if let Some(m) = l.sofdm() {
-                let from = f.body.saturating_sub(sofdm::SEARCH);
-                let nb = bits_in(total, rx.len() - from, |b| m.burst_len(b) + 2 * sofdm::SEARCH);
-                if nb > 0 {
-                    live.points = m.receive(&hop::derotate(rx, from, m.burst_len(nb) + 2 * sofdm::SEARCH, f.offset_hz), nb).points;
-                }
-                live.bits.0 = nb;
-            }
-            return Some(live);
-        }
-        for short in [self.expects_short(), !self.expects_short()] {
-            let pre = ack_preamble(self.profile, short);
-            let Some((mf, s)) = acquire(&pre, rx) else { continue };
-            if short && longer(&pre, &mf, &s) {
-                continue;
-            }
-            let ofdm = data_codes(short, 1);
-            let code = if ofdm.is_empty() { None } else { detect(&pre, &mf, &s, &ofdm, HEADER_CHIPS, HEADER_P_FALSE) }
-                .or_else(|| identify(&pre, &mf, &s, &data_codes(short, 0), 6000).filter(|x| x.1 >= 1.25).map(|x| x.0))?;
-            let level = (code >> 4 & 31) as usize;
-            let l = LEVELS.get(level)?;
-            let frames = frames_of(l, (code >> 10 & 3) as u8);
-            let total = frames * l.frame_bits();
-            let guard = guard_of(code);
-            let mut live = Live { level, guard, frames, repeat: (code & 3) as u8, points: Vec::new(), bits: (0, total) };
-            let sps = pre.profile.sps();
-            if let Some(wave) = l.fast_wave_guard(guard) {
-                let head = (pre.chip_count() + HEADER_CHIPS + 2 * decarq_phy::pulse::SPAN) * sps;
-                let have = rx.len().saturating_sub(s.origin + head);
-                let nb = bits_in(total, have, |b| wave.ofdm_len(b));
-                if nb > 0
-                    && let Some((_, _, points)) = ofdm_part(&wave, rx, &pre, &s, nb)
-                {
-                    live.points = points;
-                }
-                live.bits.0 = nb;
-            } else {
-                let modem = modem(self.profile, level, code);
-                let have = mf.len().saturating_sub(s.origin);
-                let nb = bits_in(total, have, |b| modem.burst_len(b));
-                if nb > 0
-                    && let Some((_, points)) = modem.demodulate_points(&mf, &s, nb, modem.pilot_window(&s), nb)
-                {
-                    live.points = points;
-                }
-                live.bits.0 = nb;
-            }
-            return Some(live);
-        }
-        None
+        self.looker().look(rx)
+    }
+
+    /// What [`Receiver::peek`] needs, as a value that another thread can own.
+    pub fn looker(&self) -> Looker {
+        Looker { profile: self.profile, short: self.expects_short() }
     }
 
     /// Takes in an MFSK data burst that starts with the tone pattern.
@@ -1357,6 +1292,93 @@ impl Receiver {
     }
 }
 
+
+/// The live look at a burst that is still coming in (see [`Receiver::peek`]).
+/// The look takes up to about 130 ms at the end of a long burst (measured on
+/// level 15, long guard), so the window does it on a thread of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Looker {
+    profile: Profile,
+    /// The receiver expects the short preamble first.
+    short: bool,
+}
+
+impl Looker {
+    pub fn look(self, rx: &[C32]) -> Option<Live> {
+        if let Ok(f) = hop::find(rx) {
+            let w = u32::from(f.word);
+            if w >> 11 != 0 {
+                return None;
+            }
+            let (level, guard) = match w >> 7 & 7 {
+                7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
+                c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
+            };
+            let l = LEVELS.get(level)?;
+            let frames = frames_of(l, (w >> 5 & 3) as u8);
+            let total = frames * l.frame_bits();
+            let have = rx.len().saturating_sub(f.body);
+            let mut live = Live { level, guard, frames, repeat: (w & 3) as u8, points: Vec::new(), bits: (0, total) };
+            if let Some(m) = l.mfsk_guard(guard) {
+                let nb = bits_in(total, have, |b| m.burst_len(b));
+                if nb > 0 {
+                    let part = hop::derotate(rx, f.body, m.burst_len(nb), f.offset_hz);
+                    live.points = m.points(&part, nb, nb);
+                }
+                live.bits.0 = nb;
+            } else if let Some(m) = l.sofdm() {
+                let from = f.body.saturating_sub(sofdm::SEARCH);
+                let nb = bits_in(total, rx.len() - from, |b| m.burst_len(b) + 2 * sofdm::SEARCH);
+                if nb > 0 {
+                    live.points = m.receive(&hop::derotate(rx, from, m.burst_len(nb) + 2 * sofdm::SEARCH, f.offset_hz), nb).points;
+                }
+                live.bits.0 = nb;
+            }
+            return Some(live);
+        }
+        for short in [self.short, !self.short] {
+            let pre = ack_preamble(self.profile, short);
+            let Some((mf, s)) = acquire(&pre, rx) else { continue };
+            if short && longer(&pre, &mf, &s) {
+                continue;
+            }
+            let ofdm = data_codes(short, 1);
+            let code = if ofdm.is_empty() { None } else { detect(&pre, &mf, &s, &ofdm, HEADER_CHIPS, HEADER_P_FALSE) }
+                .or_else(|| identify(&pre, &mf, &s, &data_codes(short, 0), 6000).filter(|x| x.1 >= 1.25).map(|x| x.0))?;
+            let level = (code >> 4 & 31) as usize;
+            let l = LEVELS.get(level)?;
+            let frames = frames_of(l, (code >> 10 & 3) as u8);
+            let total = frames * l.frame_bits();
+            let guard = guard_of(code);
+            let mut live = Live { level, guard, frames, repeat: (code & 3) as u8, points: Vec::new(), bits: (0, total) };
+            let sps = pre.profile.sps();
+            if let Some(wave) = l.fast_wave_guard(guard) {
+                let head = (pre.chip_count() + HEADER_CHIPS + 2 * decarq_phy::pulse::SPAN) * sps;
+                let have = rx.len().saturating_sub(s.origin + head);
+                let nb = bits_in(total, have, |b| wave.ofdm_len(b));
+                if nb > 0
+                    && let Some((_, _, points)) = ofdm_part(&wave, rx, &pre, &s, nb)
+                {
+                    live.points = points;
+                }
+                live.bits.0 = nb;
+            } else {
+                let modem = modem(self.profile, level, code);
+                let have = mf.len().saturating_sub(s.origin);
+                let nb = bits_in(total, have, |b| modem.burst_len(b));
+                if nb > 0
+                    && let Some((_, points)) = modem.demodulate_points(&mf, &s, nb, modem.pilot_window(&s), nb)
+                {
+                    live.points = points;
+                }
+                live.bits.0 = nb;
+            }
+            return Some(live);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1399,3 +1421,5 @@ mod tests {
         }
     }
 }
+
+
