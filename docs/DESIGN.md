@@ -879,7 +879,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.2 | Probe and sounding, DSSS levels | Done, without FEC |
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected, four OFDM levels in the ladder and the ARQ. |
-| M1.5 | MFSK levels | Modem done and measured. Open: sync, ACK and the link for flutter paths. |
+| M1.5 | MFSK levels | Modem measured, and in the link as levels 16 to 18. Open: a connect burst for flutter paths. |
 | M1.6 | ARQ with incremental redundancy and rate control | Done on 15 levels, with connect, turn and disconnect. See the open lists in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
@@ -992,3 +992,46 @@ Mail between stations through a mailbox station is built (`decarq-mailbox`, `dec
 - **Stream load:** the stream receiver examined its full buffer each 0.2 s. Near the end of a 6 s burst, one look took up to 170 ms (measured). The header gives the length of the burst, so the receiver now waits for the end. Measured on a 40 000 byte transfer at 30 dB on AWGN: the receive load fell from 14 % to 3 %, and the session time stayed at 67 s.
 - **Decode time:** the frames of a burst now decode on one thread each. A failed burst of 5 frames stopped the receiver for about 1 s before (seen in the window). Measured after the change on the disturbed channel: 190 ms at most for a burst of 4 to 12 frames.
 - **Margin of level 1:** the window showed a margin above 100 dB at level 1, because that level had a placeholder limit of -99 dB. The limit is now -14 dB: level 1 has less than 5 % repeats there (measured on AWGN, 600 s).
+
+### The MFSK levels in the link
+
+The ladder has 18 levels: 6 DSSS, 9 OFDM, then 3 MFSK (the flutter family).
+
+| Level | Tones | Frame | Payload rate on the air |
+|---|---|---|---|
+| 16 | 32 | short | 61 bit/s |
+| 17 | 16 | short | 85 bit/s |
+| 18 | 16 | long | 182 bit/s |
+
+- **Burst:** the long preamble, a pilot-only header of 512 chips, then the tones through the band filter.
+- **Family choice:** the receiver makes it. It goes to MFSK when the smoothed Doppler spread of the long preambles is above 12 Hz. It also goes there after two coherent bursts in sequence that it cannot read, with a spread above 10 Hz. It goes back below 10 Hz. All three figures are draft.
+- **Sender:** a change of family applies at once, not after four bursts.
+- **Code numbers:** the level field has 5 bits in the data header, the ACK, the turn burst and the control burst.
+- **Limits of the operator:** they name a coherent level. An MFSK level stays if its rate is not above the rate of the limit.
+- **Display:** an MFSK burst shows two bands of bit decisions. The colour is from the mean distance of the points to their band.
+
+Faults found on the 25 Hz flutter channel, and the corrections:
+
+- The sounding finds the end of the preamble from the sign changes between code periods of 31.5 ms. The channel does not hold still that long, so the start of the burst was wrong by 1 to 8 periods on about half of the bursts (measured). For the MFSK header and for the ACK on an MFSK link, the receiver now tries the periods near the start, with 16 chips in each block.
+- A start before the first sample gave no sounding. The sounding now keeps such a preamble.
+- In stream mode, the receiver sent the ACK for a repeat of delivered data at once, while the burst was still on the air. It now waits for the end of the burst.
+
+Measured, `decarq arq`, rate control, 400 s for each point, payload bit/s. "Before" is the coherent link alone.
+
+| Channel | -4 dB | 2 dB | 8 dB | 14 dB |
+|---|---|---|---|---|
+| Auroral flutter (25 Hz), before | 13 | 33 | 69 | 54 |
+| Auroral flutter (25 Hz) | 35 | 109 | 111 | 112 |
+| High-latitude disturbed (7 ms, 30 Hz) | 29 | 84 | 113 | 113 |
+| High-latitude moderate (10 Hz) | 63 | 281 | 574 | 676 |
+| Mid-latitude moderate | 113 | 372 | 1118 | 1953 |
+| AWGN | 270 | 663 | 1696 | 3472 |
+
+No run gave a wrong byte. The last three channels stay at the coherent levels, with the rates as before.
+
+Open:
+
+- **The connect burst is coherent.** On the flutter channel 1 call of 3 connected (8 tries each, 12 dB). A connect burst that works by tone power is necessary.
+- **Stream mode on flutter channels.** A session at 8 dB completed in 335 s with 7 collisions. On the 7 ms, 30 Hz channel it did not complete.
+- The top MFSK level gives 112 bit/s in the link. A level with a higher code rate or two frames is possible above about 0 dB.
+- The preamble needs a mark that a fast channel does not destroy. The search of the near periods is a repair, not a design.

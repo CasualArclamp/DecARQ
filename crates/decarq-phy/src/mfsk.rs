@@ -47,6 +47,58 @@ impl Mfsk {
         (k as f64 - (self.tones - 1) as f64 / 2.0) * self.spacing_hz()
     }
 
+    /// Samples of a burst of `nbits` bits.
+    pub fn burst_len(&self, nbits: usize) -> usize {
+        nbits.div_ceil(self.bits()) * self.symbol_len()
+    }
+
+    /// Points for a display, one for each bit: two bands, as on an FSK tuning
+    /// display. Across: the place of the bit in the burst. Up: the decision,
+    /// (P0 - P1) / (P0 + P1), where P0 and P1 are the strongest tone powers
+    /// among the tones with that bit at 0 and at 1. A clean signal gives two
+    /// thin bands near the top and the bottom; noise fills the space between.
+    pub fn points(&self, rx: &[C32], nbits: usize, max: usize) -> Vec<C32> {
+        let b = self.bits();
+        let period = self.period();
+        let symbols = nbits.div_ceil(b);
+        let stride = (symbols * b).div_ceil(max.max(1)).max(1);
+        let mut out = Vec::new();
+        for s in 0..symbols {
+            let start = s * self.symbol_len() + self.guard;
+            let Some(part) = rx.get(start..start + period) else { break };
+            let power: Vec<f32> = (0..self.tones)
+                .map(|k| {
+                    part.iter()
+                        .enumerate()
+                        .map(|(n, v)| {
+                            let a = -TAU * self.tone_hz(k) * n as f64 / FS;
+                            v * C32::new(a.cos() as f32, a.sin() as f32)
+                        })
+                        .sum::<C32>()
+                        .norm_sqr()
+                })
+                .collect();
+            for i in 0..b {
+                let index = s * b + i;
+                if !index.is_multiple_of(stride) {
+                    continue;
+                }
+                // The label of tone k is its Gray code; bit i is from the top.
+                let (mut p0, mut p1) = (0f32, 0f32);
+                for (k, &p) in power.iter().enumerate() {
+                    if ((k ^ (k >> 1)) >> (b - 1 - i)) & 1 == 0 {
+                        p0 = p0.max(p);
+                    } else {
+                        p1 = p1.max(p);
+                    }
+                }
+                let x = 2.0 * index as f32 / (symbols * b) as f32 - 1.0;
+                out.push(C32::new(0.95 * x, 0.8 * (p0 - p1) / (p0 + p1).max(1e-30)));
+            }
+        }
+        out
+    }
+
     /// Bits to samples. A tone number is the Gray code of its bits, so the tone
     /// next to the right one gives one wrong bit. The phase is continuous.
     pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {

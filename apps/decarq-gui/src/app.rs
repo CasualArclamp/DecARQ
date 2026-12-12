@@ -67,6 +67,7 @@ fn level_name(i: usize) -> String {
     let wave = match l.wave {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
+        Wave::Mfsk { tones, .. } => format!("MFSK {tones}"),
     };
     format!("{}, {wave}", i + 1)
 }
@@ -110,8 +111,8 @@ impl App {
             snr,
             speed,
             auto,
-            max_out: decarq_link::LEVELS.len() - 1,
-            max_in: decarq_link::LEVELS.len() - 1,
+            max_out: decarq_link::FIRST_MFSK - 1,
+            max_in: decarq_link::FIRST_MFSK - 1,
             auto_step: 0,
             draft: settings.clone(),
             settings,
@@ -446,11 +447,19 @@ impl App {
         p.line_segment([sq.left_center(), sq.right_center()], Stroke::new(1.0, EDGE));
         // Scale: the corner point of 256QAM is at 1.15 for unit mean power.
         let scale = side / 2.0 / 1.45;
-        let (points, colour) = match (other, r) {
+        let (points, mut colour) = match (other, r) {
             (Some(h), _) => (&h.points, GOOD),
             (None, Some(r)) => (&r.points, if r.frames_ok == r.frames { GOOD } else { WARN }),
             _ => return,
         };
+        // An MFSK burst shows two bands of bit decisions, at +0.8 and -0.8.
+        // The colour is from the mean distance of the points to their band.
+        let mfsk = other.is_none() && r.is_some_and(|r| matches!(LEVELS.get(r.level).map(|l| l.wave), Some(Wave::Mfsk { .. })));
+        let scale = if mfsk { side / 2.0 / 1.0 } else { scale };
+        if mfsk && !points.is_empty() {
+            let far = points.iter().map(|z| (0.8 - z.im.abs()).abs() / 0.8).sum::<f32>() / points.len() as f32;
+            colour = if far < 0.2 { GOOD } else if far < 0.45 { WARN } else { BAD };
+        }
         for z in points {
             let q = pos2(sq.center().x + z.re * scale, sq.center().y - z.im * scale);
             if sq.contains(q) {
@@ -613,19 +622,20 @@ impl App {
     }
 
     pub fn set_limits(&mut self, out: usize, inn: usize) {
-        let top = decarq_link::LEVELS.len() - 1;
+        let top = decarq_link::FIRST_MFSK - 1;
         (self.max_out, self.max_in) = (out.min(top), inn.min(top));
         self.send(Cmd::Limit(self.max_out, self.max_in));
     }
 
     /// Two lists for the highest level that the operator permits, out and in.
     fn limits(&mut self, ui: &mut Ui) {
-        let top = decarq_link::LEVELS.len() - 1;
+        let top = decarq_link::FIRST_MFSK - 1;
         let name = |i: usize| {
             let l = &decarq_link::LEVELS[i];
             let wave = match l.wave {
                 decarq_link::Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
                 decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
+                decarq_link::Wave::Mfsk { tones, .. } => format!("MFSK {tones}"),
             };
             let text = format!("Level {}: {wave}, {:.0} bit/s", i + 1, l.net_rate(decarq_core::Profile::P2400));
             if i == top { format!("No limit ({text})") } else { text }

@@ -172,11 +172,20 @@ pub fn tone(pre: &Preamble, code: u32, chips: usize) -> Vec<C32> {
 /// Chips that are added in phase. The channel must hold still this long.
 const BLOCK: usize = 256;
 
+/// The block for a channel that changes fast (8 ms): for the flutter levels.
+/// It costs sensitivity, because more block powers add their noise.
+pub const BLOCK_FAST: usize = 16;
+
 /// The pilot energy that each of `codes` gives in the first `chips` data chips,
 /// largest first, and the number of terms in each sum (blocks times fingers).
 /// The terms add as powers, so the result needs no channel estimate and no
 /// phase tracking.
 pub fn scores(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize) -> Option<(Vec<(f32, u32)>, usize)> {
+    scores_block(pre, mf, s, codes, chips, BLOCK)
+}
+
+/// As [`scores`], with `block` chips added in phase.
+pub fn scores_block(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, block: usize) -> Option<(Vec<(f32, u32)>, usize)> {
     let sps = pre.profile.sps();
     let fingers = s.fingers(sps, 8);
     let first = s.origin as isize + (pre.chip_count() * sps) as isize;
@@ -206,8 +215,8 @@ pub fn scores(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: us
             let score: f32 = rx
                 .iter()
                 .map(|z| {
-                    z.chunks(BLOCK)
-                        .zip(scr.chunks(BLOCK))
+                    z.chunks(block)
+                        .zip(scr.chunks(block))
                         .map(|(a, b)| a.iter().zip(b).map(|(x, c)| x * c.conj()).sum::<C32>().norm_sqr())
                         .sum::<f32>()
                 })
@@ -216,7 +225,7 @@ pub fn scores(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: us
         })
         .collect();
     scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Some((scores, rx.len() * chips.div_ceil(BLOCK)))
+    Some((scores, rx.len() * chips.div_ceil(block)))
 }
 
 /// Which scrambling sequence a burst has: the pilot comes out of the noise with
@@ -237,7 +246,12 @@ pub fn identify(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: 
 /// alone gives its energy with a probability below `p_false` (derived: with
 /// noise only, a sum of n block powers has a gamma distribution of order n).
 pub fn detect(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, p_false: f64) -> Option<u32> {
-    let (scores, terms) = scores(pre, mf, s, codes, chips)?;
+    detect_block(pre, mf, s, codes, chips, p_false, BLOCK)
+}
+
+/// As [`detect`], with `block` chips added in phase.
+pub fn detect_block(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, p_false: f64, block: usize) -> Option<u32> {
+    let (scores, terms) = scores_block(pre, mf, s, codes, chips, block)?;
     let noise = scores[1..].iter().map(|x| f64::from(x.0)).sum::<f64>() / (scores.len() - 1) as f64 / terms as f64;
     let x = f64::from(scores[0].0) / noise.max(1e-30);
     // P(gamma of order n > x) = exp(-x) * sum of x^i / i! for i < n.

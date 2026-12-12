@@ -102,13 +102,14 @@ pub fn run(setup: &Setup) -> Outcome {
             out.no_burst += 1;
         }
         let mut heard = None;
+        let flutter = sender.flutter();
         let ack = reply.and_then(|(a, fast)| {
             let rxa = pass(&mut back, &a.burst(setup.profile, fast), snr_db, setup.seed.wrapping_add(n * 2 + 1));
             if setup.record {
                 heard = Some(rxa.clone());
             }
             let mut found = false;
-            let got = if fast == asked { Ack::receive(setup.profile, &rxa, fast, &mut found) } else { None };
+            let got = if fast == asked { Ack::receive(setup.profile, &rxa, fast, flutter, &mut found) } else { None };
             if got.is_none() {
                 if found { out.ack_not_decoded += 1 } else { out.no_ack_preamble += 1 }
             }
@@ -280,11 +281,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_flutter_link_goes_to_the_mfsk_levels() {
+        // One path with a Doppler spread of 25 Hz: the coherent levels fail.
+        let model = decarq_chan::model("flutter").unwrap();
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 8.0, seconds: 200.0, level: None, seed: 1, ramp_db: 0.0, record: false });
+        assert_eq!(o.wrong_bytes, 0);
+        assert!(o.at_level[crate::FIRST_MFSK..].iter().sum::<usize>() > 15, "{o:?}");
+        assert!(o.throughput() > 80.0, "{o:?}");
+    }
+
+    #[test]
     fn a_strong_steady_link_delivers_right_data_at_the_top_level() {
         let model = decarq_chan::model("awgn").unwrap();
         let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 32.0, seconds: 150.0, level: None, seed: 1, ramp_db: 0.0, record: false });
         assert_eq!(o.wrong_bytes, 0);
-        assert!(o.at_level[LEVELS.len() - 1] > 3, "{o:?}");
+        assert!(o.at_level[crate::FIRST_MFSK - 1] > 3, "{o:?}");
         assert!(o.throughput() > 4000.0, "{o:?}");
     }
 

@@ -346,7 +346,13 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
             best_q = (m.norm(), q, m);
         }
     }
-    let (_, q, m) = best_q;
+    let (_, mut q, m) = best_q;
+    // On a channel that changes within a period, the sign changes do not show
+    // and `q` is a guess. It must not put the start before the samples: the
+    // caller can try the periods near the start, but not with no sounding.
+    while a + q * (n as isize) < 0 {
+        q += 1;
+    }
     let fine = f64::from(m.arg()) / (TAU * t_period);
 
     // ---- 4. The final responses: signs and the fine offset removed. Only the
@@ -358,7 +364,8 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     let (from, to) = if w >= 8 { (1, w - 1) } else { (0, total) };
     for (p, &sign) in signs.iter().enumerate().take(to).skip(from) {
         let r = rot(-TAU * fine * t_period * p as f64) * sign;
-        let mut h: Vec<C32> = at(q + p as isize)?.iter().map(|v| v * r).collect();
+        let Some(x) = at(q + p as isize) else { continue };
+        let mut h: Vec<C32> = x.iter().map(|v| v * r).collect();
         // Away from a path, an m-sequence gives the constant -(sum of the path
         // gains) / l. Take that off (the median is not moved by the few peaks), or
         // it sets a floor under the noise measurement at high SNR.
@@ -368,6 +375,9 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
         g.push(h);
     }
     let used = g.len();
+    if used == 0 {
+        return None;
+    }
     let mut pdp: Vec<f32> = (0..n).map(|i| g.iter().map(|h| h[i].norm_sqr()).sum::<f32>() / used as f32).collect();
     let v = median(&pdp);
     let top = pdp.iter().cloned().fold(0f32, f32::max) - v;

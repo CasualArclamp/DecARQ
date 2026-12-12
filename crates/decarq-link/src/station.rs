@@ -14,10 +14,10 @@
 //! The station has no clock of its own: the caller gives it the time, asks
 //! it for a burst at its deadline, and gives it what the radio heard.
 
-use crate::{ACK_P_FALSE, Ack, DataReport, FAST_ACK_SNR_DB, LEVELS, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
+use crate::{Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
 use decarq_core::{C32, FS, Profile};
 use decarq_fec::frame::{Frame, FrameType};
-use decarq_phy::dsss::{Dsss, detect, identify, tone};
+use decarq_phy::dsss::{Dsss, identify, tone};
 use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
 
 /// Time for a radio to go from transmit to receive or back (DESIGN.md: the
@@ -26,7 +26,7 @@ pub const SWITCH_S: f64 = 0.15;
 /// Allowance for the delay of the path and of the filters, s.
 const AIR_S: f64 = 0.2;
 /// The longest data burst, s (a test checks it).
-pub const MAX_BURST_S: f64 = 6.6;
+pub const MAX_BURST_S: f64 = 7.0;
 /// How long a station waits for an answer to its turn burst: the other station
 /// can answer with the longest data burst, and this station must not send
 /// while that burst is on the air.
@@ -45,9 +45,9 @@ const SEND_TRIES: u32 = 20;
 const TURN_AFTER: u32 = 8;
 
 /// Sequence numbers of the turn burst: 1 bit class, 4 bits level.
-const TURN_CODE: u32 = 8192;
+const TURN_CODE: u32 = 32768;
 /// Sequence numbers of the control frames: 2 bits kind, 4 bits level.
-const CTRL_CODE: u32 = 8192 + 256;
+const CTRL_CODE: u32 = 32768 + 256;
 /// A control burst is two tiny frames, with the spread factor of level 1.
 const CTRL_SF: usize = 12;
 const CTRL_BITS: usize = 256;
@@ -108,7 +108,7 @@ pub struct Control {
 
 impl Control {
     fn code(kind: Kind, level: u8) -> u32 {
-        CTRL_CODE + ((kind as u32) << 4 | u32::from(level & 15))
+        CTRL_CODE + ((kind as u32) << 5 | u32::from(level & 31))
     }
 
     fn modem(profile: Profile, code: u32) -> Dsss {
@@ -132,7 +132,7 @@ impl Control {
 
     /// Sequence numbers of some kinds.
     fn codes(kinds: &[Kind]) -> Vec<u32> {
-        kinds.iter().flat_map(|&k| (0..16).map(move |l| Control::code(k, l))).collect()
+        kinds.iter().flat_map(|&k| (0..crate::LEVELS.len() as u8).map(move |l| Control::code(k, l))).collect()
     }
 
     /// The frames of a burst with a known sequence number.
@@ -149,7 +149,7 @@ impl Control {
         let to = unpack_call(&frame.decode(&plain[..CTRL_BITS])?)?;
         let from = unpack_call(&frame.decode(&plain[CTRL_BITS..])?)?;
         let word = code - CTRL_CODE;
-        Some((Control { kind: *KINDS.get((word >> 4) as usize)?, level: (word & 15) as u8, to, from }, points))
+        Some((Control { kind: *KINDS.get((word >> 5) as usize)?, level: (word & 31) as u8, to, from }, points))
     }
 
     /// A control burst of one of `kinds` in what a station heard.
@@ -271,7 +271,7 @@ impl Station {
             state: State::Idle,
             tx: Sender::new(profile, 0),
             rx: Receiver::new(profile),
-            limits: (LEVELS.len() - 1, LEVELS.len() - 1),
+            limits: (crate::FIRST_MFSK - 1, crate::FIRST_MFSK - 1),
             deadline: None,
             reply: None,
             awaiting_ack: false,
@@ -307,7 +307,7 @@ impl Station {
     /// and the highest level that it asks the other station for (0 is level
     /// 1). A limit applies from the next new data, also on a link that is up.
     pub fn limit(&mut self, out: usize, inn: usize) {
-        self.limits = (out.min(LEVELS.len() - 1), inn.min(LEVELS.len() - 1));
+        self.limits = (out.min(crate::FIRST_MFSK - 1), inn.min(crate::FIRST_MFSK - 1));
         self.tx.max_level = self.limits.0;
         self.rx.max_level = self.limits.1;
     }
@@ -491,7 +491,7 @@ impl Station {
     /// gives the level that this station wants for the data of the other one.
     fn offer(&mut self) -> (String, Vec<C32>, Wait) {
         let fast = self.last_snr >= FAST_ACK_SNR_DB;
-        let code = TURN_CODE + (u32::from(fast) << 4 | u32::from(self.rx.reply().level));
+        let code = TURN_CODE + (u32::from(fast) << 5 | u32::from(self.rx.reply().level));
         ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(fast)), Wait::After(OFFER_WAIT_S))
     }
 
@@ -555,7 +555,14 @@ impl Station {
                     taps: s.taps.iter().map(|t| (t.delay as f32 / FS as f32 * 1e3, t.power)).collect(),
                     profile: (s.profile_start as f32 / FS as f32 * 1e3, s.profile.clone()),
                 });
+                // The data receiver notes the Doppler spread of a data burst
+                // itself. This comes after `handle`: a connect starts the
+                // receiver again, and the figure must stay.
+                let data = matches!(event, Event::Data { .. });
                 self.handle(event, s.snr_db, end);
+                if !short && !data {
+                    self.rx.note_doppler(s.doppler_hz);
+                }
                 return Seen::Read;
             }
         }
@@ -565,7 +572,7 @@ impl Station {
         // A burst that this station cannot read: it answers with its ACK, so
         // the sender does not wait for nothing.
         if heard && self.state == State::Receiving {
-            self.rx.not_identified += 1;
+            self.rx.note_miss();
             self.earliest = end + SWITCH_S;
             self.answer(false);
         }
@@ -579,13 +586,13 @@ impl Station {
             tones = Ack::codes(short);
         }
         if self.connected() {
-            let base = TURN_CODE + (u32::from(short) << 4);
-            tones.extend(base..base + 16);
+            let base = TURN_CODE + (u32::from(short) << 5);
+            tones.extend(base..base + crate::LEVELS.len() as u32);
         }
         if !tones.is_empty()
-            && let Some(code) = detect(pre, mf, s, &tones, ack_chips(short), ACK_P_FALSE)
+            && let Some(code) = crate::ack_code(pre, mf, s, &tones, short, self.tx.flutter() || self.rx.flutter())
         {
-            return Some(if code >= TURN_CODE { Event::Turn((code & 15) as u8) } else { Event::Ack(Ack::from_code(code)) });
+            return Some(if code >= TURN_CODE { Event::Turn((code & 31) as u8) } else { Event::Ack(Ack::from_code(code)) });
         }
         // Control frames have the long preamble.
         let kinds: &[Kind] = match self.state {
