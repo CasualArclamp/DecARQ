@@ -10,10 +10,17 @@
 //!   --auto          connect at the start and send test messages
 //!   --monitor       start with the monitor (speakers) on
 //!   --volume V      monitor volume, 0 to 1
+//!   --real          sound card mode, with the saved settings and these:
+//!   --call C --to C --in NAME --out NAME --ptt none|rigctld|rts|dtr
+//!   --ptt-target T --drive D --tx-delay MS
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod engine;
+mod ptt;
+mod real;
+mod settings;
 mod monitor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,8 +36,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = value("--volume").and_then(|v| v.parse::<f32>().ok()) {
         shared.set_volume(v.clamp(0.0, 1.0));
     }
-    let handle = engine::start(&channel, snr, shared.clone());
-    let _ = handle.cmd.send(engine::Cmd::Speed(speed));
+    // The saved settings, then the flags. The flags are not saved.
+    let mut settings = settings::Settings::load();
+    let flagged = args.iter().any(|a| a == "--real");
+    if flagged {
+        settings.real = true;
+        for (flag, key) in [("--call", "call"), ("--to", "to"), ("--in", "input"), ("--out", "output"), ("--ptt", "ptt"), ("--ptt-target", "ptt_target"), ("--drive", "drive"), ("--tx-delay", "tx_delay_ms")] {
+            if let Some(v) = value(flag) {
+                settings.set(key, &v);
+            }
+        }
+    }
+    let handle = if settings.real {
+        real::start(settings.clone(), shared.clone())
+    } else {
+        let h = engine::start(&channel, snr, shared.clone());
+        let _ = h.cmd.send(engine::Cmd::Speed(speed));
+        h
+    };
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -58,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             visuals.window_corner_radius = corner;
             visuals.menu_corner_radius = corner;
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(app::App::new(handle, speed, auto, shared)))
+            Ok(Box::new(app::App::new(handle, speed, auto, shared, settings, (channel, snr))))
         }),
     )?;
     Ok(())

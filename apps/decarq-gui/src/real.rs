@@ -1,0 +1,247 @@
+//! The real station: a sound card to and from the radio, a PTT line, and the
+//! clock of the computer.
+//!
+//! The station is half duplex. It listens through a `Listener` while it does
+//! not send. To send, it keys the PTT, waits the TX delay, plays the burst
+//! and releases the PTT when the sound card has played all of it.
+
+use crate::audio::Input;
+use crate::engine::{Cmd, Fall, Handle, ROWS, View, blank_view};
+use crate::monitor::{self, Feed, Shared};
+use crate::ptt::{Method, Ptt};
+use crate::settings::Settings;
+use decarq_core::{C32, FS, Profile, power};
+use decarq_link::station::{State, Station};
+use decarq_link::stream::Listener;
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Time that the sound card needs to start and to finish the audio, s. The
+/// PTT stays on for this long after the queue is empty.
+const TAIL_S: f64 = 0.08;
+
+pub fn start(cfg: Settings, monitor: Arc<Shared>) -> Handle {
+    let mut first = blank_view(&format!("{} > {}", cfg.input_name(), cfg.output_name()), 0.0);
+    first.real = true;
+    first.local = cfg.call.clone();
+    first.far = cfg.to.clone();
+    let view = Arc::new(Mutex::new(first));
+    let (cmd, rx) = channel();
+    let shared = view.clone();
+    std::thread::spawn(move || {
+        if let Err(why) = run(&cfg, &shared, &rx, monitor) {
+            let mut v = shared.lock().unwrap();
+            v.log.push_back(format!("stopped: {why}"));
+            v.error = Some(why);
+        }
+    });
+    Handle { view, cmd }
+}
+
+impl Settings {
+    fn input_name(&self) -> &str {
+        if self.input.is_empty() { "default input" } else { &self.input }
+    }
+    fn output_name(&self) -> &str {
+        if self.output.is_empty() { "default output" } else { &self.output }
+    }
+}
+
+fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Arc<Shared>) -> Result<(), String> {
+    let profile = Profile::P2400;
+    let mut st = Station::new(profile, &cfg.call).ok_or_else(|| format!("{:?} is not a callsign that the modem can send", cfg.call))?;
+    let input = Input::open((!cfg.input.is_empty()).then_some(cfg.input.as_str()))?;
+    let radio = Shared::radio(cfg.drive);
+    let (_out, out_name) = monitor::open(radio.clone(), (!cfg.output.is_empty()).then_some(cfg.output.as_str()))?;
+    let mut feed = Feed::new(radio.clone());
+    let mut speaker = Feed::new(monitor);
+    let method = Method::from_parts(&cfg.ptt, &cfg.ptt_target);
+    let mut ptt = Ptt::open(&method)?;
+    // `DECARQ_LOG=file`: the burst log goes to this file too, for a run with
+    // nobody at the keyboard.
+    let file = std::env::var_os("DECARQ_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    let log = |now: f64, line: String| {
+        if let Some(mut f) = file.as_ref() {
+            use std::io::Write;
+            let _ = writeln!(f, "{now:7.1} s  {}  {line}", cfg.call);
+        }
+        let mut v = view.lock().unwrap();
+        v.log.push_back(format!("{now:7.1} s  {line}"));
+        while v.log.len() > 200 {
+            v.log.pop_front();
+        }
+    };
+    log(0.0, format!("in: {}", input.name));
+    log(0.0, format!("out: {out_name}"));
+    log(0.0, format!("PTT: {method:?}, TX delay {} ms", cfg.tx_delay_ms));
+
+    let t0 = Instant::now();
+    let mut ear = Listener::new();
+    let mut fall = Fall::new();
+    let mut rows_in: Vec<C32> = Vec::new();
+    // The burst on the air, for the waterfall: shown at the speed of the clock.
+    let mut tx_show: VecDeque<C32> = VecDeque::new();
+    let mut tx: Option<(String, f64)> = None; // label, earliest end
+    let mut rx_show: Option<(String, f64)> = None;
+    let mut heard_at = -1.0f64;
+    let mut inbox: Vec<u8> = Vec::new();
+    let mut history: VecDeque<(f64, usize)> = VecDeque::new();
+    let (mut total, mut local_rx) = (0usize, 0usize);
+    let mut last = 0.0f64;
+    let mut audio_db = -90.0f32;
+    let (mut stat_at, mut got_samples) = (0.0f64, 0usize);
+    loop {
+        let now = t0.elapsed().as_secs_f64();
+        loop {
+            match cmd.try_recv() {
+                Ok(Cmd::Connect(to)) => {
+                    if st.connect(&to, now) {
+                        log(now, format!("{} calls {to}", cfg.call));
+                        view.lock().unwrap().far = to;
+                    } else {
+                        log(now, format!("cannot call {to:?}"));
+                    }
+                }
+                Ok(Cmd::Disconnect) => st.disconnect(now),
+                Ok(Cmd::Send(text)) => {
+                    if st.send(format!("{text}\n").as_bytes(), now) {
+                        view.lock().unwrap().terminal.push((true, text));
+                    }
+                }
+                Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        // ---- Receive.
+        let x = input.take();
+        if !x.is_empty() {
+            audio_db = 10.0 * (power(&x) + 1e-9).log10();
+        }
+        match &tx {
+            Some((_, end)) => {
+                // The burst is over when the sound card has played it.
+                if radio.queued() == 0 && now >= *end {
+                    std::thread::sleep(Duration::from_secs_f64(TAIL_S));
+                    if let Err(why) = ptt.set(false) {
+                        log(now, format!("PTT: {why}"));
+                    }
+                    log(now, "end of transmission".to_string());
+                    tx = None;
+                    tx_show.clear();
+                    ear.clear();
+                    // What came in while the station sent is its own signal.
+                    let _ = input.take();
+                }
+                let n = (((now - last) * FS) as usize).min(tx_show.len());
+                rows_in.extend(tx_show.drain(..n));
+            }
+            None => {
+                for chunk in x.chunks(1200) {
+                    ear.push(&mut st, chunk, now);
+                }
+                speaker.push(&x, 1.0);
+                rows_in.extend_from_slice(&x);
+            }
+        }
+        last = now;
+        // Each 5 s: how much audio came in, for a fault search.
+        got_samples += x.len();
+        if now - stat_at >= 5.0 {
+            if let Some(mut f) = file.as_ref() {
+                use std::io::Write;
+                let _ = writeln!(f, "{now:7.1} s  {}  input: {got_samples} samples in {:.1} s, level {audio_db:.0} dBFS, state {:?}", cfg.call, now - stat_at, st.state);
+            }
+            stat_at = now;
+            got_samples = 0;
+        }
+        if st.heard.as_ref().is_some_and(|h| h.time != heard_at) {
+            let h = st.heard.as_ref().unwrap();
+            heard_at = h.time;
+            rx_show = Some((h.what.to_string(), now + 0.8));
+            log(now, format!("heard {} at {:.1} dB", h.what, h.snr_db));
+        }
+        if rx_show.as_ref().is_some_and(|r| now > r.1) {
+            rx_show = None;
+        }
+
+        // ---- The terminal.
+        let got = st.received();
+        total += got.len();
+        local_rx += got.len();
+        inbox.extend(got);
+        while let Some(end) = inbox.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = inbox.drain(..=end).collect();
+            view.lock().unwrap().terminal.push((false, String::from_utf8_lossy(&line[..line.len() - 1]).to_string()));
+        }
+
+        // ---- Transmit.
+        if tx.is_none() && st.deadline().is_some_and(|d| d <= now) {
+            let lead = f64::from(cfg.tx_delay_ms) / 1e3;
+            match st.transmit(now + lead) {
+                Some((label, burst)) => {
+                    if let Err(why) = ptt.set(true) {
+                        log(now, format!("PTT: {why}"));
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(lead));
+                    feed.push(&burst, 0.25 / power(&burst).sqrt().max(1e-9));
+                    log(now, format!("{}  {label}", cfg.call));
+                    let t = t0.elapsed().as_secs_f64();
+                    tx_show = burst.iter().map(|v| v * (0.25 / power(&burst).sqrt().max(1e-9))).collect();
+                    tx = Some((label, t + burst.len() as f64 / FS));
+                    last = t;
+                }
+                None => log(now, "no answer: the station stops".to_string()),
+            }
+        }
+
+        // ---- The window.
+        let sending = tx.is_some();
+        let mut new_rows = Vec::new();
+        while rows_in.len() >= crate::engine::ROW {
+            let chunk: Vec<C32> = rows_in.drain(..crate::engine::ROW).collect();
+            new_rows.push(fall.row(&chunk, !sending));
+        }
+        while history.front().is_some_and(|h| h.0 < now - 30.0) {
+            history.pop_front();
+        }
+        let sent = st.confirmed();
+        history.push_back((now, total + sent));
+        let (ta, ba) = *history.front().unwrap();
+        let counts = st.counts();
+        {
+            let mut v = view.lock().unwrap();
+            for row in new_rows {
+                v.rows.push_back(row);
+                v.rows_total += 1;
+            }
+            while v.rows.len() > ROWS {
+                v.rows.pop_front();
+            }
+            v.time = now;
+            v.state = st.state;
+            v.levels = st.levels();
+            v.heard = st.heard.clone();
+            v.report = st.report().cloned();
+            v.queue = st.waiting();
+            v.sent_bytes = sent;
+            v.received_bytes = local_rx;
+            v.rate = if now - ta > 1.0 { ((total + sent - ba) * 8) as f32 / (now - ta) as f32 } else { 0.0 };
+            v.bursts = (counts.0, counts.1);
+            v.audio_db = audio_db;
+            v.on_air = match (&tx, &rx_show) {
+                (Some((label, _)), _) => Some((label.clone(), true)),
+                (None, Some((what, _))) => Some((what.clone(), false)),
+                _ => None,
+            };
+            v.load = if ear.looks > 0 { (ear.busy_s / now.max(1.0)) as f32 } else { 0.0 };
+            if st.state != State::Idle && !st.peer.is_empty() {
+                v.far = st.peer.clone();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

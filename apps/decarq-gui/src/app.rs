@@ -2,7 +2,8 @@
 //! top, meters and burst lamps in the middle, the waterfall and the terminal
 //! below, and a status bar.
 
-use crate::engine::{BINS, Cmd, FAR, Handle, LOCAL, View};
+use crate::engine::{BINS, Cmd, Handle, View};
+use crate::settings::Settings;
 use decarq_core::Profile;
 use decarq_link::station::State;
 use decarq_link::{LEVELS, Level, Wave};
@@ -38,6 +39,13 @@ pub struct App {
     speed: f32,
     auto: bool,
     auto_step: u8,
+    settings: Settings,
+    /// The settings in the Setup window, not yet in use.
+    draft: Settings,
+    setup_open: bool,
+    devices: (Vec<String>, Vec<String>),
+    /// The channel model and SNR of the simulated link.
+    sim: (String, f32),
     monitor: std::sync::Arc<crate::monitor::Shared>,
     /// The open speakers, or why they did not open.
     speakers: Option<Result<(cpal::Stream, String), String>>,
@@ -72,7 +80,7 @@ fn heat(v: u8) -> Color32 {
 }
 
 impl App {
-    pub fn new(handle: Handle, speed: f32, auto: bool, monitor: std::sync::Arc<crate::monitor::Shared>) -> App {
+    pub fn new(handle: Handle, speed: f32, auto: bool, monitor: std::sync::Arc<crate::monitor::Shared>, settings: Settings, sim: (String, f32)) -> App {
         let view = handle.view.lock().unwrap().clone();
         let snr = view.snr_db;
         App {
@@ -87,6 +95,11 @@ impl App {
             speed,
             auto,
             auto_step: 0,
+            draft: settings.clone(),
+            settings,
+            setup_open: false,
+            devices: (Vec::new(), Vec::new()),
+            sim,
             monitor,
             speakers: None,
         }
@@ -104,13 +117,15 @@ impl App {
         let connected = matches!(self.view.state, State::Sending | State::Offering | State::Receiving);
         match self.auto_step {
             0 => {
-                self.send(Cmd::Connect);
+                self.send(Cmd::Connect(self.view.far.clone()));
                 self.auto_step = 1;
             }
             1 if connected => {
                 self.send(Cmd::Send("Good morning. This is a test of the DecARQ link.".to_string()));
                 self.send(Cmd::Send("x".repeat(3000)));
-                self.send(Cmd::FarSend(6000));
+                if !self.view.real {
+                    self.send(Cmd::FarSend(6000));
+                }
                 self.auto_step = 2;
             }
             _ => {}
@@ -120,15 +135,34 @@ impl App {
     fn controls(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("DecARQ").strong().color(TEXT));
-            ui.label(RichText::new(LOCAL).color(GOOD));
+            ui.label(RichText::new(&self.view.local).color(GOOD));
             ui.separator();
             let connected = self.view.state != State::Idle;
             if connected {
                 if ui.button("Disconnect").clicked() {
                     self.send(Cmd::Disconnect);
                 }
-            } else if ui.button(format!("Connect to {FAR}")).clicked() {
-                self.send(Cmd::Connect);
+            } else if self.view.real {
+                ui.add(egui::TextEdit::singleline(&mut self.settings.to).hint_text("Callsign").desired_width(90.0));
+                self.settings.to = self.settings.to.to_uppercase();
+                if ui.button("Connect").clicked() && !self.settings.to.is_empty() {
+                    self.send(Cmd::Connect(self.settings.to.clone()));
+                }
+            } else if ui.button(format!("Connect to {}", self.view.far)).clicked() {
+                self.send(Cmd::Connect(self.view.far.clone()));
+            }
+            ui.separator();
+            if ui.button("Setup").clicked() {
+                self.draft = self.settings.clone();
+                self.devices = crate::audio::devices();
+                self.setup_open = true;
+            }
+            if self.view.real {
+                ui.label(RichText::new(&self.view.channel).color(DIM));
+                if let Some(why) = &self.view.error {
+                    ui.label(RichText::new(why).color(BAD));
+                }
+                return;
             }
             ui.separator();
             ui.label(RichText::new("Channel model").color(DIM));
@@ -156,7 +190,7 @@ impl App {
             }
             // The speakers open at the first use.
             if on && self.speakers.is_none() {
-                self.speakers = Some(crate::monitor::open(self.monitor.clone()));
+                self.speakers = Some(crate::monitor::open(self.monitor.clone(), None));
             }
             let mut volume = self.monitor.volume();
             if ui.add_enabled(on, egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false).text("volume")).changed() {
@@ -520,7 +554,7 @@ impl App {
                             let text = std::mem::take(&mut self.entry);
                             self.send(Cmd::Send(text));
                         }
-                        if ui.button("Far sends 2 kB").clicked() {
+                        if !self.view.real && ui.button("Far sends 2 kB").clicked() {
                             self.send(Cmd::FarSend(2000));
                         }
                     });
@@ -553,13 +587,18 @@ impl App {
             }
             let state = match v.state {
                 State::Idle => "Idle".to_string(),
-                State::Calling => format!("{LOCAL} calls {FAR}"),
+                State::Calling => format!("{} calls {}", v.local, v.far),
                 State::Closing => "Disconnect".to_string(),
-                _ => format!("{LOCAL} <-> {FAR}"),
+                _ => format!("{} <-> {}", v.local, v.far),
             };
             ui.label(RichText::new(state).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                lamp(ui, "Simulated link", WARN);
+                if v.real {
+                    lamp(ui, "Sound card", GOOD);
+                    ui.label(RichText::new(format!("RX load {:.0} %", 100.0 * v.load)).color(DIM));
+                } else {
+                    lamp(ui, "Simulated link", WARN);
+                }
                 ui.label(RichText::new("2400").color(DIM));
                 ui.label(RichText::new(format!("in {} B", v.received_bytes)).color(DIM));
                 ui.label(RichText::new(format!("out {} B", v.sent_bytes)).color(DIM));
@@ -567,6 +606,93 @@ impl App {
                 ui.label(RichText::new(format!("{:.0} s", v.time)).color(DIM));
             });
         });
+    }
+}
+
+impl App {
+    /// Stops the engine and starts one for the settings in use.
+    fn restart(&mut self) {
+        self.send(Cmd::Stop);
+        self.handle = if self.settings.real {
+            crate::real::start(self.settings.clone(), self.monitor.clone())
+        } else {
+            let h = crate::engine::start(&self.sim.0, self.sim.1, self.monitor.clone());
+            let _ = h.cmd.send(Cmd::Speed(self.speed));
+            h
+        };
+        self.drawn_rows = u64::MAX;
+    }
+
+    fn setup(&mut self, ui: &mut Ui) {
+        let mut open = self.setup_open;
+        let mut apply = false;
+        egui::Window::new("Setup").open(&mut open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+            let d = &mut self.draft;
+            egui::Grid::new("setup").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Mode");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut d.real, false, "Simulated link");
+                    ui.radio_value(&mut d.real, true, "Sound card");
+                });
+                ui.end_row();
+                ui.label("My callsign");
+                ui.add(egui::TextEdit::singleline(&mut d.call).desired_width(110.0));
+                d.call = d.call.to_uppercase();
+                ui.end_row();
+                let pick = |ui: &mut Ui, id: &str, value: &mut String, names: &[String]| {
+                    egui::ComboBox::from_id_salt(id).width(330.0).selected_text(if value.is_empty() { "Default device" } else { value.as_str() }).show_ui(ui, |ui| {
+                        ui.selectable_value(value, String::new(), "Default device");
+                        for n in names {
+                            ui.selectable_value(value, n.clone(), n);
+                        }
+                    });
+                };
+                ui.label("Audio from the radio");
+                pick(ui, "in", &mut d.input, &self.devices.0);
+                ui.end_row();
+                ui.label("Audio to the radio");
+                pick(ui, "out", &mut d.output, &self.devices.1);
+                ui.end_row();
+                ui.label("Drive");
+                ui.add(egui::Slider::new(&mut d.drive, 0.0..=1.0));
+                ui.end_row();
+                ui.label("PTT");
+                egui::ComboBox::from_id_salt("ptt").selected_text(match d.ptt.as_str() {
+                    "rigctld" => "Hamlib rigctld",
+                    "rts" => "Serial RTS",
+                    "dtr" => "Serial DTR",
+                    _ => "None (VOX)",
+                })
+                .show_ui(ui, |ui| {
+                    for (key, name) in [("none", "None (VOX)"), ("rigctld", "Hamlib rigctld"), ("rts", "Serial RTS"), ("dtr", "Serial DTR")] {
+                        ui.selectable_value(&mut d.ptt, key.to_string(), name);
+                    }
+                });
+                ui.end_row();
+                if d.ptt != "none" {
+                    ui.label(if d.ptt == "rigctld" { "rigctld address" } else { "Serial port" });
+                    ui.add(egui::TextEdit::singleline(&mut d.ptt_target).hint_text(if d.ptt == "rigctld" { "127.0.0.1:4532" } else { "COM3" }).desired_width(160.0));
+                    ui.end_row();
+                }
+                ui.label("TX delay");
+                ui.add(egui::Slider::new(&mut d.tx_delay_ms, 0..=500).suffix(" ms"));
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Sound card mode keys the transmitter when the station sends.").color(WARN));
+            ui.add_space(6.0);
+            if ui.button("Apply").clicked() {
+                apply = true;
+            }
+        });
+        self.setup_open = open && !apply;
+        if apply {
+            self.settings = self.draft.clone();
+            if let Err(why) = self.settings.save() {
+                eprintln!("settings: {why}");
+            }
+            self.restart();
+        }
     }
 }
 
@@ -586,6 +712,9 @@ impl eframe::App for App {
             self.status(ui);
             ui.add_space(3.0);
         });
+        if self.setup_open {
+            self.setup(ui);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             let w = ui.available_width();
             // Top: figures and constellation.

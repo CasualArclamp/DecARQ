@@ -883,7 +883,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.6 | ARQ with incremental redundancy and rate control | Done on 15 levels, with connect, turn and disconnect. See the open lists in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
-| M3 | GUI | First window done on the simulated link (`decarq-gui`). No sound card, PTT or settings yet |
+| M3 | GUI | Window done on the simulated link and on a sound card with PTT (`decarq-gui`). Not yet tested on a radio |
 | M4 | Authentication, gateway, digipeater, compression | Open |
 | M5 | One-way on-air tests through KiwiSDRs | Open |
 
@@ -918,4 +918,53 @@ For a run with nobody at the keyboard:
     decarq-gui --auto --channel mm --snr 22 --speed 2
 
 Add `--monitor --volume 0.3` to start with the monitor on.
+
+## The real station (sound card and PTT)
+
+**Setup** in the window selects the mode (simulated link or sound card), the callsign, the two audio devices, the drive, the PTT method and the TX delay.
+The settings are in `%APPDATA%\DecARQ\settings.txt`.
+
+- **Audio in:** the first channel of the input device, to 48 kHz, then to 12 kHz complex baseband with the centre at 1500 Hz.
+- **Audio out:** 12 kHz baseband to 48 kHz audio at 1500 Hz.
+- **PTT:** none (VOX), Hamlib `rigctld` (`T 1` and `T 0` over TCP), or the RTS or DTR line of a serial port. The PTT goes off when the station stops.
+- **Half duplex:** the station does not listen while it sends. It releases the PTT when the sound card has played the burst.
+
+Reception is from a continuous stream (`crates/decarq-link/src/stream.rs`).
+A `Listener` keeps the last seconds of samples. Each 0.2 s the station looks at them again, until it can read a burst.
+A data burst that is not all there changes nothing in the receiver.
+
+Measured in simulation (`decarq stream`), 3 seeds each on AWGN at 20, 3 and -8 dB, quiet at 14 dB, moderate at 8 and -4 dB, disturbed at 18 dB:
+all 21 sessions connect, deliver the right bytes and close. The listener uses 0.10 to 0.20 of a processor core.
+
+Measured through two VB-Audio cables with two instances of the window and no PTT:
+connect, a 3050 byte data burst at level 15, ACK and turns, with no repeat.
+
+For a run with nobody at the keyboard:
+
+    decarq-gui --real --call AB1CDE --to XY9ZZZ --in "CABLE-B Output (VB-Audio Virtual Cable B)" --out "CABLE-A Input (VB-Audio Virtual Cable A)" --ptt none --auto
+
+Set `DECARQ_LOG=file` to get the burst log in a file.
+
+Open for the real station:
+
+- No test on a radio. No test of the serial PTT on a port. The rigctld PTT has a test with a fake server only.
+- No busy-channel detector.
+- No correction for a sample clock difference between the two sound cards.
+- A noise-only input was not tested for false preambles over a long time.
+
+## The band filter of the OFDM signal
+
+An OFDM symbol with a guard has hard edges. Its spectrum falls slowly outside the carriers.
+The clip-and-filter step works on each symbol in the frequency domain, so it does not correct the edges between symbols.
+
+`band_filter` in `crates/decarq-phy/src/fast.rs` is a Blackman low-pass after the modulator: flat to 1260 Hz, stop band from 1500 Hz, delay taken out.
+
+Measured on 64QAM with the 4 dB clip:
+
+| | Power outside +-1500 Hz | Crest factor |
+|---|---|---|
+| Before | -24.6 dB | 5.5 dB |
+| With the filter | -112.4 dB | 5.8 dB |
+
+Measured link throughput on AWGN with the filter is the same as before: 3411, 5421, 7135 and 7644 bit/s at 14, 20, 26 and 32 dB.
 

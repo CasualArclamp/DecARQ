@@ -17,4 +17,5 @@ decarq-chan.workspace = true
 decarq-phy.workspace = true
 decarq-link.workspace = true
 cpal = "0.18.2"
+serialport = { version = "4.10.1", default-features = false }
 eframe = { version = "0.36.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

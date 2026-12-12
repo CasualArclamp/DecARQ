@@ -23,12 +23,15 @@ pub const BINS: usize = 1024;
 /// The FFT of a row, with zeros after the samples.
 const NFFT: usize = 4096;
 /// Samples of a row at 12 kHz: 85 ms.
-const ROW: usize = 1024;
+pub const ROW: usize = 1024;
 /// Rows that the window keeps: one for each pixel row of a tall waterfall.
 pub const ROWS: usize = 1200;
 
 pub enum Cmd {
-    Connect,
+    /// Call this station. The simulated link has one far station only.
+    Connect(String),
+    /// The engine stops and frees its devices.
+    Stop,
     Disconnect,
     /// Text from the local station.
     Send(String),
@@ -64,18 +67,21 @@ pub struct View {
     pub log: VecDeque<String>,
     /// Lines of the terminal: true for the local station.
     pub terminal: Vec<(bool, String)>,
+    /// True for the real station (sound card), false for the simulated link.
+    pub real: bool,
+    pub local: String,
+    pub far: String,
+    /// Why the engine stopped.
+    pub error: Option<String>,
+    /// Processor time of the receiver for each second of audio.
+    pub load: f32,
 }
 
-pub struct Handle {
-    pub view: Arc<Mutex<View>>,
-    pub cmd: Sender<Cmd>,
-}
-
-pub fn start(channel_key: &str, snr_db: f32, monitor: std::sync::Arc<crate::monitor::Shared>) -> Handle {
-    let view = Arc::new(Mutex::new(View {
+pub fn blank_view(channel: &str, snr_db: f32) -> View {
+    View {
         time: 0.0,
         state: State::Idle,
-        channel: channel_key.to_string(),
+        channel: channel.to_string(),
         snr_db,
         levels: (0, 0, f32::NAN),
         heard: None,
@@ -91,7 +97,78 @@ pub fn start(channel_key: &str, snr_db: f32, monitor: std::sync::Arc<crate::moni
         rows_total: 0,
         log: VecDeque::new(),
         terminal: Vec::new(),
-    }));
+        real: false,
+        local: LOCAL.to_string(),
+        far: FAR.to_string(),
+        error: None,
+        load: 0.0,
+    }
+}
+
+/// The waterfall rows: spectrum of 85 ms, against a noise floor that the
+/// rows with no burst give.
+pub struct Fall {
+    floor_db: f32,
+    /// The top of the colour scale above the floor, dB: 40 or more.
+    range_db: f32,
+}
+
+impl Default for Fall {
+    fn default() -> Self {
+        Fall::new()
+    }
+}
+
+impl Fall {
+    pub fn new() -> Fall {
+        Fall { floor_db: f32::NAN, range_db: 40.0 }
+    }
+
+    /// `learn`: this row can move the floor.
+    pub fn row(&mut self, chunk: &[C32], learn: bool) -> [u8; BINS] {
+        let mut x = vec![C32::ZERO; NFFT];
+        for (i, (o, v)) in x.iter_mut().zip(chunk).enumerate() {
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / ROW as f32).cos();
+            *o = v * w;
+        }
+        fft(&mut x, false);
+        // Audio 0 to 3000 Hz is baseband -1500 to +1500 Hz.
+        let db: Vec<f32> = (0..BINS)
+            .map(|b| {
+                let k = b as isize - (BINS / 2) as isize;
+                10.0 * (x[k.rem_euclid(NFFT as isize) as usize].norm_sqr() / ROW as f32 + 1e-12).log10()
+            })
+            .collect();
+        if learn || self.floor_db.is_nan() {
+            let mut sorted = db.clone();
+            sorted.sort_by(f32::total_cmp);
+            // A silent input (an audio cable with no radio) has no noise:
+            // the floor does not go below -75 dB for a bin.
+            let median = sorted[BINS / 2].max(-75.0);
+            // Down fast, up slowly: a burst does not lift the floor.
+            self.floor_db = if self.floor_db.is_nan() || median < self.floor_db { median } else { 0.98 * self.floor_db + 0.02 * median };
+        }
+        // A strong signal makes the scale longer at once; the scale comes
+        // back slowly. So a burst far above the floor is not one flat colour.
+        let mut sorted = db.clone();
+        sorted.sort_by(f32::total_cmp);
+        let strong = sorted[BINS * 19 / 20] - self.floor_db + 3.0;
+        self.range_db = if strong > self.range_db { strong } else { (self.range_db - 0.05).max(40.0) };
+        let mut row = [0u8; BINS];
+        for (o, d) in row.iter_mut().zip(&db) {
+            *o = ((d - self.floor_db + 6.0) / self.range_db * 255.0).clamp(0.0, 255.0) as u8;
+        }
+        row
+    }
+}
+
+pub struct Handle {
+    pub view: Arc<Mutex<View>>,
+    pub cmd: Sender<Cmd>,
+}
+
+pub fn start(channel_key: &str, snr_db: f32, monitor: std::sync::Arc<crate::monitor::Shared>) -> Handle {
+    let view = Arc::new(Mutex::new(blank_view(channel_key, snr_db)));
     let (cmd, rx) = channel();
     let shared = view.clone();
     let key = channel_key.to_string();
@@ -113,7 +190,7 @@ struct Engine {
     n: u64,
     /// Power of a burst: the noise level comes from it.
     ref_power: f32,
-    floor_db: f32,
+    fall: Fall,
     /// Bytes through the link, for the rate.
     history: VecDeque<(f64, usize)>,
     total: usize,
@@ -142,7 +219,7 @@ impl Engine {
             now: 0.0,
             n: 0,
             ref_power: power(&probe),
-            floor_db: f32::NAN,
+            fall: Fall::new(),
             history: VecDeque::new(),
             total: 0,
             local_rx: 0,
@@ -161,10 +238,17 @@ impl Engine {
         }
     }
 
-    fn commands(&mut self) {
-        while let Ok(cmd) = self.cmd.try_recv() {
+    /// False when the window wants the engine to stop.
+    fn commands(&mut self) -> bool {
+        loop {
+            let cmd = match self.cmd.try_recv() {
+                Ok(Cmd::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Ok(cmd) => cmd,
+            };
             match cmd {
-                Cmd::Connect => {
+                Cmd::Stop => {}
+                Cmd::Connect(_) => {
                     if self.st[0].connect(FAR, self.now) {
                         self.log(format!("{LOCAL} calls {FAR}"));
                     }
@@ -226,29 +310,7 @@ impl Engine {
     fn air(&mut self, audio: &[C32], on_air: Option<(String, bool)>) {
         for chunk in audio.chunks(ROW) {
             self.monitor.push(chunk, 0.25 / self.ref_power.sqrt().max(1e-9));
-            let mut x = vec![C32::ZERO; NFFT];
-            for (i, (o, v)) in x.iter_mut().zip(chunk).enumerate() {
-                let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / ROW as f32).cos();
-                *o = v * w;
-            }
-            fft(&mut x, false);
-            // Audio 0 to 3000 Hz is baseband -1500 to +1500 Hz.
-            let db: Vec<f32> = (0..BINS)
-                .map(|b| {
-                    let k = b as isize - (BINS / 2) as isize;
-                    10.0 * (x[k.rem_euclid(NFFT as isize) as usize].norm_sqr() / ROW as f32 + 1e-12).log10()
-                })
-                .collect();
-            if on_air.is_none() || self.floor_db.is_nan() {
-                let mut sorted = db.clone();
-                sorted.sort_by(f32::total_cmp);
-                let median = sorted[BINS / 2];
-                self.floor_db = if self.floor_db.is_nan() { median } else { 0.9 * self.floor_db + 0.1 * median };
-            }
-            let mut row = [0u8; BINS];
-            for (o, d) in row.iter_mut().zip(&db) {
-                *o = ((d - self.floor_db + 6.0) / 40.0 * 255.0).clamp(0.0, 255.0) as u8;
-            }
+            let row = self.fall.row(chunk, on_air.is_none());
             let level = 10.0 * (power(chunk) / self.ref_power + 1e-9).log10() - 14.0;
             {
                 let mut v = self.view.lock().unwrap();
@@ -295,7 +357,9 @@ impl Engine {
 
     fn run(mut self) {
         loop {
-            self.commands();
+            if !self.commands() {
+                return;
+            }
             self.applications();
             self.publish();
             let i = match (self.st[0].deadline(), self.st[1].deadline()) {

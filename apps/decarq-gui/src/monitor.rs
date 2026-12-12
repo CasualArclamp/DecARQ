@@ -1,4 +1,5 @@
-//! The monitor: what the local station hears, on the default speakers.
+//! Audio output: the monitor (what the local station hears, on the speakers)
+//! and the transmit audio to the radio.
 //!
 //! The engine gives 12 kHz complex baseband. The monitor makes 48 kHz audio
 //! with the centre at 1500 Hz, as a radio gives it, and plays it.
@@ -14,7 +15,9 @@ const RATE: f64 = 48_000.0;
 const CENTRE_HZ: f64 = 1500.0;
 /// The most audio that waits for the speakers. More than this is dropped:
 /// the clock of the simulation can be faster than real time.
-const MAX_QUEUE: usize = 24_000;
+const MONITOR_QUEUE: usize = 24_000;
+/// The transmit queue holds the longest burst (6.6 s) with a margin.
+const RADIO_QUEUE: usize = 480_000;
 
 /// Shared between the engine (writes), the window (controls) and the sound
 /// callback (reads).
@@ -22,11 +25,27 @@ pub struct Shared {
     queue: Mutex<VecDeque<f32>>,
     pub on: AtomicBool,
     volume: AtomicU32,
+    max_queue: usize,
 }
 
 impl Shared {
     pub fn new() -> Arc<Shared> {
-        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(false), volume: AtomicU32::new(0.3f32.to_bits()) })
+        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(false), volume: AtomicU32::new(0.3f32.to_bits()), max_queue: MONITOR_QUEUE })
+    }
+
+    /// The output to the radio: always on, `drive` from 0 to 1.
+    pub fn radio(drive: f32) -> Arc<Shared> {
+        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(true), volume: AtomicU32::new(drive.to_bits()), max_queue: RADIO_QUEUE })
+    }
+
+    #[cfg(test)]
+    pub fn drain_for_test(&self) -> Vec<f32> {
+        self.queue.lock().unwrap().drain(..).collect()
+    }
+
+    /// Samples that wait for the sound card.
+    pub fn queued(&self) -> usize {
+        self.queue.lock().unwrap().len()
     }
 
     pub fn volume(&self) -> f32 {
@@ -88,15 +107,24 @@ impl Feed {
             }
         }
         let mut q = self.shared.queue.lock().unwrap();
-        if q.len() + audio.len() <= MAX_QUEUE {
+        if q.len() + audio.len() <= self.shared.max_queue {
             q.extend(audio);
         }
     }
 }
 
-/// Opens the default speakers. The stream plays while the value lives.
-pub fn open(shared: Arc<Shared>) -> Result<(cpal::Stream, String), String> {
-    let device = cpal::default_host().default_output_device().ok_or("no default output device")?;
+/// Opens an output device by name, or the default speakers. The stream plays
+/// while the value lives.
+pub fn open(shared: Arc<Shared>, device: Option<&str>) -> Result<(cpal::Stream, String), String> {
+    let host = cpal::default_host();
+    let device = match device {
+        Some(name) => host
+            .output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.to_string().eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("no output device named {name:?}"))?,
+        None => host.default_output_device().ok_or("no default output device")?,
+    };
     let name = device.to_string();
     let config = device.default_output_config().map_err(|e| e.to_string())?;
     if config.sample_format() != cpal::SampleFormat::F32 {
@@ -129,9 +157,17 @@ pub fn open(shared: Arc<Shared>) -> Result<(cpal::Stream, String), String> {
                     frame.fill((sample * volume).clamp(-1.0, 1.0));
                     pos += step;
                 }
-                let used = (pos as usize).min(pending.len());
-                pending.drain(..used);
-                pos -= used as f64;
+                // With nothing left to play, the position starts again at
+                // zero. If it did not, the silence would count as played
+                // audio, and the start of the next burst would be lost.
+                if pos as usize + 1 >= pending.len() {
+                    pending.clear();
+                    pos = 0.0;
+                } else {
+                    let used = pos as usize;
+                    pending.drain(..used);
+                    pos -= used as f64;
+                }
             },
             |e| eprintln!("audio output error: {e}"),
             None,

@@ -268,6 +268,49 @@ fn bin(k: isize) -> usize {
     k.rem_euclid(N as isize) as usize
 }
 
+/// Half width of the pass band of [`band_filter`], Hz: the outer carrier is at
+/// 25 x 46.9 = 1172 Hz, and its side of the symbol spectrum needs some room.
+const BAND_PASS_HZ: f32 = 1260.0;
+/// Where the stop band starts, Hz.
+const BAND_STOP_HZ: f32 = 1500.0;
+
+/// The band filter of the multicarrier signal. A symbol with a guard has hard
+/// edges, so its spectrum falls slowly outside the carriers (first side lobe
+/// -13 dB). This low-pass (Blackman window, linear phase) takes that away. It
+/// is flat over the carriers, so there it is a delay only, and the output has
+/// the delay taken out: the result has the length and the timing of the input.
+pub fn band_filter(x: &[C32]) -> Vec<C32> {
+    use std::sync::OnceLock;
+    static TAPS: OnceLock<Vec<f32>> = OnceLock::new();
+    let taps = TAPS.get_or_init(|| {
+        let fs = decarq_core::FS as f32;
+        // Blackman: the transition is 5.5 / len of the sample rate.
+        let len = ((5.5 * fs / (BAND_STOP_HZ - BAND_PASS_HZ)).ceil() as usize) | 1;
+        let mid = (len / 2) as f32;
+        let fc = (BAND_PASS_HZ + BAND_STOP_HZ) / 2.0 / fs;
+        let mut h: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f32 - mid;
+                let a = std::f32::consts::TAU * fc * t;
+                let sinc = if t == 0.0 { 2.0 * fc } else { a.sin() / (std::f32::consts::PI * t) };
+                let u = std::f32::consts::TAU * i as f32 / (len - 1) as f32;
+                sinc * (0.42 - 0.5 * u.cos() + 0.08 * (2.0 * u).cos())
+            })
+            .collect();
+        let sum: f32 = h.iter().sum();
+        h.iter_mut().for_each(|v| *v /= sum);
+        h
+    });
+    let half = taps.len() / 2;
+    (0..x.len())
+        .map(|n| {
+            let lo = (n + half + 1).saturating_sub(x.len());
+            let hi = taps.len().min(n + half + 1);
+            (lo..hi).map(|k| x[n + half - k] * taps[k]).sum()
+        })
+        .collect()
+}
+
 /// Carrier numbers of an OFDM grid with `count` carriers.
 fn carriers(count: usize) -> Vec<isize> {
     (0..count as isize).map(|c| c - (count / 2) as isize).collect()
@@ -499,8 +542,8 @@ impl Wave {
     /// The burst for `bits`. Filler points complete the last symbol or block.
     pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {
         match self.kind {
-            Kind::Ofdm => synth(&self.ofdm_grids(bits), self.clip_db),
-            Kind::DftS => synth(&self.dfts_grids(bits), self.clip_db),
+            Kind::Ofdm => band_filter(&synth(&self.ofdm_grids(bits), self.clip_db)),
+            Kind::DftS => band_filter(&synth(&self.dfts_grids(bits), self.clip_db)),
             Kind::Single => pulse::shape(Profile::P2400, &self.single_symbols(bits)),
         }
     }
@@ -768,6 +811,39 @@ impl Wave {
 
 #[cfg(test)]
 mod tests {
+    /// Power outside +-1500 Hz, relative to the total, dB.
+    fn outside_db(x: &[C32]) -> f32 {
+        let n = 4096;
+        let (mut out, mut all) = (0f64, 0f64);
+        for block in x.chunks_exact(n) {
+            let mut y: Vec<C32> = block.iter().enumerate().map(|(i, v)| v * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())).collect();
+            fft(&mut y, false);
+            for (k, v) in y.iter().enumerate() {
+                let hz = (if k < n / 2 { k as f32 } else { k as f32 - n as f32 }) * 12_000.0 / n as f32;
+                all += f64::from(v.norm_sqr());
+                if hz.abs() > 1500.0 {
+                    out += f64::from(v.norm_sqr());
+                }
+            }
+        }
+        (10.0 * (out / all).log10()) as f32
+    }
+
+    /// The OFDM signal has less than -50 dB of its power outside +-1500 Hz.
+    /// Without the band filter the figure is near -22 dB (measured, printed here).
+    #[test]
+    fn the_ofdm_signal_stays_in_its_band() {
+        let wave = Wave::new(Kind::Ofdm, Qam::Qam64, Some(4.0));
+        let mut rng = decarq_core::Rng::new(5);
+        let bits: Vec<u8> = (0..60_000).map(|_| rng.bit()).collect();
+        let raw = synth(&wave.ofdm_grids(&bits), wave.clip_db);
+        let tx = wave.modulate(&bits);
+        assert_eq!(raw.len(), tx.len());
+        let crest = |x: &[C32]| 10.0 * (x.iter().map(|v| v.norm_sqr()).fold(0.0, f32::max) / decarq_core::power(x)).log10();
+        println!("outside: raw {:.1} dB, filtered {:.1} dB; crest: raw {:.1} dB, filtered {:.1} dB", outside_db(&raw), outside_db(&tx), crest(&raw), crest(&tx));
+        assert!(outside_db(&tx) < -50.0, "{}", outside_db(&tx));
+    }
+
     use super::*;
 
     #[test]
