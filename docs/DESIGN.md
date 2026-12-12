@@ -883,7 +883,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.6 | ARQ with incremental redundancy and rate control | Done on 15 levels, with connect, turn and disconnect. See the open lists in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
-| M3 | GUI | Open |
+| M3 | GUI | First window done on the simulated link (`decarq-gui`). No sound card, PTT or settings yet |
 | M4 | Authentication, gateway, digipeater, compression | Open |
 | M5 | One-way on-air tests through KiwiSDRs | Open |
 
@@ -897,3 +897,20 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 - The repo is private at this time. Rory decides when it becomes public.
 - The channel model has no sound-card clock offset. The DSSS receiver has no
   chip-time loop. A 100 ppm offset moves the chips by 0.3 chip in 1.5 s.
+
+## The window (`decarq-gui`)
+
+The window runs two stations through the channel model. It has no sound card and no PTT at this time.
+
+- Top left: the link figures, the FEC figures of the last incoming data burst, the sounding figures and the path profile.
+- Top right: the constellation of the last incoming data burst.
+- Middle: meters for audio level, margin, AFC and S/N, and lamps for the burst on the air.
+- Bottom: the waterfall (0 to 3000 Hz), the terminal and the burst log.
+
+The margin is the smoothed SNR minus the SNR at which the rate control selects the level of the incoming data.
+"Bits corrected" is the share of wrong code bits before the decoder, in the frames that decoded.
+
+For a run with nobody at the keyboard:
+
+    decarq-gui --auto --channel mm --snr 22 --speed 2
+

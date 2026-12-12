@@ -434,7 +434,7 @@ impl Sender {
 /// The soft bits of the OFDM part of a burst. The sounding of the preamble gives
 /// the timing (the first path), the offset and the delay span. Also gives the
 /// SNR from the pilots.
-fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits: usize) -> Option<(Vec<f32>, f32)> {
+fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits: usize) -> Option<(Vec<f32>, f32, Vec<C32>)> {
     let sps = pre.profile.sps();
     // Sample 0 of the burst is `SPAN` chips before the peak of chip 0.
     // The first path: the first tap within 10 dB of the strongest one. A weak
@@ -461,6 +461,26 @@ fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits:
         })
         .collect();
     Some(wave.ofdm_receive(&part, nbits, span_ms))
+}
+
+/// What the receiver measured on the last data burst, for a display.
+#[derive(Clone, Debug, Default)]
+pub struct DataReport {
+    pub level: usize,
+    pub repeat: u8,
+    pub frames: usize,
+    /// Frames with a right CRC after this burst.
+    pub frames_ok: usize,
+    /// Code bits of this burst in the frames that decoded, and how many of
+    /// them were wrong before the decoder.
+    pub bits: usize,
+    pub bit_errors: usize,
+    /// Bursts of this sequence number that the receiver added together.
+    pub bursts_added: u8,
+    /// Received points: equalised OFDM cells, or the soft bits of a DSSS burst.
+    pub points: Vec<C32>,
+    /// SNR from the OFDM pilots.
+    pub pilot_snr_db: Option<f32>,
 }
 
 /// What `Receiver::try_data` found.
@@ -491,6 +511,8 @@ pub struct Receiver {
     last_level: usize,
     pub delivered: Vec<u8>,
     pub not_identified: usize,
+    pub last: Option<DataReport>,
+    bursts_added: u8,
 }
 
 impl Receiver {
@@ -510,6 +532,8 @@ impl Receiver {
             last_level: 0,
             delivered: Vec::new(),
             not_identified: 0,
+            last: None,
+            bursts_added: 0,
         }
     }
 
@@ -532,6 +556,15 @@ impl Receiver {
     pub fn reply(&self) -> Ack {
         let level = if self.snr_db.is_nan() { 0 } else { self.want_level() };
         Ack { expect: self.expect, level, got_level: self.got_level, turn: false }
+    }
+
+    /// The smoothed SNR of the other station, and the level of its last burst.
+    pub fn snr_db(&self) -> f32 {
+        self.snr_db
+    }
+
+    pub fn last_level(&self) -> usize {
+        self.last_level
     }
 
     /// The SNR of a burst from the other station.
@@ -612,18 +645,30 @@ impl Receiver {
             self.soft = vec![vec![0.0; total]; frames];
             self.done = vec![None; frames];
             self.top_rv = 0;
+            self.bursts_added = 0;
         }
-        let (llr, snr) = match l.fast_wave() {
+        let (llr, snr, points) = match l.fast_wave() {
             None => {
                 // The scrambling sequence of the burst has the ACK bit too.
                 let modem = modem(self.profile, level, code);
-                (modem.demodulate(mf, s, nbits, modem.pilot_window(s))?, None)
+                let llr = modem.demodulate(mf, s, nbits, modem.pilot_window(s))?;
+                // The soft bits as points: one axis for BPSK, two for QPSK.
+                let qpsk = matches!(l.wave, Wave::Dsss { qpsk: true, .. });
+                let scale = llr.iter().take(1000).map(|v| v.abs()).sum::<f32>() / llr.len().clamp(1, 1000) as f32;
+                let scale = if qpsk { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 } / scale.max(1e-9);
+                let points = llr
+                    .chunks(if qpsk { 2 } else { 1 })
+                    .take(500)
+                    .map(|c| C32::new(c[0], c.get(1).copied().unwrap_or(0.0)) * scale)
+                    .collect();
+                (llr, None, points)
             }
             Some(wave) => {
-                let (llr, snr) = ofdm_part(&wave, rx, pre, s, nbits)?;
-                (llr, Some(snr))
+                let (llr, snr, points) = ofdm_part(&wave, rx, pre, s, nbits)?;
+                (llr, Some(snr), points)
             }
         };
+        self.bursts_added = self.bursts_added.saturating_add(1);
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
         order.iter().zip(&llr).zip(whiten(llr.len())).for_each(|((&i, &v), w)| plain[i] = if w == 0 { v } else { -v });
@@ -640,6 +685,26 @@ impl Receiver {
             }
         }
         let all = self.done.iter().all(Option::is_some);
+        // For a display: the wrong code bits of this burst, in the frames that
+        // decoded.
+        let mut report = DataReport {
+            level,
+            repeat: rv,
+            frames,
+            frames_ok: self.done.iter().flatten().count(),
+            bursts_added: self.bursts_added,
+            points,
+            pilot_snr_db: snr,
+            ..Default::default()
+        };
+        for (f, payload) in self.done.iter().enumerate() {
+            let Some(payload) = payload else { continue };
+            let sent = frame.encode(payload);
+            let part = &plain[f * l.frame_bits()..(f + 1) * l.frame_bits()];
+            report.bits += part.len();
+            report.bit_errors += ring(rv, l.frame_bits(), total).zip(part).filter(|&(i, &v)| (sent[i] == 0) != (v > 0.0)).count();
+        }
+        self.last = Some(report);
         // The margin moves so that about one first burst in ten fails.
         if first_try {
             self.margin_db = (self.margin_db + if all { -0.05 } else { 0.5 }).clamp(-2.0, 6.0);

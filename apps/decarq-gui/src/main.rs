@@ -1,0 +1,43 @@
+//! `decarq-gui`: the DecARQ window.
+//!
+//! At this stage the window runs two stations through the channel model
+//! (DESIGN.md, milestone 1). It has no sound card and no PTT yet.
+//!
+//! Flags, for a run with nobody at the keyboard:
+//!   --channel KEY   channel model (awgn, mq, mm, md, nvis, hm, hd, flutter)
+//!   --snr DB        SNR in 2400 Hz
+//!   --speed X       clock speed, 1 is real time
+//!   --auto          connect at the start and send test messages
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod app;
+mod engine;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let channel = value("--channel").unwrap_or_else(|| "mq".to_string());
+    let snr: f32 = value("--snr").and_then(|v| v.parse().ok()).unwrap_or(16.0);
+    let speed: f32 = value("--speed").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let auto = args.iter().any(|a| a == "--auto");
+
+    let handle = engine::start(&channel, snr);
+    let _ = handle.cmd.send(engine::Cmd::Speed(speed));
+
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 760.0])
+            .with_min_inner_size([860.0, 660.0])
+            .with_title("DecARQ"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DecARQ",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
+            Ok(Box::new(app::App::new(handle, speed, auto)))
+        }),
+    )?;
+    Ok(())
+}

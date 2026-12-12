@@ -209,6 +209,9 @@ impl Qam {
     }
 }
 
+/// Equalised points that the OFDM receiver keeps for a display.
+const POINTS: usize = 500;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Ofdm,
@@ -533,7 +536,7 @@ impl Wave {
         let mut out = Vec::with_capacity(nbits + 64);
         match self.kind {
             Kind::Ofdm => {
-                self.ofdm_rx(rx, nbits, span_ms, &mut out);
+                self.ofdm_rx(rx, nbits, span_ms, &mut out, &mut Vec::new());
             }
             Kind::DftS => self.dfts_rx(rx, nbits, nvar, span_ms, &mut out),
             Kind::Single => self.single_rx(rx, nbits, nvar, span_ms, &mut out),
@@ -545,14 +548,15 @@ impl Wave {
     /// Soft bits of an OFDM burst and the SNR (noise in 2400 Hz) that its pilots
     /// show. The known clip products are taken out of the noise, so the figure
     /// is that of the channel. It is good to about 6 dB above the clip products.
-    pub fn ofdm_receive(&self, rx: &[C32], nbits: usize, span_ms: f32) -> (Vec<f32>, f32) {
+    pub fn ofdm_receive(&self, rx: &[C32], nbits: usize, span_ms: f32) -> (Vec<f32>, f32, Vec<C32>) {
         let mut out = Vec::with_capacity(nbits + 64);
-        let snr_db = self.ofdm_rx(rx, nbits, span_ms, &mut out);
+        let mut points = Vec::new();
+        let snr_db = self.ofdm_rx(rx, nbits, span_ms, &mut out, &mut points);
         out.truncate(nbits);
-        (out, snr_db)
+        (out, snr_db, points)
     }
 
-    fn ofdm_rx(&self, rx: &[C32], nbits: usize, span_ms: f32, out: &mut Vec<f32>) -> f32 {
+    fn ofdm_rx(&self, rx: &[C32], nbits: usize, span_ms: f32, out: &mut Vec<f32>, points: &mut Vec<C32>) -> f32 {
         let symbols = ofdm_symbols(nbits.div_ceil(self.qam.bits()));
         let pilots = ofdm_pilots();
         let ks = carriers(K_OFDM);
@@ -610,6 +614,10 @@ impl Wave {
                 // The pilots hold the clip products too.
                 let known = nv / g;
                 self.qam.llr(y[s][c] / h[c], known.max(left / g.max(gain * 0.05)), out);
+                // Some equalised points, for a display.
+                if points.len() < POINTS && (s + c) % 3 == 0 {
+                    points.push(y[s][c] / h[c]);
+                }
             }
             if out.len() >= nbits {
                 break;

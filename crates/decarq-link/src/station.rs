@@ -14,7 +14,7 @@
 //! The station has no clock of its own: the caller gives it the time, asks
 //! it for a burst at its deadline, and gives it what the radio heard.
 
-use crate::{ACK_P_FALSE, Ack, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
+use crate::{ACK_P_FALSE, Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
 use decarq_core::{C32, FS, Profile};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{Dsss, detect, identify, tone};
@@ -196,6 +196,19 @@ enum Wait {
     Fresh(f64),
 }
 
+/// The last burst that a station heard and could read, for a display.
+#[derive(Clone, Debug, Default)]
+pub struct Heard {
+    pub time: f64,
+    pub what: &'static str,
+    pub snr_db: f32,
+    pub offset_hz: f32,
+    pub span_ms: f32,
+    pub doppler_hz: f32,
+    /// Paths: delay in ms from the strongest one, and power.
+    pub taps: Vec<(f32, f32)>,
+}
+
 pub struct Station {
     profile: Profile,
     pub call: String,
@@ -220,6 +233,7 @@ pub struct Station {
     /// Times that it took the turn.
     pub turns: usize,
     pub connect_tries: u32,
+    pub heard: Option<Heard>,
 }
 
 impl Station {
@@ -245,6 +259,7 @@ impl Station {
             earliest: 0.0,
             turns: 0,
             connect_tries: 0,
+            heard: None,
         })
     }
 
@@ -311,6 +326,22 @@ impl Station {
     /// Bytes that the other station did not confirm yet.
     pub fn waiting(&self) -> usize {
         self.tx.waiting()
+    }
+
+    /// Level of this station's data, level of the other station's last data
+    /// burst, and the smoothed SNR of the other station.
+    pub fn levels(&self) -> (usize, usize, f32) {
+        (self.tx.level, self.rx.last_level(), self.rx.snr_db())
+    }
+
+    /// What the receiver measured on the last data burst.
+    pub fn report(&self) -> Option<&DataReport> {
+        self.rx.last.as_ref()
+    }
+
+    /// Bytes that the other station confirmed.
+    pub fn confirmed(&self) -> usize {
+        self.tx.delivered_bytes
     }
 
     /// Data bursts sent, repeats among them, and data bursts with no ACK.
@@ -450,6 +481,24 @@ impl Station {
                 continue;
             }
             if let Some(event) = self.read(rx, short, &pre, &mf, &s) {
+                self.heard = Some(Heard {
+                    time: end,
+                    what: match &event {
+                        Event::Ack(_) => "ACK",
+                        Event::Turn(_) => "TURN",
+                        Event::Data { .. } => "DATA",
+                        Event::Control(c) => match c.kind {
+                            Kind::Connect => "CONNECT",
+                            Kind::Accept => "ACCEPT",
+                            Kind::Disconnect => "DISCONNECT",
+                        },
+                    },
+                    snr_db: s.snr_db,
+                    offset_hz: s.carrier_hz,
+                    span_ms: s.delay_span_ms,
+                    doppler_hz: s.doppler_hz,
+                    taps: s.taps.iter().map(|t| (t.delay as f32 / FS as f32 * 1e3, t.power)).collect(),
+                });
                 self.handle(event, s.snr_db, end);
                 return;
             }
