@@ -24,6 +24,24 @@ mod tests {
     }
 
     #[test]
+    fn the_preamble_points_are_two_groups_on_a_two_path_channel() {
+        use decarq_chan::{Model, Path};
+        // Two steady paths 7 ms apart, the second one 6 dB down. With equal
+        // paths the channel has deep nulls: 14 % of the points are then far
+        // from the groups (measured), where all were in four groups before.
+        let m = Model { key: "t", name: "t", paths: vec![Path::new(0.0, 0.0, 0.0, 0.0), Path::new(7.0, -6.0, 0.0, 0.0)] };
+        let pre = Preamble::connect(Profile::P2400);
+        let burst = crate::dsss::tone(&pre, 4096, 512);
+        let rx = pass(&burst, &m, 25.0, 3.0, 9);
+        let (mf, s) = acquire(&pre, &rx).expect("found");
+        let points = crate::probe::chip_points(&pre, &mf, &s, 3000);
+        assert!(points.len() > 1000);
+        // BPSK: all points near +1 or -1 on the real axis.
+        let far = points.iter().filter(|p| (p.re.abs() - 1.0).abs() > 0.4 || p.im.abs() > 0.4).count();
+        assert!(far * 20 < points.len(), "{far} of {} points are far from the two groups", points.len());
+    }
+
+    #[test]
     fn sounding_reads_a_steady_channel() {
         for profile in Profile::ALL {
             let s = sound(profile, "awgn", 10.0, 37.3, 1).expect("found");

@@ -82,35 +82,68 @@ pub struct Tap {
 }
 
 /// The chips of the preamble as equalised symbols, for a display: BPSK, at
-/// +1 and -1 on a clean channel. The strongest path only. The gain of the
-/// channel comes from each period of the code (the chips are known), so the
-/// points follow a fade. At most `max` points, spread evenly.
+/// +1 and -1 on a clean channel. At most `max` points, spread evenly.
+///
+/// The preamble repeats one m-sequence, so each period is cyclic. The
+/// correlation of a period with the sequence gives the channel with all its
+/// paths (the sequence has the ideal periodic autocorrelation). An MMSE
+/// equaliser in the frequency domain then removes the echoes. With the
+/// strongest path only, a second path showed as four groups of points.
 pub fn chip_points(pre: &Preamble, mf: &[C32], s: &Sounding, max: usize) -> Vec<C32> {
     let sps = pre.profile.sps();
     let chips = pre.chips();
-    let delay = s.taps.iter().max_by(|a, b| a.power.total_cmp(&b.power)).map_or(0, |t| t.delay);
+    let n = pre.code_len();
+    let code = m_sequence(n);
+    // Start a little before the first path, so all paths are causal.
+    let early = s.taps.iter().map(|t| t.delay).min().unwrap_or(0).min(0);
     let step = -TAU * f64::from(s.offset_hz) / FS;
     let at = |j: usize| -> Option<C32> {
-        let i = s.origin as isize + (j * sps) as isize + delay;
+        let i = s.origin as isize + (j * sps) as isize + early;
         (i >= 0).then(|| mf.get(i as usize)).flatten().map(|v| v * rot(step * i as f64))
     };
+    // The DFT of n points; n is 31 or 63, so the direct sum is cheap.
+    let table: Vec<C32> = (0..n).map(|k| rot(-TAU * k as f64 / n as f64)).collect();
+    let dft = |x: &[C32], inverse: bool| -> Vec<C32> {
+        (0..n)
+            .map(|k| {
+                let sum: C32 = x.iter().enumerate().map(|(i, v)| v * if inverse { table[(i * k) % n].conj() } else { table[(i * k) % n] }).sum();
+                if inverse { sum / n as f32 } else { sum }
+            })
+            .collect()
+    };
+    let code_f = dft(&code.iter().map(|&c| C32::new(c, 0.0)).collect::<Vec<_>>(), false);
+    let noise = 10f32.powf(-s.snr_db.clamp(-10.0, 40.0) / 10.0);
     let stride = chips.len().div_ceil(max.max(1)).max(1);
     let mut out = Vec::new();
-    for (p, period) in chips.chunks(pre.code_len()).enumerate() {
-        let base = p * pre.code_len();
-        let got: Vec<Option<C32>> = (0..period.len()).map(|j| at(base + j)).collect();
-        let (mut h, mut n) = (C32::ZERO, 0usize);
-        for (g, c) in got.iter().zip(period) {
-            if let Some(g) = g {
-                h += g * c.re;
-                n += 1;
-            }
+    for (p, period) in chips.chunks(n).enumerate() {
+        if period.len() < n {
+            break;
         }
-        if n == 0 || h.norm_sqr() == 0.0 {
+        let base = p * n;
+        let Some(got) = (0..n).map(|j| at(base + j)).collect::<Option<Vec<C32>>>() else { continue };
+        let sign = period[0].re * code[0];
+        let y = dft(&got, false);
+        // Channel in the frequency domain: Y / C. The sequence has almost the
+        // same power in each bin but bin 0, which stays out.
+        let h: Vec<C32> = y.iter().zip(&code_f).enumerate().map(|(k, (y, c))| if k == 0 { C32::ZERO } else { y / (c * sign) }).collect();
+        let mean = h.iter().map(|v| v.norm_sqr()).sum::<f32>() / (n - 1) as f32;
+        if mean == 0.0 {
             continue;
         }
-        let inv = (h / n as f32).inv();
-        out.extend(got.iter().enumerate().filter(|(j, _)| (base + j).is_multiple_of(stride)).filter_map(|(_, g)| g.map(|g| g * inv)));
+        // The estimate of one period has the noise of that period in it: smooth
+        // it to the first third of the period (10 ms in the 2400 profile).
+        let mut taps = dft(&h, true);
+        taps.iter_mut().enumerate().for_each(|(i, t)| {
+            if i > n / 3 {
+                *t = C32::ZERO;
+            }
+        });
+        let h = dft(&taps, false);
+        let x: Vec<C32> = y.iter().zip(&h).enumerate().map(|(k, (y, h))| if k == 0 { C32::ZERO } else { y * h.conj() / (h.norm_sqr() + noise * mean) }).collect();
+        let eq = dft(&x, true);
+        // Bin 0 is the mean of the chips, 1 / n of a sequence: put it back.
+        let dc = sign * code.iter().sum::<f32>() / n as f32;
+        out.extend(eq.iter().enumerate().filter(|(j, _)| (base + j).is_multiple_of(stride)).map(|(_, v)| v + dc));
     }
     out
 }
