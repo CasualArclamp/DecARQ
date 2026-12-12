@@ -618,7 +618,7 @@ impl Wave {
                 self.qam.llr(y[s][c] / h[c], known.max(left / g.max(gain * 0.05)), out);
                 // Equalised data symbols from all of the burst, for a display.
                 cell += 1;
-                if cell % stride == 0 && points.len() < POINTS {
+                if cell.is_multiple_of(stride) && points.len() < POINTS {
                     points.push(y[s][c] / h[c]);
                 }
             }
