@@ -340,6 +340,21 @@ mod tests {
         assert!(o.seconds < 80.0, "{}", o.seconds);
     }
 
+    /// Two faults that this session showed. The zero bytes that fill a burst
+    /// gave all-zero code words, and the clip destroyed that OFDM signal: each
+    /// first burst failed. And a station that waited for a short preamble took
+    /// the disconnect burst for data and answered with an ACK.
+    #[test]
+    fn fill_bytes_need_no_repeat_and_the_disconnect_gets_its_answer() {
+        let model = decarq_chan::model("awgn").unwrap();
+        let o = script(&model, 22.0, &[(0, 1500), (1, 1500), (0, 1500), (1, 1500)], false);
+        assert!(o.complete, "{:?}", o.log);
+        assert_eq!(o.wrong_bytes, 0);
+        assert!(o.log.iter().all(|x| !x.2.contains("repeat")), "{:?}", o.log);
+        let last: Vec<&str> = o.log.iter().rev().take(2).map(|x| x.2.as_str()).collect();
+        assert_eq!(last, ["DISCONNECT", "DISCONNECT"], "{:?}", o.log);
+    }
+
     #[test]
     fn a_session_on_a_weak_fading_link_loses_no_data() {
         let model = decarq_chan::model("mm").unwrap();

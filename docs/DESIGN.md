@@ -570,25 +570,25 @@ is at the mean power; the crest factor of a level is not in it.
 
 | SNR in 2400 Hz | AWGN | Mid-latitude quiet | Mid-latitude moderate | Mid-latitude disturbed |
 |---|---|---|---|---|
-| -16 dB | 7 | 3 | 1 | 1 |
-| -13 dB | 17 | 7 | 5 | 4 |
-| -10 dB | 36 | 12 | 21 | 14 |
-| -7 dB | 131 | 33 | 45 | 40 |
-| -4 dB | 259 | 80 | 91 | 108 |
-| -1 dB | 516 | 142 | 210 | 207 |
-| 2 dB | 598 | 243 | 369 | 310 |
-| 5 dB | 1151 | 517 | 582 | 542 |
-| 8 dB | 1699 | 1068 | 1118 | 985 |
-| 11 dB | 2721 | 1465 | 1523 | 1378 |
-| 14 dB | 3411 | 2026 | 1940 | 1325 |
-| 17 dB | 4586 | 2654 | 2654 | 2174 |
-| 20 dB | 5534 | 3474 | 3682 | 2782 |
-| 23 dB | 6419 | 4509 | 4049 | 3363 |
-| 26 dB | 7322 | 5461 | 4966 | 5344 |
-| 29 dB | 7644 | 6452 | 5844 | 5441 |
-| 32 dB | 7644 | 7156 | 6157 | 5119 |
-| 35 dB | 7644 | 7344 | 6224 | 5872 |
-| 38 dB | 7644 | 7344 | 6421 | 5294 |
+| -16 dB | 5 | 2 | 1 | 0 |
+| -13 dB | 16 | 7 | 4 | 4 |
+| -10 dB | 35 | 13 | 17 | 15 |
+| -7 dB | 136 | 36 | 43 | 39 |
+| -4 dB | 272 | 71 | 115 | 112 |
+| -1 dB | 556 | 145 | 222 | 233 |
+| 2 dB | 672 | 286 | 393 | 449 |
+| 5 dB | 1130 | 585 | 759 | 663 |
+| 8 dB | 1726 | 1062 | 1125 | 1032 |
+| 11 dB | 2721 | 1472 | 1489 | 1378 |
+| 14 dB | 3411 | 2006 | 2068 | 1675 |
+| 17 dB | 4529 | 2715 | 2715 | 2154 |
+| 20 dB | 5421 | 3410 | 3507 | 2485 |
+| 23 dB | 6419 | 4143 | 4262 | 3676 |
+| 26 dB | 7135 | 5430 | 5076 | 4777 |
+| 29 dB | 7644 | 6452 | 6223 | 4956 |
+| 32 dB | 7644 | 7156 | 6157 | 6119 |
+| 35 dB | 7644 | 7344 | 6145 | 5350 |
+| 38 dB | 7644 | 7344 | 6421 | 5793 |
 
 - The top is 7644 bit/s on AWGN from 29 dB, and 5300 to 7300 bit/s on the
   fading channels from 29 to 35 dB.
@@ -626,6 +626,12 @@ Faults found on the way to these figures:
 - On fading channels the short preamble gave a delay span that was too
   long. The channel fit then used too many paths, the noise read low and
   the link went to the top level at 5 to 8 dB.
+- The search for an OFDM header gave a false alarm on about one DSSS
+  burst in ten, and that burst was lost. The limit was 1e-4 for each
+  sequence number, and the list grew from 224 to 1152 numbers with the
+  size classes and the new levels. On AWGN at -4 dB the link went from
+  259 to 213 bit/s. The limit is now 1e-8, and the link gives 272 bit/s.
+  Found with `git worktree` builds of four commits.
 - The noise level from the short preamble made the 64QAM soft bits too
   weak. The top level never decoded in one burst.
 - The short preamble counted products of its own sign changes as noise.
@@ -781,11 +787,36 @@ not change:
 | Disturbed, 0 dB | the same | 70 s (mean of 4) |
 | Quiet, 15 dB | the same | 64 s (mean of 4) |
 
+**The first burst after a connect or a turn.** Measured in sessions of
+eight messages (`decarq session`, 6 seeds for each point): how many
+first bursts and how many later bursts needed a repeat.
+
+- On AWGN at 22 dB, 50 % of all bursts failed. The cause was not the
+  level. The zero bytes that fill a burst gave all-zero code words; that
+  OFDM signal has a high crest factor, and the clip destroyed it. The
+  sender now adds a fixed random bit to each code bit. After that, no
+  burst failed on AWGN at 6, 14 and 22 dB.
+- A station that waited for a short preamble took a disconnect burst for
+  data and answered with an ACK. The short preamble is the end of the
+  long one. The station now looks for the code before the preamble that
+  it found (`probe::longer`).
+- On the fading channels 30 to 40 % of the bursts need a repeat, first
+  bursts and later bursts alike. A larger start margin does not help:
+
+| Start margin | First bursts that failed | Mean session time, 6 fading cases |
+|---|---|---|
+| 1 dB (in use) | 35 % | 144 s |
+| 3 dB | 21 % | 170 s |
+| 5 dB | 19 % | 235 s |
+| 7 dB | 14 % | 256 s |
+
+  A repeat is not lost time: the receiver adds its soft bits. A high
+  level with a repeat is faster than a low level with none. So the level
+  choice stays as it is.
+
 Open for the station:
 
 - The DSSS levels have no short burst.
-- The first burst after a connect or a turn often needs a repeat: the
-  level from the preamble SNR is too high there.
 - The callsign each 10 minutes on a long link.
 - The measurement of the TX/RX switch time at connect.
 - Soft bits of repeated connect bursts added together.

@@ -138,6 +138,25 @@ fn despread(mf: &[C32], base: isize, sps: usize, code: &[C32], delays: std::ops:
     )
 }
 
+/// The short preamble is the end of the long one. This tells if the code is on
+/// the air also before the preamble that `acquire` found: the burst then has
+/// the long preamble. `mf` and `s` come from `acquire` with the short preamble.
+pub fn longer(pre: &Preamble, mf: &[C32], s: &Sounding) -> bool {
+    let sps = pre.profile.sps();
+    let n = pre.period() as isize;
+    let code: Vec<C32> = m_sequence(pre.code_len()).iter().map(|&c| rot(0.0) * c).collect();
+    let Some(tap) = s.taps.iter().max_by(|a, b| a.power.total_cmp(&b.power)) else { return false };
+    let at = |p: isize| despread(mf, s.origin as isize + p * n + tap.delay, sps, &code, 0..1).map(|h| h[0].norm_sqr());
+    let mean = |range: std::ops::Range<isize>| -> Option<f32> {
+        let v: Option<Vec<f32>> = range.clone().map(at).collect();
+        v.map(|v| v.iter().sum::<f32>() / v.len() as f32)
+    };
+    match (mean(-8..-4), mean(0..pre.plus as isize)) {
+        (Some(before), Some(inside)) => before > 0.5 * inside,
+        _ => false,
+    }
+}
+
 /// From received samples to the matched-filter output and the sounding.
 ///
 /// A signal that is off frequency is also off the centre of the matched filter,

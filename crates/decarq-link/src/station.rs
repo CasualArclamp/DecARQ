@@ -18,7 +18,7 @@ use crate::{ACK_P_FALSE, Ack, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chip
 use decarq_core::{C32, FS, Profile};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{Dsss, detect, identify, tone};
-use decarq_phy::probe::{Preamble, Sounding, acquire};
+use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
 
 /// Time for a radio to go from transmit to receive or back (DESIGN.md: the
 /// default before the stations measure it).
@@ -445,6 +445,10 @@ impl Station {
             let pre = ack_preamble(self.profile, short);
             let Some((mf, s)) = acquire(&pre, rx) else { continue };
             heard = true;
+            // The short preamble is the end of the long one.
+            if short && longer(&pre, &mf, &s) {
+                continue;
+            }
             if let Some(event) = self.read(rx, short, &pre, &mf, &s) {
                 self.handle(event, s.snr_db, end);
                 return;

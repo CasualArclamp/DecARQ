@@ -19,7 +19,7 @@ use decarq_core::{C32, Profile, Rng};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{Dsss, detect, identify, tone};
 use decarq_phy::fast::{self, Qam};
-use decarq_phy::probe::{Preamble, Sounding, acquire};
+use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Wave {
@@ -75,6 +75,12 @@ const FIRST_OFDM: usize = 6;
 
 /// Chips of the pilot-only header of an OFDM burst (0.26 s).
 const HEADER_CHIPS: usize = 512;
+
+/// Probability that one header sequence number passes with no header there.
+/// The list has more than 1000 numbers. With 1e-4, about one DSSS burst in ten
+/// gave a false OFDM header and was lost (measured: 213 bit/s at -4 dB on
+/// AWGN, 259 bit/s with a list of 224 numbers).
+const HEADER_P_FALSE: f64 = 1e-8;
 
 /// The first level with the short preamble (draft).
 const FIRST_SHORT: usize = 3;
@@ -155,6 +161,14 @@ fn shuffle(n: usize) -> Vec<usize> {
         p.swap(i, (rng.next_u64() >> 20) as usize % (i + 1));
     }
     p
+}
+
+/// A fixed random bit for each bit of a burst. The sender adds it to the code
+/// bits. Without it, bytes of one value give long runs of one code bit: an
+/// OFDM burst then has a high crest factor, and the clip destroys it.
+fn whiten(n: usize) -> Vec<u8> {
+    let mut rng = Rng::new(0x57A7_1C00);
+    (0..n).map(|_| rng.bit()).collect()
 }
 
 /// Positions in the whole code of a frame that repeat number `rv` sends: the
@@ -351,7 +365,7 @@ impl Sender {
             bits.extend(ring(self.rv, l.frame_bits(), code.len()).map(|i| code[i]));
         }
         let order = shuffle(bits.len());
-        let mixed: Vec<u8> = order.iter().map(|&i| bits[i]).collect();
+        let mixed: Vec<u8> = order.iter().zip(whiten(bits.len())).map(|(&i, w)| bits[i] ^ w).collect();
         self.bursts += 1;
         if self.rv > 0 {
             self.repeats += 1;
@@ -489,6 +503,8 @@ impl Receiver {
             top_rv: 0,
             done: Vec::new(),
             snr_db: f32::NAN,
+            // Measured in sessions on fading channels: a start margin of 3, 5 or
+            // 7 dB gives fewer repeats but longer sessions (DESIGN.md section 6).
             margin_db: 1.0,
             got_level: 0,
             last_level: 0,
@@ -535,6 +551,10 @@ impl Receiver {
             let pre = ack_preamble(self.profile, short);
             let Some((mf, s)) = acquire(&pre, rx) else { continue };
             heard = true;
+            // The short preamble is the end of the long one.
+            if short && longer(&pre, &mf, &s) {
+                continue;
+            }
             if let Tried::Data { fast } = self.try_data(rx, short, &pre, &mf, &s, &[]) {
                 return Some((self.reply(), fast));
             }
@@ -557,7 +577,7 @@ impl Receiver {
         // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
         // under the data, through the burst.
         let header = codes_of(true);
-        let mut code = if header.is_empty() { None } else { detect(pre, mf, s, &header, HEADER_CHIPS, 1e-4) };
+        let mut code = if header.is_empty() { None } else { detect(pre, mf, s, &header, HEADER_CHIPS, HEADER_P_FALSE) };
         if code.is_none() {
             let mut list = codes_of(false);
             list.extend_from_slice(extra);
@@ -606,7 +626,7 @@ impl Receiver {
         };
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
-        order.iter().zip(&llr).for_each(|(&i, &v)| plain[i] = v);
+        order.iter().zip(&llr).zip(whiten(llr.len())).for_each(|((&i, &v), w)| plain[i] = if w == 0 { v } else { -v });
         self.top_rv = self.top_rv.max(rv);
         // How much of the code the bursts so far reach.
         let reach = (usize::from(self.top_rv) + 1) * l.frame_bits();
