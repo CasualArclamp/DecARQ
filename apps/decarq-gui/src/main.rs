@@ -8,10 +8,13 @@
 //!   --snr DB        SNR in 2400 Hz
 //!   --speed X       clock speed, 1 is real time
 //!   --auto          connect at the start and send test messages
+//!   --monitor       start with the monitor (speakers) on
+//!   --volume V      monitor volume, 0 to 1
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod engine;
+mod monitor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,7 +24,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let speed: f32 = value("--speed").and_then(|v| v.parse().ok()).unwrap_or(1.0);
     let auto = args.iter().any(|a| a == "--auto");
 
-    let handle = engine::start(&channel, snr);
+    let shared = monitor::Shared::new();
+    shared.on.store(args.iter().any(|a| a == "--monitor"), std::sync::atomic::Ordering::Relaxed);
+    if let Some(v) = value("--volume").and_then(|v| v.parse::<f32>().ok()) {
+        shared.set_volume(v.clamp(0.0, 1.0));
+    }
+    let handle = engine::start(&channel, snr, shared.clone());
     let _ = handle.cmd.send(engine::Cmd::Speed(speed));
 
     let options = eframe::NativeOptions {
@@ -36,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
-            Ok(Box::new(app::App::new(handle, speed, auto)))
+            Ok(Box::new(app::App::new(handle, speed, auto, shared)))
         }),
     )?;
     Ok(())

@@ -32,6 +32,9 @@ pub struct App {
     speed: f32,
     auto: bool,
     auto_step: u8,
+    monitor: std::sync::Arc<crate::monitor::Shared>,
+    /// The open speakers, or why they did not open.
+    speakers: Option<Result<(cpal::Stream, String), String>>,
 }
 
 fn level_name(i: usize) -> String {
@@ -58,7 +61,7 @@ fn heat(v: u8) -> Color32 {
 }
 
 impl App {
-    pub fn new(handle: Handle, speed: f32, auto: bool) -> App {
+    pub fn new(handle: Handle, speed: f32, auto: bool, monitor: std::sync::Arc<crate::monitor::Shared>) -> App {
         let view = handle.view.lock().unwrap().clone();
         let snr = view.snr_db;
         App {
@@ -72,6 +75,8 @@ impl App {
             speed,
             auto,
             auto_step: 0,
+            monitor,
+            speakers: None,
         }
     }
 
@@ -131,6 +136,33 @@ impl App {
                 self.send(Cmd::Speed(self.speed));
             }
         });
+        ui.horizontal(|ui| {
+            use std::sync::atomic::Ordering;
+            let mut on = self.monitor.on.load(Ordering::Relaxed);
+            if ui.checkbox(&mut on, "Monitor").on_hover_text("Play what this station hears on the default speakers").changed() {
+                self.monitor.on.store(on, Ordering::Relaxed);
+            }
+            // The speakers open at the first use.
+            if on && self.speakers.is_none() {
+                self.speakers = Some(crate::monitor::open(self.monitor.clone()));
+            }
+            let mut volume = self.monitor.volume();
+            if ui.add_enabled(on, egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false).text("volume")).changed() {
+                self.monitor.set_volume(volume);
+            }
+            match &self.speakers {
+                Some(Ok((_, name))) if on => {
+                    ui.label(RichText::new(name).color(DIM));
+                    if (self.speed - 1.0).abs() > 0.05 {
+                        ui.label(RichText::new("the sound has gaps when the clock is not 1x").color(WARN));
+                    }
+                }
+                Some(Err(why)) => {
+                    ui.label(RichText::new(why).color(BAD));
+                }
+                _ => {}
+            }
+        });
     }
 
     fn info(&self, ui: &mut Ui, rect: Rect) {
@@ -159,8 +191,10 @@ impl App {
         };
         // Margin: the smoothed SNR against the SNR at which the rate control
         // selects the level of the incoming data.
-        let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|m| live && m.is_finite());
-        let next = LEVELS.get(inn + 1).map(|l| l.snr_db - snr).filter(|m| live && m.is_finite());
+        // No incoming data burst yet: no level in and no margin.
+        let got = live && v.report.is_some();
+        let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|m| got && m.is_finite());
+        let next = LEVELS.get(inn + 1).map(|l| l.snr_db - snr).filter(|m| got && m.is_finite());
         let x0 = rect.left() + 12.0;
         let x1 = rect.left() + col + 6.0;
         let y0 = rect.top() + 10.0;
@@ -170,7 +204,7 @@ impl App {
             "Link",
             &[
                 ("Level out", if live { level_name(out) } else { "-".into() }, TEXT),
-                ("Level in", if live { level_name(inn) } else { "-".into() }, TEXT),
+                ("Level in", if got { level_name(inn) } else { "-".into() }, TEXT),
                 ("Rate", format!("{:.0} bit/s", v.rate), TEXT),
                 ("Turn", turn.to_string(), TEXT),
                 ("Queue", format!("{} B", v.queue), TEXT),
@@ -454,7 +488,7 @@ impl eframe::App for App {
             let v = &self.view;
             let (_, inn, snr) = v.levels;
             let live = v.state != State::Idle && v.state != State::Calling && snr.is_finite();
-            let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|_| live);
+            let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|_| live && v.report.is_some());
             let heard = v.heard.as_ref().filter(|_| live);
             Self::meter(
                 ui,

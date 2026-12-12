@@ -68,7 +68,7 @@ pub struct Handle {
     pub cmd: Sender<Cmd>,
 }
 
-pub fn start(channel_key: &str, snr_db: f32) -> Handle {
+pub fn start(channel_key: &str, snr_db: f32, monitor: std::sync::Arc<crate::monitor::Shared>) -> Handle {
     let view = Arc::new(Mutex::new(View {
         time: 0.0,
         state: State::Idle,
@@ -92,7 +92,7 @@ pub fn start(channel_key: &str, snr_db: f32) -> Handle {
     let (cmd, rx) = channel();
     let shared = view.clone();
     let key = channel_key.to_string();
-    std::thread::spawn(move || Engine::new(shared, rx, &key, snr_db).run());
+    std::thread::spawn(move || Engine::new(shared, rx, &key, snr_db, monitor).run());
     Handle { view, cmd }
 }
 
@@ -119,10 +119,11 @@ struct Engine {
     inbox: Vec<u8>,
     far_inbox: usize,
     far_reply_at: Option<f64>,
+    monitor: crate::monitor::Feed,
 }
 
 impl Engine {
-    fn new(view: Arc<Mutex<View>>, cmd: Receiver<Cmd>, key: &str, snr_db: f32) -> Engine {
+    fn new(view: Arc<Mutex<View>>, cmd: Receiver<Cmd>, key: &str, snr_db: f32, monitor: Arc<crate::monitor::Shared>) -> Engine {
         let profile = Profile::P2400;
         let model = decarq_chan::model(key).unwrap_or_else(|| decarq_chan::model("awgn").unwrap());
         let probe = Control { kind: Kind::Connect, level: 0, to: FAR.into(), from: LOCAL.into() }.burst(profile);
@@ -145,6 +146,7 @@ impl Engine {
             inbox: Vec::new(),
             far_inbox: 0,
             far_reply_at: None,
+            monitor: crate::monitor::Feed::new(monitor),
         }
     }
 
@@ -220,6 +222,7 @@ impl Engine {
     /// the speed of the clock.
     fn air(&mut self, audio: &[C32], on_air: Option<(String, bool)>) {
         for chunk in audio.chunks(ROW) {
+            self.monitor.push(chunk, 0.25 / self.ref_power.sqrt().max(1e-9));
             let mut x = vec![C32::ZERO; ROW];
             for (i, (o, v)) in x.iter_mut().zip(chunk).enumerate() {
                 let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / ROW as f32).cos();

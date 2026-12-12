@@ -910,7 +910,12 @@ The window runs two stations through the channel model. It has no sound card and
 The margin is the smoothed SNR minus the SNR at which the rate control selects the level of the incoming data.
 "Bits corrected" is the share of wrong code bits before the decoder, in the frames that decoded.
 
+The Monitor box plays what the local station hears on the default speakers, with a volume slider.
+The sound has gaps when the clock is not 1x.
+
 For a run with nobody at the keyboard:
 
     decarq-gui --auto --channel mm --snr 22 --speed 2
+
+Add `--monitor --volume 0.3` to start with the monitor on.
 
