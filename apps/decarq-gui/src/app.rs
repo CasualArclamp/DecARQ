@@ -69,7 +69,7 @@ fn level_name(i: usize) -> String {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
         Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
-        Wave::Sofdm => "SOFDM QPSK".to_string(),
+        Wave::Sofdm => "OFDM-S QPSK".to_string(),
     };
     format!("{}, {wave}", i + 1)
 }
@@ -114,7 +114,7 @@ fn mode_tags(level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<
             let m = l.sofdm()?;
             tags.push((format!("{:.0} Hz", m.interval_hz()), BLUE));
             tags.push((format!("guard {:.1} ms", m.guard_ms()), BLUE));
-            "SOFDM QPSK".to_string()
+            "OFDM-S QPSK".to_string()
         }
     };
     tags.push((format!("{} frame{}", l.frames, if l.frames == 1 { "" } else { "s" }), DIM));
@@ -740,7 +740,7 @@ impl App {
                 decarq_link::Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
                 decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
                 decarq_link::Wave::Mfsk { tones, .. } => format!("MFSK {tones}"),
-                decarq_link::Wave::Sofdm => "SOFDM QPSK".to_string(),
+                decarq_link::Wave::Sofdm => "OFDM-S QPSK".to_string(),
             };
             let text = format!("Level {}: {wave}, {:.0} bit/s", i + 1, l.net_rate(decarq_core::Profile::P2400));
             if i == top { format!("No limit ({text})") } else { text }

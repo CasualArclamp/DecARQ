@@ -1285,7 +1285,9 @@ Result:
 ### Short-symbol OFDM levels (23 and 24)
 
 Rory: "Yes, add levels". `decarq_phy::sofdm`: the 64-point QPSK+pil modem of
-the measurement above, with a timing search.
+the measurement above, with a timing search. The window and `decarq levels` call
+the mode "OFDM-S QPSK" (Rory: "call it OFDM-S QPSK"); the code calls it
+`Sofdm`.
 
 | Level | Code | Frames | Rate on air, bit/s | Selected from |
 |---|---|---|---|---|
