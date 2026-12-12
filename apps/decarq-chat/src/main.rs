@@ -188,6 +188,7 @@ impl App {
                     });
                 }
                 Event::Note(text) => self.note(text),
+                Event::Bytes(_) => {}
             }
         }
     }

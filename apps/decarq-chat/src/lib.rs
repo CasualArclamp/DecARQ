@@ -85,6 +85,8 @@ pub enum Event {
     FileProgress { name: String, got: u64, size: u64 },
     FileDone { name: String, path: PathBuf, size: u64, seconds: f64, ok: bool },
     Note(String),
+    /// The bytes of the link as they are: only from [`Client::start_raw`].
+    Bytes(Vec<u8>),
 }
 
 /// What comes in on the data port: lines of text, and files.
@@ -150,6 +152,8 @@ impl Incoming {
             let text = text.trim_end_matches('\r');
             match text.strip_prefix("\u{1}FILE ") {
                 Some(header) => self.open(header, emit),
+                // 0x02 starts a line of another application (mail): not chat.
+                None if text.starts_with('\u{2}') => {}
                 None => emit(Event::Text(text.to_string())),
             }
         }
@@ -186,6 +190,16 @@ pub struct Client {
 impl Client {
     /// `wake` runs after each event (a window uses it to draw again).
     pub fn start(host: &str, port: u16, dir: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Client {
+        Client::open(host, port, Some(dir), wake)
+    }
+
+    /// As [`Client::start`], for an application with its own protocol: the
+    /// bytes of the link come as [`Event::Bytes`].
+    pub fn start_raw(host: &str, port: u16, wake: impl Fn() + Send + Sync + 'static) -> Client {
+        Client::open(host, port, None, wake)
+    }
+
+    fn open(host: &str, port: u16, dir: Option<PathBuf>, wake: impl Fn() + Send + Sync + 'static) -> Client {
         let (tx, events) = channel();
         let (out, jobs) = channel::<Vec<u8>>();
         let control = Arc::new(Mutex::new(None::<TcpStream>));
@@ -224,13 +238,16 @@ impl Client {
                     let reader = {
                         let (emit, mut d, dir) = (emit.clone(), d, dir.clone());
                         std::thread::spawn(move || {
-                            let mut incoming = Incoming::new(dir);
+                            let mut incoming = dir.map(Incoming::new);
                             let mut buf = [0u8; 4096];
                             while let Ok(n) = d.read(&mut buf) {
                                 if n == 0 {
                                     break;
                                 }
-                                incoming.feed(&buf[..n], &mut |e| emit(e));
+                                match &mut incoming {
+                                    Some(i) => i.feed(&buf[..n], &mut |e| emit(e)),
+                                    None => emit(Event::Bytes(buf[..n].to_vec())),
+                                }
                             }
                         })
                     };
@@ -265,6 +282,10 @@ impl Client {
     /// A command line for the modem. False with no modem.
     pub fn command(&self, line: &str) -> bool {
         self.control.lock().unwrap().as_mut().is_some_and(|c| c.write_all(format!("{line}\n").as_bytes()).is_ok())
+    }
+
+    pub fn send_bytes(&self, bytes: Vec<u8>) {
+        let _ = self.out.send(bytes);
     }
 
     pub fn send_text(&self, line: &str) {

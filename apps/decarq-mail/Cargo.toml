@@ -1,0 +1,20 @@
+[package]
+name = "decarq-mail"
+description = "DecARQ: mail between stations through a mailbox station"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "decarq-mailbox"
+path = "src/bin/mailbox.rs"
+
+[[bin]]
+name = "decarq-mail-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+decarq-chat = { path = "../decarq-chat" }
+flate2 = "1"

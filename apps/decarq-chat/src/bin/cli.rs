@@ -73,6 +73,7 @@ fn show(e: Event, shared: &Shared, peer: &mut String, tenth: &mut u64) {
             }
         }
         Event::Note(text) => println!("* {text}"),
+        Event::Bytes(_) => {}
     }
 }
 

@@ -14,4 +14,6 @@ interface and the plan.
 Read [docs/HOST-API.md](docs/HOST-API.md) for the TCP interface and the
 `decarq-chat` window.
 
+Read [docs/MAIL.md](docs/MAIL.md) for mail through a mailbox station.
+
 Licence: GPL-3.0-or-later.

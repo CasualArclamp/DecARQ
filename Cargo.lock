@@ -525,6 +525,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "decarq-mail"
+version = "0.0.1"
+dependencies = [
+ "decarq-chat",
+ "flate2",
+]
+
+[[package]]
 name = "decarq-phy"
 version = "0.0.1"
 dependencies = [
