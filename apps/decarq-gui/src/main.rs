@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared = monitor::Shared::new();
     shared.on.store(args.iter().any(|a| a == "--monitor"), std::sync::atomic::Ordering::Relaxed);
     if let Some(v) = value("--volume").and_then(|v| v.parse::<f32>().ok()) {
-        shared.set_volume(v.clamp(0.0, 1.0));
+        shared.set_volume(v.clamp(0.0, 1.0) * monitor::MONITOR_TOP);
     }
     host::start(value("--tcp").and_then(|v| v.parse().ok()).unwrap_or(host::DEFAULT_PORT));
     // The saved settings, then the flags. The flags are not saved.

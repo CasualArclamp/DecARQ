@@ -87,6 +87,12 @@ impl Dsss {
     /// Soft bits (a positive value is bit 0) from the matched-filter output.
     /// `win` is the half width of the pilot filter in symbols.
     pub fn demodulate(&self, mf: &[C32], s: &Sounding, nbits: usize, win: usize) -> Option<Vec<f32>> {
+        self.demodulate_points(mf, s, nbits, win, 0).map(|x| x.0)
+    }
+
+    /// As [`Dsss::demodulate`], and up to `max` despread symbols after the
+    /// path combiner, for a display: complex, with the signal at unit power.
+    pub fn demodulate_points(&self, mf: &[C32], s: &Sounding, nbits: usize, win: usize, max: usize) -> Option<(Vec<f32>, Vec<C32>)> {
         let sps = self.pre.profile.sps();
         let sf = self.sf;
         let nsym = nbits / self.bits_per_symbol();
@@ -152,11 +158,18 @@ impl Dsss {
         // noise of a data sum.
         let sigma2 = (noise / noise_n.max(1) as f64) as f32 * PILOT * (sf * sf) as f32;
         let k = if self.qpsk { 2.0 * std::f32::consts::SQRT_2 } else { 4.0 } / sigma2.max(1e-30);
-        Some(if self.qpsk {
+        // The mean of |re| (BPSK) or of |re| and |im| (QPSK) is the amplitude
+        // of the signal on one axis.
+        let axis = combined.iter().map(|c| if self.qpsk { 0.5 * (c.re.abs() + c.im.abs()) } else { c.re.abs() }).sum::<f32>() / nsym.max(1) as f32;
+        let unit = if self.qpsk { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 } / axis.max(1e-30);
+        let stride = nsym.div_ceil(max.max(1)).max(1);
+        let points = if max == 0 { Vec::new() } else { combined.iter().step_by(stride).map(|c| c * unit).collect() };
+        let llr = if self.qpsk {
             combined.iter().flat_map(|c| [c.re * k, c.im * k]).collect()
         } else {
             combined.iter().map(|c| c.re * k).collect()
-        })
+        };
+        Some((llr, points))
     }
 }
 

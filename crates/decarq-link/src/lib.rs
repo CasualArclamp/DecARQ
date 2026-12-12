@@ -20,7 +20,7 @@ use decarq_core::{C32, Profile, Rng};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{BLOCK_FAST, Dsss, detect, detect_block, identify, tone};
 use decarq_phy::mfsk::Mfsk;
-use decarq_phy::fast::{self, Qam};
+use decarq_phy::fast::{self, Guard, Qam};
 use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
 
 #[derive(Clone, Copy, Debug)]
@@ -170,8 +170,13 @@ impl Level {
     }
 
     pub fn fast_wave(&self) -> Option<fast::Wave> {
+        self.fast_wave_guard(Guard::Medium)
+    }
+
+    /// The OFDM modem of this level with a guard option.
+    pub fn fast_wave_guard(&self, guard: Guard) -> Option<fast::Wave> {
         match self.wave {
-            Wave::Ofdm { qam, clip_db } => Some(fast::Wave::new(fast::Kind::Ofdm, qam, Some(clip_db))),
+            Wave::Ofdm { qam, clip_db } => Some(fast::Wave::ofdm(qam, Some(clip_db), guard)),
             Wave::Dsss { .. } | Wave::Mfsk { .. } => None,
         }
     }
@@ -203,9 +208,51 @@ fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
 /// Scrambling sequence number of a data burst: 2 bits size class, 1 bit for the
 /// ACK that the sender asks for, 5 bits level, 2 bits sequence number, 2 bits
 /// repeat number.
-fn code_of(class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
-    u32::from(class & 3) << 10 | u32::from(fast_ack) << 9 | (level as u32 & 31) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
+/// An OFDM burst also has 2 bits for its guard option (0 = medium, 1 = short,
+/// 2 = long).
+fn code_of(guard: Guard, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
+    guard_field(guard) << 12 | u32::from(class & 3) << 10 | u32::from(fast_ack) << 9 | (level as u32 & 31) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
 }
+
+fn guard_field(guard: Guard) -> u32 {
+    match guard {
+        Guard::Medium => 0,
+        Guard::Short => 1,
+        Guard::Long => 2,
+    }
+}
+
+fn guard_of(code: u32) -> Guard {
+    match code >> 12 & 3 {
+        1 => Guard::Short,
+        2 => Guard::Long,
+        _ => Guard::Medium,
+    }
+}
+
+/// The delay from the first to the last path within 10 dB of the strongest
+/// one, ms. A weaker tap can be a product of the short preamble.
+pub fn strong_span_ms(s: &Sounding) -> f32 {
+    let top = s.taps.iter().map(|t| t.power).fold(0.0, f32::max);
+    let strong = || s.taps.iter().filter(|t| t.power >= 0.1 * top).map(|t| t.delay);
+    (strong().max().unwrap_or(0) - strong().min().unwrap_or(0)) as f32 / decarq_core::FS as f32 * 1e3
+}
+
+/// The sender goes to the long guard above this delay span, and back to the
+/// medium guard below the second figure (draft; the medium guard holds 3.5 ms).
+const LONG_ON_MS: f32 = 3.0;
+const LONG_OFF_MS: f32 = 2.5;
+/// The sender goes to the short guard above this Doppler spread when the delay
+/// span is below `SHORT_SPAN_MS` and the SNR is above `SHORT_SNR_DB` (draft).
+/// Measured on two paths, 0.5 ms, 5 Hz: the short guard gives 25 % more at
+/// 20 and 26 dB, and 10 to 20 % less at 8 and 14 dB.
+/// The figures are those of the sounding, which reads low on that channel
+/// (measured medians: 3.0 Hz for 5 Hz, and 17 dB at 20 dB). It reads 0.4 Hz on
+/// the mid-latitude moderate channel and 1.2 Hz on the low-latitude moderate one.
+const SHORT_ON_HZ: f32 = 2.2;
+const SHORT_OFF_HZ: f32 = 1.7;
+const SHORT_SPAN_MS: f32 = 1.0;
+const SHORT_SNR_DB: f32 = 15.0;
 
 /// A fixed shuffle of the code bits of a burst, so a fade hits all frames and
 /// all parts of a frame alike.
@@ -324,10 +371,10 @@ impl Ack {
 
     /// The ACK and the SNR at which it came in. `found` tells if the preamble
     /// was there.
-    pub fn receive(profile: Profile, rx: &[C32], fast: bool, flutter: bool, found: &mut bool) -> Option<(Ack, f32)> {
+    pub fn receive(profile: Profile, rx: &[C32], fast: bool, flutter: bool, found: &mut Option<Sounding>) -> Option<(Ack, f32)> {
         let pre = ack_preamble(profile, fast);
         let (mf, s) = acquire(&pre, rx)?;
-        *found = true;
+        *found = Some(s.clone());
         let code = ack_code(&pre, &mf, &s, &Ack::codes(fast), fast, flutter)?;
         Some((Ack::from_code(code), s.snr_db))
     }
@@ -368,6 +415,15 @@ pub struct Sender {
     pub bursts: usize,
     pub repeats: usize,
     pub lost_acks: usize,
+    /// The guard option of the OFDM bursts.
+    pub guard: Guard,
+    /// `Some`: the guard option stays (for measurements).
+    pub fixed_guard: Option<Guard>,
+    /// Smoothed delay span (ms) and Doppler spread (Hz) of the bursts from
+    /// the other station. The path is the same in the two directions.
+    span_ms: f32,
+    doppler_hz: f32,
+    heard_snr_db: f32,
 }
 
 impl Sender {
@@ -376,6 +432,11 @@ impl Sender {
             profile,
             level,
             max_level: FIRST_MFSK - 1,
+            guard: Guard::Medium,
+            fixed_guard: None,
+            span_ms: f32::NAN,
+            doppler_hz: f32::NAN,
+            heard_snr_db: f32::NAN,
             seq: 0,
             rv: 0,
             misses: 0,
@@ -394,6 +455,31 @@ impl Sender {
 
     pub fn push(&mut self, bytes: &[u8]) {
         self.queue.extend_from_slice(bytes);
+    }
+
+    /// The sounding of a burst from the other station. It selects the guard
+    /// option of the OFDM bursts. The Doppler figure of one preamble has a
+    /// large scatter, so the smoothing is slow.
+    pub fn note_channel(&mut self, s: &Sounding, short: bool) {
+        let mix = |old: f32, new: f32| if old.is_nan() { new } else { 0.5 * old + 0.5 * new };
+        self.span_ms = mix(self.span_ms, strong_span_ms(s));
+        self.heard_snr_db = mix(self.heard_snr_db, s.snr_db);
+        let fast = self.span_ms < SHORT_SPAN_MS && self.heard_snr_db > SHORT_SNR_DB;
+        let _ = short;
+        self.doppler_hz = if self.doppler_hz.is_nan() { s.doppler_hz } else { 0.75 * self.doppler_hz + 0.25 * s.doppler_hz };
+        self.guard = match self.guard {
+            _ if self.fixed_guard.is_some() => self.fixed_guard.unwrap(),
+            Guard::Long if self.span_ms > LONG_OFF_MS => Guard::Long,
+            _ if self.span_ms > LONG_ON_MS => Guard::Long,
+            Guard::Short if self.doppler_hz > SHORT_OFF_HZ && fast => Guard::Short,
+            _ if self.doppler_hz > SHORT_ON_HZ && fast => Guard::Short,
+            _ => Guard::Medium,
+        };
+    }
+
+    /// The channel figures of an earlier sender (a connect starts a new one).
+    pub fn keep_channel(&mut self, old: &Sender) {
+        (self.guard, self.fixed_guard, self.span_ms, self.doppler_hz, self.heard_snr_db) = (old.guard, old.fixed_guard, old.span_ms, old.doppler_hz, old.heard_snr_db);
     }
 
     /// The sender is at an MFSK level: the channel changes fast.
@@ -469,7 +555,8 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        let code = code_of(self.class, self.fast_ack, self.level, self.seq, self.rv);
+        let guard = if matches!(l.wave, Wave::Ofdm { .. }) { self.fixed_guard.unwrap_or(self.guard) } else { Guard::Medium };
+        let code = code_of(guard, self.class, self.fast_ack, self.level, self.seq, self.rv);
         if let Some(m) = l.mfsk() {
             // Preamble and header, then the tones at the same mean power. The
             // band filter takes off what the tone changes put outside the band.
@@ -478,7 +565,7 @@ impl Sender {
             tx.extend(fast::band_filter(&m.modulate(&mixed)).iter().map(|v| v * scale));
             return tx;
         }
-        match l.fast_wave() {
+        match l.fast_wave_guard(guard) {
             None => modem(self.profile, self.level, code).modulate(&mixed),
             Some(wave) => {
                 // Preamble and header, then the OFDM symbols at the same mean power.
@@ -553,8 +640,8 @@ fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits:
     let top = s.taps.iter().map(|t| t.power).fold(0.0, f32::max);
     let strong = || s.taps.iter().filter(|t| t.power >= 0.1 * top).map(|t| t.delay);
     let early = strong().min().unwrap_or(0).min(0) - 2;
-    // The delay span of the same taps, with a margin, inside the 4 ms guard.
-    let span_ms = ((strong().max().unwrap_or(0) - strong().min().unwrap_or(0)) as f32 / decarq_core::FS as f32 * 1e3 + 0.5).min(3.5);
+    // The delay span of the same taps, with a margin, inside the guard.
+    let span_ms = (strong_span_ms(s) + 0.5).min(wave.guard.guard_ms() - 0.5);
     let head = (pre.chip_count() + HEADER_CHIPS) * sps + 2 * decarq_phy::pulse::SPAN * sps;
     let start = s.origin as isize - (decarq_phy::pulse::SPAN * sps) as isize + early + head as isize;
     let len = wave.ofdm_len(nbits);
@@ -593,6 +680,8 @@ pub struct DataReport {
     pub points: Vec<C32>,
     /// SNR from the OFDM pilots.
     pub pilot_snr_db: Option<f32>,
+    /// The guard option of an OFDM burst.
+    pub guard: Option<Guard>,
 }
 
 /// What `Receiver::try_data` found.
@@ -789,7 +878,9 @@ impl Receiver {
                             Wave::Mfsk { .. } => 2,
                         }
             });
-            (0u32..8).flat_map(|f| set.clone().flat_map(move |l| (0..16).map(move |x| f << 9 | (l as u32) << 4 | x))).collect()
+            // Only an OFDM burst has a guard field.
+            let guards = if kind == 1 { 3u32 } else { 1 };
+            (0..guards).flat_map(|g| (0u32..8).flat_map(move |f| (0..16).map(move |x| g << 12 | f << 9 | x))).flat_map(|c| set.clone().map(move |l| c | (l as u32) << 4)).collect()
         };
         // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
         // under the data, through the burst.
@@ -848,7 +939,7 @@ impl Receiver {
             let sps = pre.profile.sps();
             let head = (pre.chip_count() + HEADER_CHIPS + decarq_phy::pulse::SPAN) * sps;
             let end = s.origin
-                + match (l.fast_wave(), l.mfsk()) {
+                + match (l.fast_wave_guard(guard_of(code)), l.mfsk()) {
                     (Some(wave), _) => head + wave.ofdm_len(nbits),
                     (_, Some(m)) => head + m.burst_len(nbits),
                     _ => modem(self.profile, level, code).burst_len(nbits),
@@ -867,7 +958,7 @@ impl Receiver {
             self.top_rv = 0;
             self.bursts_added = 0;
         }
-        let (llr, snr, points) = match l.fast_wave() {
+        let (llr, snr, points) = match l.fast_wave_guard(guard_of(code)) {
             None if l.mfsk().is_some() => {
                 let m = l.mfsk().unwrap();
                 let sps = pre.profile.sps();
@@ -896,20 +987,11 @@ impl Receiver {
             None => {
                 // The scrambling sequence of the burst has the ACK bit too.
                 let modem = modem(self.profile, level, code);
-                let Some(llr) = modem.demodulate(mf, s, nbits, modem.pilot_window(s)) else {
+                let Some((llr, points)) = modem.demodulate_points(mf, s, nbits, modem.pilot_window(s), 6000) else {
                     self.need = s.origin + modem.burst_len(nbits);
                     self.cut_short = true;
                     return None;
                 };
-                // The soft bits as points: one axis for BPSK, two for QPSK.
-                let qpsk = matches!(l.wave, Wave::Dsss { qpsk: true, .. });
-                let scale = llr.iter().map(|v| v.abs()).sum::<f32>() / llr.len().max(1) as f32;
-                let scale = if qpsk { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 } / scale.max(1e-9);
-                let points = llr
-                    .chunks(if qpsk { 2 } else { 1 })
-                    .take(6000)
-                    .map(|c| C32::new(c[0], c.get(1).copied().unwrap_or(0.0)) * scale)
-                    .collect();
                 (llr, None, points)
             }
             Some(wave) => {
@@ -966,6 +1048,7 @@ impl Receiver {
             bursts_added: self.bursts_added,
             points,
             pilot_snr_db: snr,
+            guard: matches!(l.wave, Wave::Ofdm { .. }).then(|| guard_of(code)),
             ..Default::default()
         };
         for (f, payload) in self.done.iter().enumerate() {
@@ -1022,7 +1105,7 @@ mod tests {
         let model = decarq_chan::model("awgn").unwrap();
         for (n, ack) in [Ack { expect: 3, level: 5, got_level: 2, turn: false }, Ack { expect: 0, level: 0, got_level: 0, turn: true }, Ack { expect: 1, level: 12, got_level: 4, turn: false }].iter().enumerate() {
             let rx = pass(&ack.burst(Profile::P2400, false), &model, -12.0, 20.0, 40 + n as u64);
-            let mut found = false;
+            let mut found = None;
             assert_eq!(Ack::receive(Profile::P2400, &rx, false, false, &mut found).map(|x| x.0), Some(*ack));
         }
     }
@@ -1034,9 +1117,9 @@ mod tests {
         let burst = tone(&Preamble::connect(Profile::P2400), 37, 2048);
         for seed in 0..10 {
             let rx = pass(&burst, &model, 0.0, 0.0, seed);
-            let mut found = false;
+            let mut found = None;
             assert!(Ack::receive(Profile::P2400, &rx, false, false, &mut found).is_none());
-            assert!(found);
+            assert!(found.is_some());
         }
     }
 }

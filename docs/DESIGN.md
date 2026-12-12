@@ -1035,3 +1035,41 @@ Open:
 - **Stream mode on flutter channels.** A session at 8 dB completed in 335 s with 7 collisions. On the 7 ms, 30 Hz channel it did not complete.
 - The top MFSK level gives 112 bit/s in the link. A level with a higher code rate or two frames is possible above about 0 dB.
 - The preamble needs a mark that a fast channel does not destroy. The search of the near periods is a repair, not a design.
+
+### OFDM guard options
+
+Plain OFDM has three guard options. The guard is 3/16 of the useful symbol in each.
+
+| Option | Guard | Symbol | Spacing | Carriers |
+|---|---|---|---|---|
+| Short | 2 ms | 10.7 ms | 93.8 Hz | 25 |
+| Medium | 4 ms | 21.3 ms | 46.9 Hz | 51 |
+| Long | 8 ms | 42.7 ms | 23.4 Hz | 101 |
+
+- **Header:** 2 bits of the code number of an OFDM burst give the option.
+- **Choice:** the sender makes it, from the soundings of the bursts of the other station. The path is the same in the two directions.
+- **Long:** the delay span is above 3.0 ms (back below 2.5 ms).
+- **Short:** the Doppler reading is above 2.2 Hz (back below 1.7 Hz), the delay span is below 1.0 ms, and the SNR reading is above 15 dB.
+- All limits are draft. They come from the table below and from the readings of the sounding.
+- Power outside +-1500 Hz: -109, -112 and -115 dB (measured, short to long).
+
+Measured, `decarq arq --guard`, rate control, 300 s for each point, payload bit/s at 8 / 14 / 20 / 26 dB. "Auto" is the choice of the sender.
+
+| Channel | Short | Medium | Long | Auto |
+|---|---|---|---|---|
+| NVIS (7 ms, 1 Hz) | 214 / 268 / 189 / 202 | 510 / 468 / 460 / 472 | 961 / 1661 / 2259 / 3439 | 961 / 1609 / 2180 / 3439 |
+| Two paths, 0.5 ms, 5 Hz (not ITU) | 891 / 2009 / 3127 / 3572 | 1125 / 2249 / 2503 / 2824 | 526 / 1001 / 922 / 912 | 1125 / 2100 / 3009 / 3572 |
+| Mid-latitude quiet | 1087 / 1959 / 3114 / 4646 | 1079 / 2128 / 3353 / 5256 | 1210 / 2299 / 3696 / 6136 | as medium |
+| Mid-latitude moderate | 1010 / 1779 / 3191 / 4570 | 1087 / 1985 / 3391 / 4686 | 1235 / 2193 / 3352 / 4849 | as medium |
+| Mid-latitude disturbed | 897 / 1267 / 1577 / 1496 | 1052 / 1419 / 2838 / 5278 | 1192 / 1728 / 2631 / 3552 | as medium |
+| Low-latitude moderate (2 ms, 1.5 Hz) | 840 / 1240 / 1409 / 1710 | 1043 / 1834 / 2998 / 5137 | 1012 / 2033 / 2911 / 3298 | as medium |
+| High-latitude moderate (3 ms, 10 Hz) | 484 / 439 / 412 / 396 | 560 / 709 / 771 / 831 | 485 / 532 / 499 / 543 | as medium |
+| AWGN | 1604 / 3397 / 5340 / 6542 | 1700 / 3453 / 5408 / 6917 | 1821 / 3429 / 5092 / 6485 | as medium |
+
+No run gave a wrong byte.
+
+Open:
+
+- The long guard gives 10 to 17 % more on the quiet channel, and more at 8 and 14 dB on three others. The sender does not use that: the Doppler reading is not exact enough below 1 Hz.
+- Low-latitude disturbed (6 ms, 10 Hz): 120 to 340 bit/s with each option. The delay needs the long symbol and the fade rate needs the short one.
+- The Doppler reading is low: a median of 3.0 Hz for a 5 Hz spread.

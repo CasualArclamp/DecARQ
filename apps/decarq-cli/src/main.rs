@@ -173,6 +173,7 @@ fn main() {
                 let o = decarq_link::sim::run(&decarq_link::sim::Setup {
                     profile, model: &model, snr_db: db, seconds: args.num("--seconds", 300.0), level, seed: args.num("--seed", 1),
                     ramp_db: args.num("--ramp", 0.0), record: args.get("--wav").is_some(),
+                    guard: args.get("--guard").map(|g| match g { "short" => decarq_phy::fast::Guard::Short, "long" => decarq_phy::fast::Guard::Long, _ => decarq_phy::fast::Guard::Medium }),
                 });
                 println!(
                     "{db:6.1}  {:5.0}  {:6}  {:7}  {:9}  {:14}  {:11}  {:8}  {:15}  {:15}  {:?}",

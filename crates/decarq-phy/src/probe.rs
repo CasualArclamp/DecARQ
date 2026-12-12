@@ -145,6 +145,12 @@ pub fn chip_points(pre: &Preamble, mf: &[C32], s: &Sounding, max: usize) -> Vec<
         let dc = sign * code.iter().sum::<f32>() / n as f32;
         out.extend(eq.iter().enumerate().filter(|(j, _)| (base + j).is_multiple_of(stride)).map(|(_, v)| v + dc));
     }
+    // The equaliser makes the signal smaller at a low SNR. The mean of |re| is
+    // the amplitude of the BPSK chips: scale it to 1.
+    let axis = out.iter().map(|v| v.re.abs()).sum::<f32>() / out.len().max(1) as f32;
+    for v in out.iter_mut() {
+        *v /= axis.max(1e-30);
+    }
     out
 }
 

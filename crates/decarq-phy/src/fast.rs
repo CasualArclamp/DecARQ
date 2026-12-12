@@ -233,7 +233,66 @@ impl Kind {
 /// spacing, 21.3 ms symbol, 4 ms guard.
 const N: usize = 256;
 const CP: usize = 48;
-const SYM: usize = N + CP;
+
+/// The guard options of plain OFDM. The guard is 3/16 of the useful symbol in
+/// each, so the rate is almost the same. The sounding selects one: the long
+/// guard for a long delay, the short symbol for a channel that changes fast.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Guard {
+    /// 2 ms guard, 10.7 ms symbol, 93.8 Hz spacing, 25 carriers (2344 Hz).
+    Short,
+    /// 4 ms guard, 21.3 ms symbol, 46.9 Hz spacing, 51 carriers (2391 Hz).
+    #[default]
+    Medium,
+    /// 8 ms guard, 42.7 ms symbol, 23.4 Hz spacing, 101 carriers (2367 Hz).
+    Long,
+}
+
+impl Guard {
+    pub const ALL: [Guard; 3] = [Guard::Short, Guard::Medium, Guard::Long];
+
+    /// FFT length at 12 kHz.
+    pub fn n(self) -> usize {
+        match self {
+            Guard::Short => 128,
+            Guard::Medium => N,
+            Guard::Long => 512,
+        }
+    }
+
+    /// Guard samples.
+    pub fn cp(self) -> usize {
+        self.n() * 3 / 16
+    }
+
+    pub fn carriers(self) -> usize {
+        match self {
+            Guard::Short => 25,
+            Guard::Medium => K_OFDM,
+            Guard::Long => 101,
+        }
+    }
+
+    pub fn guard_ms(self) -> f32 {
+        self.cp() as f32 / FS as f32 * 1e3
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Guard::Short => "short",
+            Guard::Medium => "medium",
+            Guard::Long => "long",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_index(i: usize) -> Guard {
+        *Guard::ALL.get(i).unwrap_or(&Guard::Medium)
+    }
+}
 /// The receiver starts its FFT this many samples before the end of the guard.
 const ADV: usize = 6;
 /// Carriers of plain OFDM: -25 to 25, 2391 Hz.
@@ -262,10 +321,12 @@ pub struct Wave {
     pub clip_db: Option<f32>,
     /// Power of the clip distortion on a data point, relative to the point.
     distortion: f32,
+    /// The guard option (plain OFDM only; the others use the medium grid).
+    pub guard: Guard,
 }
 
-fn bin(k: isize) -> usize {
-    k.rem_euclid(N as isize) as usize
+fn bin(k: isize, n: usize) -> usize {
+    k.rem_euclid(n as isize) as usize
 }
 
 /// Half width of the pass band of [`band_filter`], Hz: the outer carrier is at
@@ -318,15 +379,15 @@ fn carriers(count: usize) -> Vec<isize> {
 
 /// Grids (one row of carrier values for each symbol) to samples, with clip-and-
 /// filter and the guard. The mean power of the result is 1.
-fn synth(grids: &[Vec<C32>], clip_db: Option<f32>) -> Vec<C32> {
+fn synth(grids: &[Vec<C32>], clip_db: Option<f32>, n: usize, cp: usize) -> Vec<C32> {
     let count = grids[0].len();
     let ks = carriers(count);
     let scale = 1.0 / (count as f32).sqrt();
-    let mut out = Vec::with_capacity(grids.len() * SYM);
+    let mut out = Vec::with_capacity(grids.len() * (n + cp));
     for grid in grids {
-        let mut x = vec![C32::ZERO; N];
+        let mut x = vec![C32::ZERO; n];
         for (&k, &v) in ks.iter().zip(grid) {
-            x[bin(k)] = v * scale;
+            x[bin(k, n)] = v * scale;
         }
         fft(&mut x, true);
         if let Some(db) = clip_db {
@@ -339,15 +400,15 @@ fn synth(grids: &[Vec<C32>], clip_db: Option<f32>) -> Vec<C32> {
                     }
                 }
                 fft(&mut x, false);
-                let mut keep = vec![C32::ZERO; N];
+                let mut keep = vec![C32::ZERO; n];
                 for &k in &ks {
-                    keep[bin(k)] = x[bin(k)] / N as f32;
+                    keep[bin(k, n)] = x[bin(k, n)] / n as f32;
                 }
                 x = keep;
                 fft(&mut x, true);
             }
         }
-        out.extend_from_slice(&x[N - CP..]);
+        out.extend_from_slice(&x[n - cp..]);
         out.extend_from_slice(&x);
     }
     out
@@ -355,12 +416,12 @@ fn synth(grids: &[Vec<C32>], clip_db: Option<f32>) -> Vec<C32> {
 
 /// The carrier values of symbol `s` of a received burst, scaled so that a
 /// carrier sent with value 1 through a channel of gain 1 gives 1.
-fn analyse(rx: &[C32], s: usize, count: usize) -> Vec<C32> {
-    let start = s * SYM + CP - ADV;
-    let mut x: Vec<C32> = (start..start + N).map(|i| rx.get(i).copied().unwrap_or(C32::ZERO)).collect();
+fn analyse(rx: &[C32], s: usize, count: usize, n: usize, cp: usize) -> Vec<C32> {
+    let start = s * (n + cp) + cp - ADV;
+    let mut x: Vec<C32> = (start..start + n).map(|i| rx.get(i).copied().unwrap_or(C32::ZERO)).collect();
     fft(&mut x, false);
-    let scale = (count as f32).sqrt() / N as f32;
-    carriers(count).iter().map(|&k| x[bin(k)] * scale).collect()
+    let scale = (count as f32).sqrt() / n as f32;
+    carriers(count).iter().map(|&k| x[bin(k, n)] * scale).collect()
 }
 
 /// Inverse of a small complex matrix (Gauss-Jordan with row exchange).
@@ -426,14 +487,14 @@ fn fit(a: &[Vec<Complex64>], b: &[Vec<Complex64>]) -> Vec<Vec<C32>> {
 /// The matrix that makes the channel at carriers `all` from noisy values at
 /// carriers `pilots`: a fit of paths with delays from just before the timing
 /// point to `span_ms` after it.
-fn smoother(all: &[isize], pilots: &[isize], span_ms: f32) -> Vec<Vec<C32>> {
+fn smoother(all: &[isize], pilots: &[isize], span_ms: f32, n: usize) -> Vec<Vec<C32>> {
     let step = 1.0 / 3000.0;
     let first = ADV as f64 / FS - 2.0 * step;
     let taps = (f64::from(span_ms) * 1e-3 / step).ceil() as usize + 5;
     let basis = |ks: &[isize]| -> Vec<Vec<Complex64>> {
         ks.iter()
             .map(|&k| {
-                let f = k as f64 * FS / N as f64;
+                let f = k as f64 * FS / n as f64;
                 (0..taps).map(|m| Complex64::from_polar(1.0, -TAU * f * (first + m as f64 * step))).collect()
             })
             .collect()
@@ -461,19 +522,19 @@ fn is_pilot(s: usize, c: usize) -> bool {
     (c + 2 * (s % 3)).is_multiple_of(6)
 }
 
-fn ofdm_pilots() -> Vec<C32> {
+fn ofdm_pilots(k: usize) -> Vec<C32> {
     let mut rng = Rng::new(0x0FD0_0001);
     let v = std::f32::consts::FRAC_1_SQRT_2;
-    (0..K_OFDM).map(|_| C32::new(if rng.bit() == 0 { v } else { -v }, if rng.bit() == 0 { v } else { -v })).collect()
+    (0..k).map(|_| C32::new(if rng.bit() == 0 { v } else { -v }, if rng.bit() == 0 { v } else { -v })).collect()
 }
 
 /// OFDM symbols for `points` data points: at least three, so each pilot carrier
 /// comes one time.
-fn ofdm_symbols(points: usize) -> usize {
+fn ofdm_symbols(points: usize, k: usize) -> usize {
     let mut cells = 0;
     let mut s = 0;
     while cells < points || s < 3 {
-        cells += (0..K_OFDM).filter(|&c| !is_pilot(s, c)).count();
+        cells += (0..k).filter(|&c| !is_pilot(s, c)).count();
         s += 1;
     }
     s
@@ -481,11 +542,39 @@ fn ofdm_symbols(points: usize) -> usize {
 
 impl Wave {
     pub fn new(kind: Kind, qam: Qam, clip_db: Option<f32>) -> Wave {
-        let mut w = Wave { kind, qam, clip_db: if kind == Kind::Single { None } else { clip_db }, distortion: 0.0 };
+        let mut w = Wave { kind, qam, clip_db: if kind == Kind::Single { None } else { clip_db }, distortion: 0.0, guard: Guard::Medium };
         if w.clip_db.is_some() {
             w.distortion = w.measure_distortion();
         }
         w
+    }
+
+    /// Plain OFDM with a guard option.
+    pub fn ofdm(qam: Qam, clip_db: Option<f32>, guard: Guard) -> Wave {
+        let mut w = Wave { kind: Kind::Ofdm, qam, clip_db, distortion: 0.0, guard };
+        if w.clip_db.is_some() {
+            w.distortion = w.measure_distortion();
+        }
+        w
+    }
+
+    /// The same wave with a guard option (plain OFDM).
+    pub fn with_guard(mut self, guard: Guard) -> Wave {
+        if self.kind == Kind::Ofdm && guard != self.guard {
+            self.guard = guard;
+            if self.clip_db.is_some() {
+                self.distortion = self.measure_distortion();
+            }
+        }
+        self
+    }
+
+    /// FFT length, guard samples and carriers of this wave.
+    fn grid(&self) -> (usize, usize, usize) {
+        match self.kind {
+            Kind::Ofdm => (self.guard.n(), self.guard.cp(), self.guard.carriers()),
+            _ => (N, CP, K_DFTS),
+        }
     }
 
     /// The data points of `bits`, with filler points up to `count`.
@@ -505,12 +594,13 @@ impl Wave {
     }
 
     fn ofdm_grids(&self, bits: &[u8]) -> Vec<Vec<C32>> {
+        let k = self.guard.carriers();
         let need = bits.len().div_ceil(self.qam.bits());
-        let symbols = ofdm_symbols(need);
-        let cells: usize = (0..symbols).map(|s| (0..K_OFDM).filter(|&c| !is_pilot(s, c)).count()).sum();
+        let symbols = ofdm_symbols(need, k);
+        let cells: usize = (0..symbols).map(|s| (0..k).filter(|&c| !is_pilot(s, c)).count()).sum();
         let mut pts = self.points(bits, cells).into_iter();
-        let pilots = ofdm_pilots();
-        (0..symbols).map(|s| (0..K_OFDM).map(|c| if is_pilot(s, c) { pilots[c] } else { pts.next().unwrap() }).collect()).collect()
+        let pilots = ofdm_pilots(k);
+        (0..symbols).map(|s| (0..k).map(|c| if is_pilot(s, c) { pilots[c] } else { pts.next().unwrap() }).collect()).collect()
     }
 
     fn dfts_grids(&self, bits: &[u8]) -> Vec<Vec<C32>> {
@@ -536,14 +626,14 @@ impl Wave {
 
     /// Samples of an OFDM burst for `nbits` bits.
     pub fn ofdm_len(&self, nbits: usize) -> usize {
-        ofdm_symbols(nbits.div_ceil(self.qam.bits())) * SYM
+        ofdm_symbols(nbits.div_ceil(self.qam.bits()), self.guard.carriers()) * (self.guard.n() + self.guard.cp())
     }
 
     /// The burst for `bits`. Filler points complete the last symbol or block.
     pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {
         match self.kind {
-            Kind::Ofdm => band_filter(&synth(&self.ofdm_grids(bits), self.clip_db)),
-            Kind::DftS => band_filter(&synth(&self.dfts_grids(bits), self.clip_db)),
+            Kind::Ofdm => band_filter(&synth(&self.ofdm_grids(bits), self.clip_db, self.guard.n(), self.guard.cp())),
+            Kind::DftS => band_filter(&synth(&self.dfts_grids(bits), self.clip_db, N, CP)),
             Kind::Single => pulse::shape(Profile::P2400, &self.single_symbols(bits)),
         }
     }
@@ -554,14 +644,15 @@ impl Wave {
         let mut rng = Rng::new(0xC11F);
         let bits: Vec<u8> = (0..self.qam.bits() * 2000).map(|_| rng.bit()).collect();
         let grids = if self.kind == Kind::Ofdm { self.ofdm_grids(&bits) } else { self.dfts_grids(&bits) };
-        let tx = synth(&grids, self.clip_db);
+        let (n, cp, _) = self.grid();
+        let tx = synth(&grids, self.clip_db, n, cp);
         let (mut cross, mut pow, mut got) = (C32::ZERO, 0f32, Vec::new());
         for (s, grid) in grids.iter().enumerate() {
             // No channel: the receiver window is ADV samples early.
-            let y = analyse(&tx, s, grid.len());
+            let y = analyse(&tx, s, grid.len(), n, cp);
             for (c, (&v, &x)) in y.iter().zip(grid).enumerate() {
                 let k = carriers(grid.len())[c];
-                let a = TAU * k as f64 * ADV as f64 / N as f64;
+                let a = TAU * k as f64 * ADV as f64 / n as f64;
                 let v = v * C32::new(a.cos() as f32, a.sin() as f32);
                 cross += v * x.conj();
                 pow += x.norm_sqr();
@@ -600,14 +691,15 @@ impl Wave {
     }
 
     fn ofdm_rx(&self, rx: &[C32], nbits: usize, span_ms: f32, out: &mut Vec<f32>, points: &mut Vec<C32>) -> f32 {
-        let symbols = ofdm_symbols(nbits.div_ceil(self.qam.bits()));
+        let (n, cp, k_ofdm) = self.grid();
+        let symbols = ofdm_symbols(nbits.div_ceil(self.qam.bits()), k_ofdm);
         let stride = nbits.div_ceil(self.qam.bits()).div_ceil(POINTS).max(1);
         let mut cell = 0usize;
-        let pilots = ofdm_pilots();
-        let ks = carriers(K_OFDM);
-        let even: Vec<usize> = (0..K_OFDM).step_by(2).collect();
-        let m = smoother(&ks, &even.iter().map(|&c| ks[c]).collect::<Vec<_>>(), span_ms);
-        let y: Vec<Vec<C32>> = (0..symbols).map(|s| analyse(rx, s, K_OFDM)).collect();
+        let pilots = ofdm_pilots(k_ofdm);
+        let ks = carriers(k_ofdm);
+        let even: Vec<usize> = (0..k_ofdm).step_by(2).collect();
+        let m = smoother(&ks, &even.iter().map(|&c| ks[c]).collect::<Vec<_>>(), span_ms, n);
+        let y: Vec<Vec<C32>> = (0..symbols).map(|s| analyse(rx, s, k_ofdm, n, cp)).collect();
         let channel = |s: usize| -> Vec<C32> {
             // Each even carrier: its pilots before and after this symbol, with a
             // straight line between them.
@@ -637,21 +729,21 @@ impl Wave {
         let kept = even.iter().enumerate().map(|(p, &c)| m[c][p].re).sum::<f32>() / even.len() as f32;
         let (mut sum, mut count) = (0f32, 0usize);
         for s in 0..symbols {
-            for c in (0..K_OFDM).filter(|&c| is_pilot(s, c)) {
+            for c in (0..k_ofdm).filter(|&c| is_pilot(s, c)) {
                 sum += (y[s][c] - hs[s][c] * pilots[c]).norm_sqr();
                 count += 1;
             }
         }
         let nv = sum / count as f32 / (1.0 - kept).max(0.1);
-        let signal = hs.iter().flatten().map(|v| v.norm_sqr()).sum::<f32>() / (symbols * K_OFDM) as f32;
+        let signal = hs.iter().flatten().map(|v| v.norm_sqr()).sum::<f32>() / (symbols * k_ofdm) as f32;
         let noise = (nv - self.distortion * signal).max(0.25 * nv);
         // The carriers hold the noise of K * FS / N Hz (derived: 2391 Hz).
-        let snr_db = 10.0 * (signal / noise * (K_OFDM as f64 * FS / N as f64 / decarq_core::SNR_BW_HZ) as f32).log10();
+        let snr_db = 10.0 * (signal / noise * (k_ofdm as f64 * FS / n as f64 / decarq_core::SNR_BW_HZ) as f32).log10();
         for s in 0..symbols {
             let h = &hs[s];
             // What the decisions leave: noise, estimate error and clip products.
             // The larger of this and the known noise goes into the soft bits.
-            let data: Vec<usize> = (0..K_OFDM).filter(|&c| !is_pilot(s, c)).collect();
+            let data: Vec<usize> = (0..k_ofdm).filter(|&c| !is_pilot(s, c)).collect();
             let left = data.iter().map(|&c| (y[s][c] - h[c] * self.qam.nearest(y[s][c] / h[c])).norm_sqr()).sum::<f32>() / data.len() as f32;
             let gain = data.iter().map(|&c| h[c].norm_sqr()).sum::<f32>() / data.len() as f32;
             for &c in &data {
@@ -675,12 +767,12 @@ impl Wave {
     fn dfts_rx(&self, rx: &[C32], nbits: usize, nvar: f32, span_ms: f32, out: &mut Vec<f32>) {
         let groups = (nbits.div_ceil(self.qam.bits())).div_ceil(K_DFTS * (GROUP - 1)).max(1);
         let ks = carriers(K_DFTS);
-        let m = smoother(&ks, &ks, span_ms);
+        let m = smoother(&ks, &ks, span_ms, N);
         let pilot = chu(K_DFTS);
         let at = GROUP / 2;
         let est: Vec<Vec<C32>> = (0..groups)
             .map(|g| {
-                let y = analyse(rx, g * GROUP + at, K_DFTS);
+                let y = analyse(rx, g * GROUP + at, K_DFTS, N, CP);
                 apply(&m, &y.iter().zip(&pilot).map(|(a, b)| a / b).collect::<Vec<_>>())
             })
             .collect();
@@ -691,7 +783,7 @@ impl Wave {
             let (a, b) = if s % GROUP < at { (g.saturating_sub(1), g) } else { (g, (g + 1).min(groups - 1)) };
             let w = if a == b { 0.0 } else { (s as f32 - (a * GROUP + at) as f32) / GROUP as f32 };
             let h: Vec<C32> = est[a].iter().zip(&est[b]).map(|(x, y)| x * (1.0 - w) + y * w).collect();
-            let y = analyse(rx, s, K_DFTS);
+            let y = analyse(rx, s, K_DFTS, N, CP);
             self.equalise(&y, &h, nv, 0..K_DFTS, false, out);
             if out.len() >= nbits {
                 break;
@@ -833,15 +925,44 @@ mod tests {
     /// Without the band filter the figure is near -22 dB (measured, printed here).
     #[test]
     fn the_ofdm_signal_stays_in_its_band() {
-        let wave = Wave::new(Kind::Ofdm, Qam::Qam64, Some(4.0));
-        let mut rng = decarq_core::Rng::new(5);
-        let bits: Vec<u8> = (0..60_000).map(|_| rng.bit()).collect();
-        let raw = synth(&wave.ofdm_grids(&bits), wave.clip_db);
-        let tx = wave.modulate(&bits);
-        assert_eq!(raw.len(), tx.len());
-        let crest = |x: &[C32]| 10.0 * (x.iter().map(|v| v.norm_sqr()).fold(0.0, f32::max) / decarq_core::power(x)).log10();
-        println!("outside: raw {:.1} dB, filtered {:.1} dB; crest: raw {:.1} dB, filtered {:.1} dB", outside_db(&raw), outside_db(&tx), crest(&raw), crest(&tx));
-        assert!(outside_db(&tx) < -50.0, "{}", outside_db(&tx));
+        for guard in Guard::ALL {
+            let wave = Wave::new(Kind::Ofdm, Qam::Qam64, Some(4.0)).with_guard(guard);
+            let mut rng = decarq_core::Rng::new(5);
+            let bits: Vec<u8> = (0..60_000).map(|_| rng.bit()).collect();
+            let raw = synth(&wave.ofdm_grids(&bits), wave.clip_db, guard.n(), guard.cp());
+            let tx = wave.modulate(&bits);
+            assert_eq!(raw.len(), tx.len());
+            let crest = |x: &[C32]| 10.0 * (x.iter().map(|v| v.norm_sqr()).fold(0.0, f32::max) / decarq_core::power(x)).log10();
+            println!("{}: outside: raw {:.1} dB, filtered {:.1} dB; crest: raw {:.1} dB, filtered {:.1} dB", guard.name(), outside_db(&raw), outside_db(&tx), crest(&raw), crest(&tx));
+            assert!(outside_db(&tx) < -50.0, "{guard:?} {}", outside_db(&tx));
+        }
+    }
+
+    /// Each guard option, with no noise, on two steady paths. The second path
+    /// is at 60 % of the guard: the receiver window starts 0.5 ms early, so
+    /// the short guard has 1.5 ms for the paths. The long guard also takes the 7 ms of the
+    /// `nvis` channel, which the medium guard does not.
+    #[test]
+    fn each_guard_option_gives_the_bits_back_inside_its_guard() {
+        let mut rng = Rng::new(6);
+        let run = |guard: Guard, delay_ms: f32, bits: &[u8]| -> usize {
+            let wave = Wave::new(Kind::Ofdm, Qam::Qam64, None).with_guard(guard);
+            let mut rx = wave.modulate(bits);
+            rx.extend(std::iter::repeat_n(C32::ZERO, 400));
+            let d = (delay_ms * 12.0).round() as usize;
+            for i in (d..rx.len()).rev() {
+                let v = rx[i - d] * C32::new(0.3, -0.6);
+                rx[i] += v;
+            }
+            let llr = wave.demodulate(&rx, bits.len(), 1e-4, delay_ms);
+            bits.iter().zip(&llr).filter(|&(&b, &l)| (b == 0) != (l > 0.0)).count()
+        };
+        let bits: Vec<u8> = (0..6000).map(|_| rng.bit()).collect();
+        for guard in Guard::ALL {
+            assert_eq!(run(guard, 0.6 * guard.guard_ms(), &bits), 0, "{guard:?}");
+        }
+        assert_eq!(run(Guard::Long, 7.0, &bits), 0);
+        assert!(run(Guard::Medium, 7.0, &bits) > 0);
     }
 
     use super::*;

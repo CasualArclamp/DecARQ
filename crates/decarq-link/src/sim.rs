@@ -19,6 +19,8 @@ pub struct Setup<'a> {
     pub ramp_db: f32,
     /// Keep what is on the air, for a recording.
     pub record: bool,
+    /// `Some`: the OFDM bursts keep this guard option.
+    pub guard: Option<decarq_phy::fast::Guard>,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +68,7 @@ pub fn run(setup: &Setup) -> Outcome {
     let mut forward = Channel::new(setup.model, setup.seed);
     let mut back = Channel::new(setup.model, setup.seed ^ 0xBAC0);
     let mut sender = Sender::new(setup.profile, setup.level.unwrap_or(0));
+    sender.fixed_guard = setup.guard;
     // Test bytes without end: the queue always fills a burst.
     let mut fed = 0usize;
     let mut receiver = Receiver::new(setup.profile);
@@ -108,10 +111,13 @@ pub fn run(setup: &Setup) -> Outcome {
             if setup.record {
                 heard = Some(rxa.clone());
             }
-            let mut found = false;
+            let mut found = None;
             let got = if fast == asked { Ack::receive(setup.profile, &rxa, fast, flutter, &mut found) } else { None };
             if got.is_none() {
-                if found { out.ack_not_decoded += 1 } else { out.no_ack_preamble += 1 }
+                if found.is_some() { out.ack_not_decoded += 1 } else { out.no_ack_preamble += 1 }
+            }
+            if let Some(s) = &found {
+                sender.note_channel(s, fast);
             }
             got
         });
@@ -280,11 +286,22 @@ pub fn session(script: &Script) -> Session {
 mod tests {
     use super::*;
 
+    /// Two paths 7 ms apart: the medium guard (4 ms) fails, and the sender
+    /// goes to the long guard from the sounding. Measured at 20 dB: 2180 bit/s,
+    /// and 460 bit/s with the medium guard.
+    #[test]
+    fn a_long_delay_link_goes_to_the_long_guard() {
+        let model = decarq_chan::model("nvis").unwrap();
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 20.0, seconds: 150.0, level: None, seed: 1, ramp_db: 0.0, record: false, guard: None });
+        assert_eq!(o.wrong_bytes, 0);
+        assert!(o.throughput() > 1200.0, "{o:?}");
+    }
+
     #[test]
     fn a_flutter_link_goes_to_the_mfsk_levels() {
         // One path with a Doppler spread of 25 Hz: the coherent levels fail.
         let model = decarq_chan::model("flutter").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 8.0, seconds: 200.0, level: None, seed: 1, ramp_db: 0.0, record: false });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 8.0, seconds: 200.0, level: None, seed: 1, ramp_db: 0.0, record: false, guard: None });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.at_level[crate::FIRST_MFSK..].iter().sum::<usize>() > 15, "{o:?}");
         assert!(o.throughput() > 80.0, "{o:?}");
@@ -293,7 +310,7 @@ mod tests {
     #[test]
     fn a_strong_steady_link_delivers_right_data_at_the_top_level() {
         let model = decarq_chan::model("awgn").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 32.0, seconds: 150.0, level: None, seed: 1, ramp_db: 0.0, record: false });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: 32.0, seconds: 150.0, level: None, seed: 1, ramp_db: 0.0, record: false, guard: None });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.at_level[crate::FIRST_MFSK - 1] > 3, "{o:?}");
         assert!(o.throughput() > 4000.0, "{o:?}");
@@ -302,7 +319,7 @@ mod tests {
     #[test]
     fn a_weak_link_still_delivers_right_data() {
         let model = decarq_chan::model("awgn").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -11.0, seconds: 90.0, level: None, seed: 2, ramp_db: 0.0, record: false });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -11.0, seconds: 90.0, level: None, seed: 2, ramp_db: 0.0, record: false, guard: None });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.delivered_bytes > 0, "{o:?}");
     }
@@ -312,7 +329,7 @@ mod tests {
     #[test]
     fn level_changes_on_a_fading_link_lose_no_data() {
         let model = decarq_chan::model("mm").unwrap();
-        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -10.0, seconds: 400.0, level: None, seed: 1, ramp_db: 0.0, record: false });
+        let o = run(&Setup { profile: Profile::P2400, model: &model, snr_db: -10.0, seconds: 400.0, level: None, seed: 1, ramp_db: 0.0, record: false, guard: None });
         assert_eq!(o.wrong_bytes, 0);
         assert!(o.delivered_bytes > 300, "{o:?}");
     }

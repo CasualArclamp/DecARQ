@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 const UP: usize = 4;
 const RATE: f64 = 48_000.0;
 const CENTRE_HZ: f64 = 1500.0;
+/// The monitor gain at the top of the volume slider.
+pub const MONITOR_TOP: f32 = 0.25;
+
 /// The most audio that waits for the speakers. More than this is dropped:
 /// the clock of the simulation can be faster than real time.
 const MONITOR_QUEUE: usize = 24_000;
@@ -30,7 +33,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new() -> Arc<Shared> {
-        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(false), volume: AtomicU32::new(0.3f32.to_bits()), max_queue: MONITOR_QUEUE })
+        Arc::new(Shared { queue: Mutex::new(VecDeque::new()), on: AtomicBool::new(false), volume: AtomicU32::new((0.3 * MONITOR_TOP).to_bits()), max_queue: MONITOR_QUEUE })
     }
 
     /// The output to the radio: always on, `drive` from 0 to 1.

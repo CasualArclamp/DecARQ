@@ -211,9 +211,11 @@ impl App {
             if on && self.speakers.is_none() {
                 self.speakers = Some(crate::monitor::open(self.monitor.clone(), None));
             }
-            let mut volume = self.monitor.volume();
+            // The top of the slider is a quarter of full scale (Rory: the
+            // monitor was too loud).
+            let mut volume = self.monitor.volume() / crate::monitor::MONITOR_TOP;
             if ui.add_enabled(on, egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false).text("volume")).changed() {
-                self.monitor.set_volume(volume);
+                self.monitor.set_volume(volume * crate::monitor::MONITOR_TOP);
             }
             match &self.speakers {
                 Some(Ok((_, name))) if on => {
@@ -354,8 +356,17 @@ impl App {
                     Some(s) => bar(t, 0.0, (s + 5.0) / 45.0, GOOD),
                     None => none(t),
                 }
-                let t = line(1, 5, "Symbols shown", format!("{}", r.points.len()), TEXT);
-                bar(t, 0.0, r.points.len() as f32 / 6000.0, BLUE);
+                // An OFDM burst: its guard option, as a bar of 2, 4 or 8 ms.
+                match r.guard {
+                    Some(g) => {
+                        let t = line(1, 5, "Guard", format!("{}, {:.0} ms", g.name(), g.guard_ms()), TEXT);
+                        bar(t, 0.0, g.guard_ms() / 8.0, BLUE);
+                    }
+                    None => {
+                        let t = line(1, 5, "Symbols shown", format!("{}", r.points.len()), TEXT);
+                        bar(t, 0.0, r.points.len() as f32 / 6000.0, BLUE);
+                    }
+                }
             }
             None => {
                 for (i, name) in ["Code", "Frames right", "Bits corrected", "Bursts added", "Pilot SNR"].iter().enumerate() {
@@ -374,10 +385,11 @@ impl App {
             Some(h) => bar(t, 0.0, (h.snr_db + 20.0) / 60.0, GOOD),
             None => none(t),
         }
-        // Against the 4 ms guard of the OFDM levels.
-        let t = line(2, 2, "Delay span", h.map_or(dash(), |h| format!("{:.2} of 4 ms", h.span_ms)), TEXT);
+        // The guard of the last OFDM burst in; 4 ms before the first one.
+        let guard_ms = self.view.report.as_ref().and_then(|r| r.guard).map_or(4.0, |g| g.guard_ms());
+        let t = line(2, 2, "Delay span", h.map_or(dash(), |h| format!("{:.2} of {:.0} ms", h.span_ms, guard_ms)), TEXT);
         match h {
-            Some(h) => bar(t, 0.0, h.span_ms / 4.0, if h.span_ms < 3.0 { GOOD } else if h.span_ms < 4.0 { WARN } else { BAD }),
+            Some(h) => bar(t, 0.0, h.span_ms / guard_ms, if h.span_ms < 0.75 * guard_ms { GOOD } else if h.span_ms < guard_ms { WARN } else { BAD }),
             None => none(t),
         }
         // 0 to 5 Hz.

@@ -291,7 +291,8 @@ impl Station {
 
     fn reset(&mut self, peer: &str) {
         self.peer = peer.trim().to_ascii_uppercase();
-        self.tx = Sender::new(self.profile, 0);
+        let old = std::mem::replace(&mut self.tx, Sender::new(self.profile, 0));
+        self.tx.keep_channel(&old);
         self.rx = Receiver::new(self.profile);
         self.limit(self.limits.0, self.limits.1);
         self.reply = None;
@@ -559,10 +560,12 @@ impl Station {
                 // itself. This comes after `handle`: a connect starts the
                 // receiver again, and the figure must stay.
                 let data = matches!(event, Event::Data { .. });
+                let sounding = s.clone();
                 self.handle(event, s.snr_db, end);
                 if !short && !data {
                     self.rx.note_doppler(s.doppler_hz);
                 }
+                self.tx.note_channel(&sounding, short);
                 return Seen::Read;
             }
         }

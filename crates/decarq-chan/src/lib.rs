@@ -62,6 +62,11 @@ pub fn models() -> Vec<Model> {
         itu("nvis", "ITU mid-latitude disturbed NVIS", 7.0, 1.0),
         itu("hm", "ITU high-latitude moderate", 3.0, 10.0),
         itu("hd", "ITU high-latitude disturbed", 7.0, 30.0),
+        itu("lm", "ITU low-latitude moderate", 2.0, 1.5),
+        itu("ld", "ITU low-latitude disturbed", 6.0, 10.0),
+        // Not an ITU condition: a short delay with a fast fade, for the short
+        // OFDM guard.
+        itu("fast", "Two paths, 0.5 ms, 5 Hz (not ITU)", 0.5, 5.0),
         Model { key: "flutter", name: "Auroral flutter, one path", paths: vec![Path::new(0.0, 0.0, 0.0, 25.0)] },
     ]
 }
