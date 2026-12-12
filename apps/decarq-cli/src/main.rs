@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
   decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
                [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
   decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single] [--top]
+  decarq session --channel KEY --snr DB [--script a:2000,b:4000] [--together] [--runs N] [--seed N] [--wav FILE]
   decarq mfsk  --channel KEY [--frames N]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
@@ -161,6 +162,55 @@ fn main() {
             }
         }
         Some("fast") => fast::compare(&model(), args.num("--frames", 100), args.get("--clip").and_then(|v| v.parse().ok()), args.get("--only"), args.flag("--top")),
+        Some("session") => {
+            let model = model();
+            let script: Vec<(usize, usize)> = args
+                .get("--script")
+                .unwrap_or("a:2000,b:4000,a:300,b:300")
+                .split(',')
+                .filter_map(|m| {
+                    let (who, bytes) = m.split_once(':')?;
+                    Some((usize::from(who.trim().eq_ignore_ascii_case("b")), bytes.trim().parse().ok()?))
+                })
+                .collect();
+            let runs: u64 = args.num("--runs", 1);
+            println!("{}, {snr} dB, messages {script:?}", model.name);
+            let mut sum = (0u32, 0u32, 0f64, 0f64, 0usize, 0usize, 0usize);
+            for run in 0..runs {
+                let o = decarq_link::sim::session(&decarq_link::sim::Script {
+                    profile, model: &model, snr_db: snr, seed: args.num("--seed", 1u64) + run, messages: &script,
+                    together: args.flag("--together"), max_seconds: args.num("--max", 1800.0), record: args.get("--wav").is_some(),
+                });
+                if runs == 1 {
+                    for (t, who, label) in &o.log {
+                        println!("{t:8.2} s  {}  {label}", decarq_link::sim::CALLS[*who]);
+                    }
+                    if let Some(path) = args.get("--wav") {
+                        wav::write(path, &o.audio).expect("cannot write the WAV file");
+                        println!("wrote {path}: {:.0} s", o.audio.len() as f64 / 12_000.0);
+                    }
+                }
+                println!(
+                    "run {run}: connect {} in {} tries, {:.0} s, bytes {:?}, wrong {}, turns {}, collisions {}, {}",
+                    o.connect_s.map_or("no".to_string(), |t| format!("at {t:.1} s")), o.connect_tries, o.seconds, o.delivered, o.wrong_bytes, o.turns, o.collisions,
+                    if o.complete { "complete" } else { "NOT complete" }
+                );
+                sum.0 += u32::from(o.connect_s.is_some());
+                sum.1 += u32::from(o.complete);
+                sum.2 += o.connect_s.unwrap_or(0.0);
+                sum.3 += o.seconds;
+                sum.4 += o.wrong_bytes;
+                sum.5 += o.collisions;
+                sum.6 += o.connect_tries as usize;
+            }
+            if runs > 1 {
+                let c = f64::from(sum.0.max(1));
+                println!(
+                    "connected {} of {runs}, complete {} of {runs}, mean connect time {:.1} s, mean tries {:.2}, mean session {:.0} s, wrong bytes {}, collisions {}",
+                    sum.0, sum.1, sum.2 / c, sum.6 as f64 / runs as f64, sum.3 / runs as f64, sum.4, sum.5
+                );
+            }
+        }
         Some("mfsk") => fast::mfsk(&model(), args.num("--frames", 100)),
         Some("fec") => fec::compare(args.num("--max-k", 1024), args.get("--rate").and_then(|r| r.parse().ok())),
         Some("ldpc-search") => fec::search(args.num("--punct", 0), args.num("--tries", 12), args.num("--seed", 1), args.num("--rows", 60)),

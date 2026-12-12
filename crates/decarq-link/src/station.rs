@@ -1,0 +1,613 @@
+//! A station (DESIGN.md section 6): the connect and disconnect exchange with
+//! callsigns, and data in the two directions with the turn.
+//!
+//! One station holds the turn. It sends data bursts and the other station
+//! answers each with an ACK. The holder gives the turn away with a turn burst
+//! when its queue is empty, or when the other station asked for the turn and
+//! the holder has sent `TURN_AFTER` bursts. Two stations with no data pass
+//! the turn to and fro; that is the keep-alive of the link.
+//!
+//! Only the station that holds the turn, or that offered it, sends with no
+//! burst heard. The other station only answers. That keeps the two stations
+//! off the air at the same time after a lost burst.
+//!
+//! The station has no clock of its own: the caller gives it the time, asks
+//! it for a burst at its deadline, and gives it what the radio heard.
+
+use crate::{ACK_P_FALSE, Ack, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
+use decarq_core::{C32, FS, Profile};
+use decarq_fec::frame::{Frame, FrameType};
+use decarq_phy::dsss::{Dsss, detect, identify, tone};
+use decarq_phy::probe::{Preamble, Sounding, acquire};
+
+/// Time for a radio to go from transmit to receive or back (DESIGN.md: the
+/// default before the stations measure it).
+pub const SWITCH_S: f64 = 0.15;
+/// Allowance for the delay of the path and of the filters, s.
+const AIR_S: f64 = 0.2;
+/// The longest data burst, s (a test checks it).
+pub const MAX_BURST_S: f64 = 6.6;
+/// How long a station waits for an answer to its turn burst: the other station
+/// can answer with the longest data burst, and this station must not send
+/// while that burst is on the air.
+const OFFER_WAIT_S: f64 = MAX_BURST_S + 0.4;
+/// How long a station with no data keeps the turn before it gives it back.
+const IDLE_WAIT_S: f64 = 2.0;
+/// A station that only answers goes back to idle after this time with no burst.
+const WATCHDOG_S: f64 = 90.0;
+const CONNECT_TRIES: u32 = 8;
+const CLOSE_TRIES: u32 = 3;
+const OFFER_TRIES: u32 = 8;
+/// Data bursts with no ACK before the link counts as lost.
+const SEND_TRIES: u32 = 20;
+/// Confirmed bursts after which the holder gives the turn to a station that
+/// asked for it.
+const TURN_AFTER: u32 = 8;
+
+/// Sequence numbers of the turn burst: 1 bit class, 4 bits level.
+const TURN_CODE: u32 = 8192;
+/// Sequence numbers of the control frames: 2 bits kind, 4 bits level.
+const CTRL_CODE: u32 = 8192 + 256;
+/// A control burst is two tiny frames, with the spread factor of level 1.
+const CTRL_SF: usize = 12;
+const CTRL_BITS: usize = 256;
+
+/// Characters of a callsign. A callsign has 9 or fewer: 38^9 < 2^48, so it
+/// fits in the 6 bytes of a tiny frame.
+const ALPHABET: &[u8] = b" ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/";
+pub const CALL_LEN: usize = 9;
+
+/// A callsign in 6 bytes. `None` when it is too long or has other characters.
+pub fn pack_call(call: &str) -> Option<[u8; 6]> {
+    let call = call.trim().to_ascii_uppercase();
+    if call.is_empty() || call.len() > CALL_LEN {
+        return None;
+    }
+    let mut v = 0u64;
+    for i in 0..CALL_LEN {
+        let c = call.as_bytes().get(i).copied().unwrap_or(b' ');
+        v = v * ALPHABET.len() as u64 + ALPHABET.iter().position(|&a| a == c)? as u64;
+    }
+    let b = v.to_be_bytes();
+    Some([b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+pub fn unpack_call(bytes: &[u8]) -> Option<String> {
+    let mut v = bytes.iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    if bytes.len() != 6 || v >= (ALPHABET.len() as u64).pow(CALL_LEN as u32) {
+        return None;
+    }
+    let mut out = [b' '; CALL_LEN];
+    for c in out.iter_mut().rev() {
+        *c = ALPHABET[(v % ALPHABET.len() as u64) as usize];
+        v /= ALPHABET.len() as u64;
+    }
+    let call = String::from_utf8_lossy(&out).trim().to_string();
+    (!call.is_empty()).then_some(call)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Connect,
+    Accept,
+    Disconnect,
+}
+
+const KINDS: [Kind; 3] = [Kind::Connect, Kind::Accept, Kind::Disconnect];
+
+/// A control burst: the long preamble, then two tiny frames with the two
+/// callsigns in clear. The sequence number gives the kind and a level.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Control {
+    pub kind: Kind,
+    /// Accept: the level that the answering station wants for the first data.
+    pub level: u8,
+    pub to: String,
+    pub from: String,
+}
+
+impl Control {
+    fn code(kind: Kind, level: u8) -> u32 {
+        CTRL_CODE + ((kind as u32) << 4 | u32::from(level & 15))
+    }
+
+    fn modem(profile: Profile, code: u32) -> Dsss {
+        Dsss { pre: Preamble::connect(profile), sf: CTRL_SF, qpsk: false, code }
+    }
+
+    /// Seconds on the air.
+    pub fn seconds(profile: Profile) -> f64 {
+        Control::modem(profile, 0).burst_len(2 * CTRL_BITS) as f64 / FS
+    }
+
+    /// The burst. The callsigns must be valid.
+    pub fn burst(&self, profile: Profile) -> Vec<C32> {
+        let frame = Frame::new(FrameType::Tiny, CTRL_BITS);
+        let mut bits = frame.encode(&pack_call(&self.to).expect("callsign"));
+        bits.extend(frame.encode(&pack_call(&self.from).expect("callsign")));
+        let order = shuffle(bits.len());
+        let mixed: Vec<u8> = order.iter().map(|&i| bits[i]).collect();
+        Control::modem(profile, Control::code(self.kind, self.level)).modulate(&mixed)
+    }
+
+    /// Sequence numbers of some kinds.
+    fn codes(kinds: &[Kind]) -> Vec<u32> {
+        kinds.iter().flat_map(|&k| (0..16).map(move |l| Control::code(k, l))).collect()
+    }
+
+    /// The frames of a burst with a known sequence number.
+    fn read(profile: Profile, code: u32, mf: &[C32], s: &Sounding) -> Option<Control> {
+        let modem = Control::modem(profile, code);
+        let llr = modem.demodulate(mf, s, 2 * CTRL_BITS, modem.pilot_window(s))?;
+        let order = shuffle(llr.len());
+        let mut plain = vec![0f32; llr.len()];
+        order.iter().zip(&llr).for_each(|(&i, &v)| plain[i] = v);
+        let frame = Frame::new(FrameType::Tiny, CTRL_BITS);
+        let to = unpack_call(&frame.decode(&plain[..CTRL_BITS])?)?;
+        let from = unpack_call(&frame.decode(&plain[CTRL_BITS..])?)?;
+        let word = code - CTRL_CODE;
+        Some(Control { kind: *KINDS.get((word >> 4) as usize)?, level: (word & 15) as u8, to, from })
+    }
+
+    /// A control burst of one of `kinds` in what a station heard.
+    pub fn receive(profile: Profile, rx: &[C32], kinds: &[Kind]) -> Option<(Control, f32)> {
+        let pre = Preamble::connect(profile);
+        let (mf, s) = acquire(&pre, rx)?;
+        let (code, ratio) = identify(&pre, &mf, &s, &Control::codes(kinds), 6000)?;
+        (ratio >= 1.25).then(|| Control::read(profile, code, &mf, &s)).flatten().map(|c| (c, s.snr_db))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    /// Not connected. The station listens for a connect burst.
+    Idle,
+    /// It sends connect bursts.
+    Calling,
+    /// It holds the turn.
+    Sending,
+    /// It sent a turn burst and waits for the other station to take the turn.
+    Offering,
+    /// The other station holds the turn. This station only answers.
+    Receiving,
+    /// It sends disconnect bursts.
+    Closing,
+}
+
+enum Reply {
+    Ack(Ack, bool),
+    Accept,
+    Disconnect,
+}
+
+enum Event {
+    Ack(Ack),
+    Turn(u8),
+    Data { fast: bool },
+    Control(Control),
+}
+
+/// When the station sends again with nothing heard.
+enum Wait {
+    Never,
+    After(f64),
+    /// After the first data burst of a turn: long enough for the other station
+    /// to send its turn burst again, if it did not hear this burst.
+    Fresh(f64),
+}
+
+pub struct Station {
+    profile: Profile,
+    pub call: String,
+    pub peer: String,
+    pub state: State,
+    tx: Sender,
+    rx: Receiver,
+    deadline: Option<f64>,
+    reply: Option<Reply>,
+    awaiting_ack: bool,
+    /// It has the turn, and the other station did not answer since.
+    fresh: bool,
+    tries: u32,
+    want_close: bool,
+    peer_wants_turn: bool,
+    /// Bursts confirmed since it got the turn.
+    acked: u32,
+    /// SNR of the last burst from the other station.
+    last_snr: f32,
+    /// Earliest time for a burst after the last one heard.
+    earliest: f64,
+    /// Times that it took the turn.
+    pub turns: usize,
+    pub connect_tries: u32,
+}
+
+impl Station {
+    /// `None` when the callsign is not valid.
+    pub fn new(profile: Profile, call: &str) -> Option<Station> {
+        pack_call(call)?;
+        Some(Station {
+            profile,
+            call: call.trim().to_ascii_uppercase(),
+            peer: String::new(),
+            state: State::Idle,
+            tx: Sender::new(profile, 0),
+            rx: Receiver::new(profile),
+            deadline: None,
+            reply: None,
+            awaiting_ack: false,
+            fresh: false,
+            tries: 0,
+            want_close: false,
+            peer_wants_turn: false,
+            acked: 0,
+            last_snr: f32::NAN,
+            earliest: 0.0,
+            turns: 0,
+            connect_tries: 0,
+        })
+    }
+
+    fn reset(&mut self, peer: &str) {
+        self.peer = peer.trim().to_ascii_uppercase();
+        self.tx = Sender::new(self.profile, 0);
+        self.rx = Receiver::new(self.profile);
+        self.reply = None;
+        self.awaiting_ack = false;
+        self.fresh = false;
+        self.tries = 0;
+        self.want_close = false;
+        self.peer_wants_turn = false;
+        self.acked = 0;
+    }
+
+    /// Start a call. Gives false when the station is not idle or the callsign
+    /// is not valid.
+    pub fn connect(&mut self, to: &str, now: f64) -> bool {
+        if self.state != State::Idle || pack_call(to).is_none() {
+            return false;
+        }
+        self.reset(to);
+        self.state = State::Calling;
+        self.connect_tries = 0;
+        self.deadline = Some(now);
+        true
+    }
+
+    pub fn connected(&self) -> bool {
+        matches!(self.state, State::Sending | State::Offering | State::Receiving)
+    }
+
+    /// Bytes for the other station. Only a connected station takes them.
+    pub fn send(&mut self, bytes: &[u8], now: f64) -> bool {
+        if !self.connected() {
+            return false;
+        }
+        self.tx.push(bytes);
+        self.wake(now);
+        true
+    }
+
+    /// End the link when the queue is empty and this station has the turn.
+    pub fn disconnect(&mut self, now: f64) {
+        if self.connected() {
+            self.want_close = true;
+            self.wake(now);
+        }
+    }
+
+    /// A holder of the turn that waits with no data does not wait longer.
+    fn wake(&mut self, now: f64) {
+        if self.state == State::Sending && !self.awaiting_ack && self.reply.is_none() {
+            self.deadline = self.deadline.map(|d| d.min(now.max(self.earliest)));
+        }
+    }
+
+    /// Bytes from the other station, in sequence.
+    pub fn received(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.rx.delivered)
+    }
+
+    /// Bytes that the other station did not confirm yet.
+    pub fn waiting(&self) -> usize {
+        self.tx.waiting()
+    }
+
+    /// Data bursts sent, repeats among them, and data bursts with no ACK.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.tx.bursts, self.tx.repeats, self.tx.lost_acks)
+    }
+
+    /// The time at which the station sends its next burst if it hears nothing
+    /// before. `None`: it only listens.
+    pub fn deadline(&self) -> Option<f64> {
+        self.deadline
+    }
+
+    fn control(&self, kind: Kind, level: u8) -> Vec<C32> {
+        Control { kind, level, to: self.peer.clone(), from: self.call.clone() }.burst(self.profile)
+    }
+
+    fn ack_seconds(&self, fast: bool) -> f64 {
+        (ack_preamble(self.profile, fast).chip_count() + ack_chips(fast)) as f64 / self.profile.chip_rate()
+    }
+
+    /// The burst for the present deadline, with a name for a log. `None`: the
+    /// station gave up and is idle, or it has nothing to send.
+    pub fn transmit(&mut self, now: f64) -> Option<(String, Vec<C32>)> {
+        self.deadline = None;
+        let answer = 2.0 * SWITCH_S + AIR_S + 0.3;
+        let (label, burst, wait) = if let Some(reply) = self.reply.take() {
+            match reply {
+                Reply::Ack(ack, fast) => {
+                    (format!("ACK{}{}", if fast { " fast" } else { "" }, if ack.turn { ", wants the turn" } else { "" }), ack.burst(self.profile, fast), Wait::After(WATCHDOG_S))
+                }
+                Reply::Accept => ("ACCEPT".to_string(), self.control(Kind::Accept, self.rx.reply().level), Wait::After(WATCHDOG_S)),
+                Reply::Disconnect => {
+                    self.state = State::Idle;
+                    ("DISCONNECT".to_string(), self.control(Kind::Disconnect, 0), Wait::Never)
+                }
+            }
+        } else {
+            match self.state {
+                State::Idle => return None,
+                State::Receiving => {
+                    // Nothing heard for a long time: the link is lost.
+                    self.state = State::Idle;
+                    return None;
+                }
+                State::Calling => {
+                    if self.tries >= CONNECT_TRIES {
+                        self.state = State::Idle;
+                        return None;
+                    }
+                    self.tries += 1;
+                    self.connect_tries += 1;
+                    ("CONNECT".to_string(), self.control(Kind::Connect, 0), Wait::After(answer + Control::seconds(self.profile)))
+                }
+                State::Closing => self.close()?,
+                State::Offering => {
+                    if self.tries >= OFFER_TRIES {
+                        self.state = State::Idle;
+                        return None;
+                    }
+                    self.tries += 1;
+                    self.offer()
+                }
+                State::Sending => {
+                    if self.awaiting_ack {
+                        self.awaiting_ack = false;
+                        self.tx.on_ack(None, false);
+                        self.tries += 1;
+                        if self.tries >= SEND_TRIES {
+                            self.state = State::Idle;
+                            return None;
+                        }
+                    }
+                    if self.tx.waiting() == 0 && self.want_close {
+                        self.state = State::Closing;
+                        self.tries = 0;
+                        self.close()?
+                    } else if self.tx.waiting() == 0 || (self.peer_wants_turn && self.acked >= TURN_AFTER && self.tx.at_start()) {
+                        self.state = State::Offering;
+                        self.tries = 1;
+                        self.offer()
+                    } else {
+                        let burst = self.tx.burst();
+                        self.awaiting_ack = true;
+                        let label = format!("DATA level {}{}", self.tx.level + 1, if self.tx.repeat() > 0 { ", repeat" } else { "" });
+                        let wait = answer + self.ack_seconds(self.tx.fast_ack);
+                        (label, burst, if self.fresh { Wait::Fresh(wait) } else { Wait::After(wait) })
+                    }
+                }
+            }
+        };
+        let end = now + burst.len() as f64 / FS + AIR_S;
+        self.deadline = match wait {
+            Wait::Never => None,
+            Wait::After(w) => Some(end + w),
+            Wait::Fresh(w) => Some((end + w).max(now + OFFER_WAIT_S + self.ack_seconds(false) + 0.6)),
+        };
+        Some((label, burst))
+    }
+
+    fn close(&mut self) -> Option<(String, Vec<C32>, Wait)> {
+        if self.tries >= CLOSE_TRIES {
+            self.state = State::Idle;
+            return None;
+        }
+        self.tries += 1;
+        Some(("DISCONNECT".to_string(), self.control(Kind::Disconnect, 0), Wait::After(2.0 * SWITCH_S + AIR_S + 0.3 + Control::seconds(self.profile))))
+    }
+
+    /// The turn burst: a preamble and a pilot, as the ACK. Its sequence number
+    /// gives the level that this station wants for the data of the other one.
+    fn offer(&mut self) -> (String, Vec<C32>, Wait) {
+        let fast = self.last_snr >= FAST_ACK_SNR_DB;
+        let code = TURN_CODE + (u32::from(fast) << 4 | u32::from(self.rx.reply().level));
+        ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(fast)), Wait::After(OFFER_WAIT_S))
+    }
+
+    /// What the radio heard, and the time at which it ended.
+    pub fn hear(&mut self, rx: &[C32], end: f64) {
+        let short_first = match self.state {
+            State::Sending => self.tx.fast_ack,
+            State::Offering | State::Receiving => self.rx.expects_short(),
+            _ => false,
+        };
+        let classes: &[bool] = match self.state {
+            State::Idle | State::Calling | State::Closing => &[false],
+            _ if short_first => &[true, false],
+            _ => &[false, true],
+        };
+        let mut heard = false;
+        for &short in classes {
+            let pre = ack_preamble(self.profile, short);
+            let Some((mf, s)) = acquire(&pre, rx) else { continue };
+            heard = true;
+            if let Some(event) = self.read(rx, short, &pre, &mf, &s) {
+                self.handle(event, s.snr_db, end);
+                return;
+            }
+        }
+        // A burst that this station cannot read: it answers with its ACK, so
+        // the sender does not wait for nothing.
+        if heard && self.state == State::Receiving {
+            self.rx.not_identified += 1;
+            self.earliest = end + SWITCH_S;
+            self.answer(false);
+        }
+    }
+
+    fn read(&mut self, rx: &[C32], short: bool, pre: &Preamble, mf: &[C32], s: &Sounding) -> Option<Event> {
+        // The bursts with a pilot only: the ACK and the turn burst.
+        let mut tones = Vec::new();
+        if self.state == State::Sending && self.awaiting_ack && short == self.tx.fast_ack {
+            tones = Ack::codes(short);
+        }
+        if self.connected() {
+            let base = TURN_CODE + (u32::from(short) << 4);
+            tones.extend(base..base + 16);
+        }
+        if !tones.is_empty()
+            && let Some(code) = detect(pre, mf, s, &tones, ack_chips(short), ACK_P_FALSE)
+        {
+            return Some(if code >= TURN_CODE { Event::Turn((code & 15) as u8) } else { Event::Ack(Ack::from_code(code)) });
+        }
+        // Control frames have the long preamble.
+        let kinds: &[Kind] = match self.state {
+            State::Idle | State::Receiving => &[Kind::Connect, Kind::Disconnect],
+            State::Calling => &[Kind::Accept],
+            _ => &[Kind::Disconnect],
+        };
+        let control = if short { Vec::new() } else { Control::codes(kinds) };
+        let code = if matches!(self.state, State::Offering | State::Receiving) {
+            match self.rx.try_data(rx, short, pre, mf, s, &control) {
+                Tried::Data { fast } => return Some(Event::Data { fast }),
+                Tried::Other(code) => code,
+                Tried::No => return None,
+            }
+        } else {
+            if short {
+                return None;
+            }
+            identify(pre, mf, s, &control, 6000).filter(|x| x.1 >= 1.25)?.0
+        };
+        Control::read(self.profile, code, mf, s).map(Event::Control)
+    }
+
+    fn answer(&mut self, fast: bool) {
+        let mut ack = self.rx.reply();
+        ack.turn = self.tx.waiting() > 0 || self.want_close;
+        self.reply = Some(Reply::Ack(ack, fast));
+        self.deadline = Some(self.earliest);
+    }
+
+    fn handle(&mut self, event: Event, snr: f32, end: f64) {
+        self.last_snr = snr;
+        self.earliest = end + SWITCH_S;
+        match (self.state, event) {
+            (State::Sending, Event::Ack(ack)) => {
+                self.awaiting_ack = false;
+                self.fresh = false;
+                self.tries = 0;
+                self.peer_wants_turn = ack.turn;
+                if self.tx.on_ack(Some((ack, snr)), false) {
+                    self.acked += 1;
+                }
+                self.rx.note_snr(snr);
+                self.deadline = Some(self.earliest);
+            }
+            // The other station offered the turn again: it did not hear this
+            // station. Send again now.
+            (State::Sending, Event::Turn(_)) => self.deadline = Some(self.earliest),
+            (State::Offering | State::Receiving, Event::Turn(level)) => {
+                self.state = State::Sending;
+                self.fresh = true;
+                self.awaiting_ack = false;
+                self.tries = 0;
+                self.acked = 0;
+                self.peer_wants_turn = false;
+                self.turns += 1;
+                self.rx.note_snr(snr);
+                self.tx.set_level(usize::from(level));
+                self.tx.fast_ack = snr >= FAST_ACK_SNR_DB;
+                let idle = self.tx.waiting() == 0 && !self.want_close;
+                self.deadline = Some(self.earliest + if idle { IDLE_WAIT_S } else { 0.0 });
+            }
+            (State::Offering | State::Receiving, Event::Data { fast }) => {
+                self.state = State::Receiving;
+                self.tries = 0;
+                self.answer(fast);
+            }
+            (State::Idle, Event::Control(c)) if c.kind == Kind::Connect && c.to == self.call => {
+                self.reset(&c.from);
+                self.state = State::Receiving;
+                self.rx.note_snr(snr);
+                self.reply = Some(Reply::Accept);
+                self.deadline = Some(self.earliest);
+            }
+            // The calling station did not hear the accept burst.
+            (State::Receiving, Event::Control(c)) if c.kind == Kind::Connect && c.to == self.call && c.from == self.peer => {
+                self.reply = Some(Reply::Accept);
+                self.deadline = Some(self.earliest);
+            }
+            (State::Calling, Event::Control(c)) if c.kind == Kind::Accept && c.to == self.call && c.from == self.peer => {
+                self.state = State::Sending;
+                self.tries = 0;
+                self.rx.note_snr(snr);
+                self.tx.set_level(usize::from(c.level));
+                self.tx.fast_ack = snr >= FAST_ACK_SNR_DB;
+                self.deadline = Some(self.earliest);
+            }
+            (State::Closing, Event::Control(c)) if c.kind == Kind::Disconnect && c.to == self.call && c.from == self.peer => {
+                self.state = State::Idle;
+                self.deadline = None;
+            }
+            (_, Event::Control(c)) if c.kind == Kind::Disconnect && c.to == self.call && c.from == self.peer => {
+                self.reply = Some(Reply::Disconnect);
+                self.deadline = Some(self.earliest);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LEVELS;
+    use decarq_chan::pass;
+
+    #[test]
+    fn a_callsign_goes_into_six_bytes_and_back() {
+        for call in ["AB1CDE", "XY9ZZZ/P", "A1A", "ZZ9ZZZ/MM", "9A/AB1CD"] {
+            assert_eq!(unpack_call(&pack_call(call).unwrap()).as_deref(), Some(call));
+        }
+        assert_eq!(unpack_call(&pack_call("ab1cde ").unwrap()).as_deref(), Some("AB1CDE"));
+        assert!(pack_call("TOOLONG/CALL").is_none());
+        assert!(pack_call("AB-1").is_none());
+        assert!(pack_call("").is_none());
+        assert!(unpack_call(&[255; 6]).is_none());
+    }
+
+    #[test]
+    fn a_control_burst_carries_the_callsigns_at_minus_12_db() {
+        let model = decarq_chan::model("awgn").unwrap();
+        let c = Control { kind: Kind::Accept, level: 9, to: "AB1CDE".into(), from: "XY9ZZZ/P".into() };
+        for seed in 0..5 {
+            let rx = pass(&c.burst(Profile::P2400), &model, -12.0, 30.0, 60 + seed);
+            assert_eq!(Control::receive(Profile::P2400, &rx, &[Kind::Accept, Kind::Disconnect]).map(|x| x.0), Some(c.clone()));
+        }
+    }
+
+    #[test]
+    fn no_data_burst_is_longer_than_the_wait_of_a_turn_offer() {
+        for level in 0..LEVELS.len() {
+            let mut tx = Sender::new(Profile::P2400, level);
+            tx.push(&[7; 8192]);
+            let secs = tx.burst().len() as f64 / FS;
+            assert!(secs + AIR_S < MAX_BURST_S, "level {} is {secs:.2} s", level + 1);
+        }
+    }
+}

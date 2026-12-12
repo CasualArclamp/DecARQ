@@ -502,10 +502,10 @@ thus runs on the DSSS levels at this time. Crate `decarq-link`.
 - The receiver adds the soft bits of all bursts of one sequence number and
   decodes again. It gives the frames out when all of them have a right CRC.
 - **The ACK has no coded frame.** It is a preamble and a pilot at full
-  power. The number of the scrambling sequence is the message, one of 256
+  power. The number of the scrambling sequence is the message, one of 2048
   for each class: the sequence number that the receiver waits for (2 bits),
-  the level that it wants (3 bits) and the level of the burst that it gave
-  out last (3 bits).
+  the level that it wants (4 bits), the level of the burst that it gave
+  out last (4 bits) and "this station has data" (1 bit).
 - The sender finds the sequence from block powers (256 chips in phase,
   then powers added). This needs no channel estimate. The other 255
   sequences give the noise level, and the best one counts only if noise
@@ -673,14 +673,90 @@ What the figures show:
 - The first run showed wrong bytes at -16 dB. That was a count error at the
   end of a run (the last ACK was lost), not wrong data.
 
+### Connect, turn and disconnect
+
+Module `decarq_link::station`, command `decarq session`.
+
+**Control burst.** The long preamble, then two tiny frames at spread
+factor 12 (4.3 s). The frames hold the two callsigns in clear: "to", then
+"from". A callsign has 9 characters or fewer from A to Z, 0 to 9 and "/";
+38^9 is less than 2^48, so it fits in the 6 bytes of a tiny frame. The
+number of the scrambling sequence gives the kind (connect, accept,
+disconnect) and a level.
+
+**Connect.** The calling station sends a connect burst, 8 times at most.
+The other station answers with an accept burst. The accept burst carries
+the level that the answering station wants for the first data, from the
+SNR of the connect preamble.
+
+**Turn.** One station holds the turn and sends data; the other answers
+each burst with an ACK. The holder gives the turn away with a turn burst:
+a preamble and a pilot, as the ACK, 2.0 s or 0.64 s. Its sequence number
+carries the level that the holder wants for the data of the other station.
+
+- The holder gives the turn when its queue is empty.
+- The ACK has a new bit: "this station has data". The holder then gives
+  the turn after 8 confirmed bursts.
+- Two stations with no data pass the turn to and fro, with a 2 s wait.
+  That is the keep-alive of the link.
+- Each direction has its own level, sequence numbers and SNR figure.
+
+**Who sends after a lost burst.** Only the holder, or the station that
+offered the turn, sends with nothing heard. After a turn burst the station
+waits 7 s (the longest data burst is 6.4 s). The new holder waits longer
+than that after its first burst. Thus the two stations do not send at the
+same time. The simulation counts such collisions; no run had one.
+
+**Bursts that are not full.** A bit in the burst header says that the
+first two bytes are the byte count. A full burst has no such field.
+
+**Disconnect.** A station with the turn and an empty queue sends a
+disconnect burst, 3 times at most. The other station answers with a
+disconnect burst. The callsigns are thus on the air at each end of a link.
+
+Measured, connect exchange (`decarq session --script none --runs 20`,
+connected links of 20, and the mean number of connect bursts):
+
+| SNR in 2400 Hz | AWGN | Quiet | Moderate | Disturbed |
+|---|---|---|---|---|
+| -16 dB | 18, 5.0 | 5, 7.6 | 0 | 0 |
+| -14 dB | 20, 1.1 | 13, 6.0 | 4, 6.9 | 3, 7.8 |
+| -12 dB | 20, 1.0 | 19, 3.4 | 20, 2.8 | 17, 4.0 |
+| -9 dB | 20, 1.0 | 20, 1.8 | 20, 1.3 | 20, 1.5 |
+| -6 dB | 20, 1.0 | 20, 1.1 | 20, 1.1 | 20, 1.3 |
+
+- A connect with no repeat takes 8.7 s.
+- The -15 dB target holds on AWGN only. On the fading channels the
+  connect is sure from -12 dB. The station does not add the soft bits of
+  repeated connect bursts yet.
+
+Measured, sessions (connect, messages, disconnect; no wrong byte and no
+collision in any run):
+
+| Channel, SNR | Messages | Session time |
+|---|---|---|
+| AWGN, 10 dB | 2000 and 300 bytes one way, 4000 and 300 the other way, in turns | 70 s |
+| AWGN, 3 dB | 12 000 bytes each way at the same time | 238 s |
+| AWGN, -12 dB | 300, 300 and 60 bytes in turns | 381 s (mean of 4) |
+| Moderate, -6 dB | the same | 135 s (mean of 4) |
+| Disturbed, 0 dB | the same | 70 s (mean of 4) |
+| Quiet, 15 dB | the same | 64 s (mean of 4) |
+
+Open for the station:
+
+- A short message at a high level uses a full-length burst. A 300 byte
+  message at level 8 takes 5.9 s on the air; a shorter burst can carry it.
+- The callsign each 10 minutes on a long link.
+- The measurement of the TX/RX switch time at connect.
+- Soft bits of repeated connect bursts added together.
+- The receiver gets each burst with known limits from the simulation.
+
 ### Open
 
 - Fades at low SNR: a poll burst after a lost ACK, or a slower ladder step,
   can be cheaper than a data repeat. Not tried.
 - More frames in a burst at the top level, so the fixed parts cost less.
 - The link simulation has no frequency offset and no clock offset.
-- The connect and disconnect exchange with callsigns.
-- The turn flag, so data can go the other way.
 - A repeat of only the frames that failed.
 - The two directions fade independently in the model. A real path is the
   same in the two directions.
@@ -733,7 +809,7 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 | M1.3 | FEC candidates, the comparison, frame types | Done: polar, searched LDPC, four frame types. Open: turbo reference. |
 | M1.4 | The three fast candidates and the comparison | Done: clipped OFDM selected, four OFDM levels in the ladder and the ARQ. |
 | M1.5 | MFSK levels | Modem done and measured. Open: sync, ACK and the link for flutter paths. |
-| M1.6 | ARQ with incremental redundancy and rate control | Done on ten levels, one direction. See the open list in section 6. |
+| M1.6 | ARQ with incremental redundancy and rate control | Done on 13 levels, with connect, turn and disconnect. See the open lists in section 6. |
 | M1.7 | Loopback curves on all pass channels. Comparison with VARA. | Open |
 | M2 | Broadcast, sound cards, PTT, TCP API, KISS | Open |
 | M3 | GUI | Open |

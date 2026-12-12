@@ -13,6 +13,7 @@
 //! soft bits of all bursts of a sequence number and decodes again.
 
 pub mod sim;
+pub mod station;
 
 use decarq_core::{C32, Profile, Rng};
 use decarq_fec::frame::{Frame, FrameType};
@@ -76,7 +77,7 @@ const HEADER_CHIPS: usize = 512;
 /// The first level with the short preamble (draft).
 const FIRST_SHORT: usize = 3;
 
-/// First scrambling sequence of the ACK bursts: 1024 for each class.
+/// First scrambling sequence of the ACK bursts: 2048 for each class.
 const ACK_CODE: u32 = 4096;
 
 /// The sender asks for the fast ACK when the last ACK came in at this SNR or
@@ -123,10 +124,11 @@ fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
     Dsss { pre: preamble(profile, level), sf, qpsk, code }
 }
 
-/// Scrambling sequence number of a data burst: 1 bit for the ACK that the
+/// Scrambling sequence number of a data burst: 1 bit for a burst that is not
+/// full (its first two bytes are the byte count), 1 bit for the ACK that the
 /// sender asks for, 4 bits level, 2 bits sequence number, 2 bits repeat number.
-fn code_of(fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
-    u32::from(fast_ack) << 8 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
+fn code_of(partial: bool, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u32 {
+    u32::from(partial) << 9 | u32::from(fast_ack) << 8 | (level as u32) << 4 | u32::from(seq & 3) << 2 | u32::from(rv & 3)
 }
 
 /// A fixed shuffle of the code bits of a burst, so a fade hits all frames and
@@ -147,7 +149,7 @@ fn ring(rv: u8, count: usize, total: usize) -> impl Iterator<Item = usize> {
     (0..count).map(move |i| (start + i) % total)
 }
 
-/// What the ACK burst carries: 10 bits.
+/// What the ACK burst carries: 11 bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ack {
     /// Sequence number that the receiver waits for.
@@ -158,6 +160,8 @@ pub struct Ack {
     /// framed one sequence number at two levels; this tells which one got
     /// through, and thus how many bytes.
     pub got_level: u8,
+    /// The receiver has data and wants the turn.
+    pub turn: bool,
 }
 
 /// Chips of the pilot in the robust ACK (1.0 s) and in the fast ACK (0.26 s).
@@ -175,12 +179,23 @@ fn ack_preamble(profile: Profile, fast: bool) -> Preamble {
 }
 
 /// The ACK has no coded frame. It is a preamble and a pilot at full power, and
-/// the number of the scrambling sequence is the message: one of 1024 for each
+/// the number of the scrambling sequence is the message: one of 2048 for each
 /// class. A fade or a fast channel hurts it less than a frame, because the
 /// receiver adds block powers and needs no channel estimate.
 impl Ack {
     fn code(&self, fast: bool) -> u32 {
-        ACK_CODE + (u32::from(fast) << 10 | u32::from(self.expect & 3) << 8 | u32::from(self.got_level & 15) << 4 | u32::from(self.level & 15))
+        ACK_CODE
+            + (u32::from(fast) << 11 | u32::from(self.turn) << 10 | u32::from(self.expect & 3) << 8 | u32::from(self.got_level & 15) << 4 | u32::from(self.level & 15))
+    }
+
+    /// All sequence numbers of one ACK class.
+    pub fn codes(fast: bool) -> Vec<u32> {
+        let base = ACK_CODE + (u32::from(fast) << 11);
+        (base..base + 2048).collect()
+    }
+
+    pub fn from_code(code: u32) -> Ack {
+        Ack { turn: code >> 10 & 1 != 0, expect: (code >> 8 & 3) as u8, got_level: (code >> 4 & 15) as u8, level: (code & 15) as u8 }
     }
 
     pub fn burst(&self, profile: Profile, fast: bool) -> Vec<C32> {
@@ -193,10 +208,8 @@ impl Ack {
         let pre = ack_preamble(profile, fast);
         let (mf, s) = acquire(&pre, rx)?;
         *found = true;
-        let base = ACK_CODE + (u32::from(fast) << 10);
-        let codes: Vec<u32> = (base..base + 1024).collect();
-        let word = detect(&pre, &mf, &s, &codes, ack_chips(fast), ACK_P_FALSE)? - base;
-        Some((Ack { expect: (word >> 8 & 3) as u8, got_level: (word >> 4 & 15) as u8, level: (word & 15) as u8 }, s.snr_db))
+        let code = detect(&pre, &mf, &s, &Ack::codes(fast), ack_chips(fast), ACK_P_FALSE)?;
+        Some((Ack::from_code(code), s.snr_db))
     }
 }
 
@@ -208,8 +221,8 @@ pub fn stream_byte(seed: u64, i: usize) -> u8 {
     (x >> 40) as u8
 }
 
-/// The sending side: it has a stream without end (test bytes) and counts what
-/// the other side confirmed.
+/// The sending side: a queue of bytes, and a count of what the other side
+/// confirmed.
 pub struct Sender {
     profile: Profile,
     pub level: usize,
@@ -218,10 +231,17 @@ pub struct Sender {
     misses: u32,
     /// The ACK class that the next burst asks for.
     pub fast_ack: bool,
-    seed: u64,
+    /// Bytes that the other side did not confirm yet, oldest first.
+    queue: Vec<u8>,
+    /// For the present sequence number, at each level where the sender framed
+    /// it: the bytes of the queue in the burst, and if the burst has a count.
+    framed: [Option<(usize, bool)>; LEVELS.len()],
+    partial: bool,
+    /// A burst of the present sequence number went out.
+    sent: bool,
     /// The whole code of each frame of the present sequence number.
     codes: Vec<Vec<u8>>,
-    /// Stream position that the receiver confirmed.
+    /// Bytes that the receiver confirmed.
     pub delivered_bytes: usize,
     pub bursts: usize,
     pub repeats: usize,
@@ -229,41 +249,81 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn new(profile: Profile, level: usize, seed: u64) -> Sender {
-        let mut s = Sender {
+    pub fn new(profile: Profile, level: usize) -> Sender {
+        Sender {
             profile,
             level,
             seq: 0,
             rv: 0,
             misses: 0,
             fast_ack: false,
-            seed,
+            queue: Vec::new(),
+            framed: [None; LEVELS.len()],
+            partial: false,
+            sent: false,
             codes: Vec::new(),
             delivered_bytes: 0,
             bursts: 0,
             repeats: 0,
             lost_acks: 0,
-        };
-        s.load();
-        s
+        }
     }
 
-    /// New frames at the present level.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.queue.extend_from_slice(bytes);
+    }
+
+    /// Bytes that the other side did not confirm yet.
+    pub fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// No burst of the present sequence number went out yet.
+    pub fn at_start(&self) -> bool {
+        !self.sent
+    }
+
+    /// The level for the next new data. No effect on data in flight.
+    pub fn set_level(&mut self, level: usize) {
+        if !self.sent {
+            self.level = level.min(LEVELS.len() - 1);
+        }
+    }
+
+    pub fn repeat(&self) -> u8 {
+        self.rv
+    }
+
+    /// Frames at the present level, from the front of the queue. A burst that
+    /// the queue cannot fill starts with a 16-bit byte count. The sender frames
+    /// a sequence number the same way each time at one level: the receiver adds
+    /// the soft bits of all bursts of one level.
     fn load(&mut self) {
         let l = &LEVELS[self.level];
-        let frame = Frame::new(l.frame, l.frame_bits());
         let size = l.frame.payload_bytes();
-        self.codes = (0..l.frames)
-            .map(|f| {
-                let from = self.delivered_bytes + f * size;
-                frame.encode(&(from..from + size).map(|i| stream_byte(self.seed, i)).collect::<Vec<u8>>())
-            })
-            .collect();
+        let room = l.frames * size;
+        let waiting = self.queue.len();
+        let (count, partial) =
+            *self.framed[self.level].get_or_insert(if waiting >= room { (room, false) } else { (waiting.min(room - 2), true) });
+        let mut bytes = Vec::with_capacity(room);
+        if partial {
+            bytes.extend_from_slice(&(count as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&self.queue[..count]);
+        bytes.resize(room, 0);
+        let frame = Frame::new(l.frame, l.frame_bits());
+        self.codes = bytes.chunks(size).map(|c| frame.encode(c)).collect();
+        self.partial = partial;
         self.rv = 0;
     }
 
-    /// The next data burst.
+    /// The next data burst. The queue must hold data.
     pub fn burst(&mut self) -> Vec<C32> {
+        if !self.sent {
+            self.framed = [None; LEVELS.len()];
+            self.load();
+            self.sent = true;
+        }
         let l = &LEVELS[self.level];
         let mut bits = Vec::with_capacity(l.burst_bits());
         for code in &self.codes {
@@ -275,7 +335,7 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        let code = code_of(self.fast_ack, self.level, self.seq, self.rv);
+        let code = code_of(self.partial, self.fast_ack, self.level, self.seq, self.rv);
         match l.fast_wave() {
             None => modem(self.profile, self.level, code).modulate(&mixed),
             Some(wave) => {
@@ -289,21 +349,25 @@ impl Sender {
     }
 
     /// The answer to the last burst with the SNR at which it came in, or `None`
-    /// when no ACK came.
-    pub fn on_ack(&mut self, ack: Option<(Ack, f32)>, fixed_level: bool) {
+    /// when no ACK came. Gives true when the ACK confirmed the burst.
+    pub fn on_ack(&mut self, ack: Option<(Ack, f32)>, fixed_level: bool) -> bool {
         // A strong ACK: ask for the fast one. No ACK: back to the robust one.
         self.fast_ack = ack.is_some_and(|(_, snr)| snr >= FAST_ACK_SNR_DB);
         match ack.map(|a| a.0) {
-            Some(a) if a.expect == (self.seq + 1) & 3 => {
+            Some(a) if self.sent && a.expect == (self.seq + 1) & 3 => {
                 // The bytes of the burst at the level that got through.
-                let got = &LEVELS[usize::from(a.got_level).min(LEVELS.len() - 1)];
-                self.delivered_bytes += got.frames * got.frame.payload_bytes();
+                let count = self.framed[usize::from(a.got_level).min(LEVELS.len() - 1)].map_or(0, |x| x.0);
+                self.queue.drain(..count);
+                self.delivered_bytes += count;
                 self.seq = a.expect;
                 self.misses = 0;
+                self.sent = false;
+                self.rv = 0;
+                self.codes.clear();
                 if !fixed_level {
                     self.level = usize::from(a.level).min(LEVELS.len() - 1);
                 }
-                self.load();
+                true
             }
             Some(a) => {
                 // Not through yet: the next code bits. After four bursts of one
@@ -314,6 +378,7 @@ impl Sender {
                     self.level = usize::from(a.level).min(LEVELS.len() - 1);
                     self.load();
                 }
+                false
             }
             None => {
                 self.lost_acks += 1;
@@ -325,6 +390,7 @@ impl Sender {
                     self.misses = 0;
                     self.load();
                 }
+                false
             }
         }
     }
@@ -360,6 +426,15 @@ fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits:
         })
         .collect();
     Some(wave.ofdm_receive(&part, nbits, span_ms))
+}
+
+/// What `Receiver::try_data` found.
+pub enum Tried {
+    /// A data burst; `fast` is the ACK class that its sender asks for.
+    Data { fast: bool },
+    /// One of the extra sequence numbers.
+    Other(u32),
+    No,
 }
 
 /// The receiving side.
@@ -411,50 +486,70 @@ impl Receiver {
         (if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }) as u8
     }
 
+    /// The burst that it waits for has the short preamble.
+    pub fn expects_short(&self) -> bool {
+        usize::from(self.want_level()) >= FIRST_SHORT && !self.snr_db.is_nan()
+    }
+
+    /// The ACK for the present state.
+    pub fn reply(&self) -> Ack {
+        let level = if self.snr_db.is_nan() { 0 } else { self.want_level() };
+        Ack { expect: self.expect, level, got_level: self.got_level, turn: false }
+    }
+
+    /// The SNR of a burst from the other station.
+    pub fn note_snr(&mut self, snr_db: f32) {
+        self.snr_db = if self.snr_db.is_nan() { snr_db } else { 0.7 * self.snr_db + 0.3 * snr_db };
+    }
+
     /// Handle what the receiver heard in the data slot. Gives the ACK to send and
     /// its class (true = fast), or `None` when it found no burst.
     pub fn on_burst(&mut self, rx: &[C32]) -> Option<(Ack, bool)> {
         // The receiver does not know which preamble the burst has. It tries the
         // one of the level that it asked for first. A burst counts as found with
         // the wrong preamble too; the scrambling sequence then does not show.
-        let want_short = usize::from(self.want_level()) >= FIRST_SHORT && !self.snr_db.is_nan();
+        let want_short = self.expects_short();
         let mut heard = false;
-        let mut fast = false;
-        let mut taken = false;
         for short in [want_short, !want_short] {
-            let pre = if short { Preamble::short(self.profile) } else { Preamble::connect(self.profile) };
+            let pre = ack_preamble(self.profile, short);
             let Some((mf, s)) = acquire(&pre, rx) else { continue };
             heard = true;
-            let levels = if short { FIRST_SHORT..LEVELS.len() } else { 0..FIRST_SHORT };
-            let codes_of = |ofdm: bool| -> Vec<u32> {
-                let set = levels.clone().filter(|&l| matches!(LEVELS[l].wave, Wave::Ofdm { .. }) == ofdm);
-                [0u32, 256].iter().flat_map(|f| set.clone().flat_map(move |l| (0..16).map(move |x| f | (l as u32) << 4 | x))).collect()
-            };
-            // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
-            // under the data, through the burst.
-            let header = codes_of(true);
-            let mut code = if header.is_empty() { None } else { detect(&pre, &mf, &s, &header, HEADER_CHIPS, 1e-4) };
-            if code.is_none() {
-                code = identify(&pre, &mf, &s, &codes_of(false), 6000).filter(|x| x.1 >= 1.25).map(|x| x.0);
+            if let Tried::Data { fast } = self.try_data(rx, short, &pre, &mf, &s, &[]) {
+                return Some((self.reply(), fast));
             }
-            let Some(code) = code else { continue };
-            fast = code & 256 != 0;
-            // An OFDM burst gives a better SNR figure than its short preamble.
-            let snr = self.take(rx, &pre, &mf, &s, code).unwrap_or(s.snr_db);
-            self.snr_db = if self.snr_db.is_nan() { snr } else { 0.7 * self.snr_db + 0.3 * snr };
-            taken = true;
-            break;
         }
         if !heard {
             return None;
         }
-        if !taken {
-            self.not_identified += 1;
+        self.not_identified += 1;
+        Some((self.reply(), false))
+    }
+
+    /// Looks for a data burst after a preamble of one class, and takes it in.
+    /// `extra` holds other sequence numbers that a DSSS burst can have here.
+    pub fn try_data(&mut self, rx: &[C32], short: bool, pre: &Preamble, mf: &[C32], s: &Sounding, extra: &[u32]) -> Tried {
+        let levels = if short { FIRST_SHORT..LEVELS.len() } else { 0..FIRST_SHORT };
+        let codes_of = |ofdm: bool| -> Vec<u32> {
+            let set = levels.clone().filter(|&l| matches!(LEVELS[l].wave, Wave::Ofdm { .. }) == ofdm);
+            [0u32, 256, 512, 768].iter().flat_map(|f| set.clone().flat_map(move |l| (0..16).map(move |x| f | (l as u32) << 4 | x))).collect()
+        };
+        // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
+        // under the data, through the burst.
+        let header = codes_of(true);
+        let mut code = if header.is_empty() { None } else { detect(pre, mf, s, &header, HEADER_CHIPS, 1e-4) };
+        if code.is_none() {
+            let mut list = codes_of(false);
+            list.extend_from_slice(extra);
+            code = identify(pre, mf, s, &list, 6000).filter(|x| x.1 >= 1.25).map(|x| x.0);
         }
-        if self.snr_db.is_nan() {
-            return Some((Ack { expect: self.expect, level: 0, got_level: self.got_level }, false));
+        let Some(code) = code else { return Tried::No };
+        if extra.contains(&code) {
+            return Tried::Other(code);
         }
-        Some((Ack { expect: self.expect, level: self.want_level(), got_level: self.got_level }, fast))
+        // An OFDM burst gives a better SNR figure than its short preamble.
+        let snr = self.take(rx, pre, mf, s, code).unwrap_or(s.snr_db);
+        self.note_snr(snr);
+        Tried::Data { fast: code & 256 != 0 }
     }
 
     /// Takes a burst in. Gives the SNR from the pilots of an OFDM burst.
@@ -505,7 +600,14 @@ impl Receiver {
             self.margin_db = (self.margin_db + if all { -0.05 } else { 0.5 }).clamp(-2.0, 6.0);
         }
         if all {
-            self.delivered.extend(self.done.drain(..).flatten().flatten());
+            let bytes: Vec<u8> = self.done.drain(..).flatten().flatten().collect();
+            if code & 512 != 0 {
+                // A burst that is not full: the byte count, then the bytes.
+                let count = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+                self.delivered.extend_from_slice(bytes.get(2..2 + count).unwrap_or(&[]));
+            } else {
+                self.delivered.extend(bytes);
+            }
             self.soft.clear();
             self.got_level = level as u8;
             self.expect = (self.expect + 1) & 3;
@@ -522,7 +624,7 @@ mod tests {
     #[test]
     fn the_ack_carries_its_three_fields_at_minus_12_db() {
         let model = decarq_chan::model("awgn").unwrap();
-        for (n, ack) in [Ack { expect: 3, level: 5, got_level: 2 }, Ack { expect: 0, level: 0, got_level: 0 }, Ack { expect: 1, level: 2, got_level: 4 }].iter().enumerate() {
+        for (n, ack) in [Ack { expect: 3, level: 5, got_level: 2, turn: false }, Ack { expect: 0, level: 0, got_level: 0, turn: true }, Ack { expect: 1, level: 12, got_level: 4, turn: false }].iter().enumerate() {
             let rx = pass(&ack.burst(Profile::P2400, false), &model, -12.0, 20.0, 40 + n as u64);
             let mut found = false;
             assert_eq!(Ack::receive(Profile::P2400, &rx, false, &mut found).map(|x| x.0), Some(*ack));
