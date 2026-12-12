@@ -132,7 +132,8 @@ fn main() {
             let runs: u64 = args.num("--runs", 1);
             let max: f64 = args.num("--max", 600.0);
             for seed in 1..=runs {
-                let r = decarq_link::stream::run(&model, snr, &[(0, 600), (1, 1500), (0, 200)], seed, max);
+                let first: usize = args.num("--bytes", 600);
+                let r = decarq_link::stream::run(&model, snr, &[(0, first), (1, 1500), (0, 200)], seed, max);
                 if args.flag("--log") {
                     r.log.iter().for_each(|l| println!("{l}"));
                 }

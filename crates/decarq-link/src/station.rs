@@ -14,7 +14,7 @@
 //! The station has no clock of its own: the caller gives it the time, asks
 //! it for a burst at its deadline, and gives it what the radio heard.
 
-use crate::{ACK_P_FALSE, Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
+use crate::{ACK_P_FALSE, Ack, DataReport, FAST_ACK_SNR_DB, LEVELS, Receiver, Sender, Tried, ack_chips, ack_preamble, shuffle};
 use decarq_core::{C32, FS, Profile};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{Dsss, detect, identify, tone};
@@ -210,6 +210,9 @@ pub struct Heard {
     pub doppler_hz: f32,
     /// Paths: delay in ms from the strongest one, and power.
     pub taps: Vec<(f32, f32)>,
+    /// Power against delay: the delay of the first value in ms, and one
+    /// value for each sample of the baseband.
+    pub profile: (f32, Vec<f32>),
     /// Equalised symbols of the burst, for a display: the chips of the
     /// preamble, then the symbols of a control frame. A data burst has its
     /// symbols in the `DataReport`.
@@ -233,6 +236,8 @@ pub struct Station {
     pub state: State,
     tx: Sender,
     rx: Receiver,
+    /// The operator's limits for the level out and the level in.
+    limits: (usize, usize),
     deadline: Option<f64>,
     reply: Option<Reply>,
     awaiting_ack: bool,
@@ -266,6 +271,7 @@ impl Station {
             state: State::Idle,
             tx: Sender::new(profile, 0),
             rx: Receiver::new(profile),
+            limits: (LEVELS.len() - 1, LEVELS.len() - 1),
             deadline: None,
             reply: None,
             awaiting_ack: false,
@@ -287,6 +293,7 @@ impl Station {
         self.peer = peer.trim().to_ascii_uppercase();
         self.tx = Sender::new(self.profile, 0);
         self.rx = Receiver::new(self.profile);
+        self.limit(self.limits.0, self.limits.1);
         self.reply = None;
         self.awaiting_ack = false;
         self.fresh = false;
@@ -294,6 +301,15 @@ impl Station {
         self.want_close = false;
         self.peer_wants_turn = false;
         self.acked = 0;
+    }
+
+    /// The operator's limits: the highest level that this station sends at,
+    /// and the highest level that it asks the other station for (0 is level
+    /// 1). A limit applies from the next new data, also on a link that is up.
+    pub fn limit(&mut self, out: usize, inn: usize) {
+        self.limits = (out.min(LEVELS.len() - 1), inn.min(LEVELS.len() - 1));
+        self.tx.max_level = self.limits.0;
+        self.rx.max_level = self.limits.1;
     }
 
     /// Start a call. Gives false when the station is not idle or the callsign
@@ -484,11 +500,18 @@ impl Station {
         self.hear_stream(rx, end, true);
     }
 
+    /// Stream reception, after [`Seen::Preamble`]: the samples that the
+    /// burst needs before the station can read it (0 = not known).
+    pub fn need(&self) -> usize {
+        self.rx.need
+    }
+
     /// As [`Station::hear`], for samples that can end before the burst does.
     /// With `last` false, a burst that the station cannot read yet changes
     /// nothing: the caller gives the samples again when there are more.
     pub fn hear_stream(&mut self, rx: &[C32], end: f64, last: bool) -> Seen {
         self.rx.stream = !last;
+        self.rx.need = 0;
         let short_first = match self.state {
             State::Sending => self.tx.fast_ack,
             State::Offering | State::Receiving => self.rx.expects_short(),
@@ -530,6 +553,7 @@ impl Station {
                     span_ms: s.delay_span_ms,
                     doppler_hz: s.doppler_hz,
                     taps: s.taps.iter().map(|t| (t.delay as f32 / FS as f32 * 1e3, t.power)).collect(),
+                    profile: (s.profile_start as f32 / FS as f32 * 1e3, s.profile.clone()),
                 });
                 self.handle(event, s.snr_db, end);
                 return Seen::Read;

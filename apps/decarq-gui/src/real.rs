@@ -110,6 +110,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                     }
                 }
                 Ok(Cmd::Disconnect) => st.disconnect(now),
+                Ok(Cmd::Limit(out, inn)) => st.limit(out, inn),
                 Ok(Cmd::Send(text)) => {
                     if st.send(format!("{text}\n").as_bytes(), now) {
                         view.lock().unwrap().terminal.push((true, text));

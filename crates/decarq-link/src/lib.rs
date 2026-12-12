@@ -256,6 +256,8 @@ pub fn stream_byte(seed: u64, i: usize) -> u8 {
 pub struct Sender {
     profile: Profile,
     pub level: usize,
+    /// The operator's limit: the sender uses no level above this one.
+    pub max_level: usize,
     seq: u8,
     rv: u8,
     misses: u32,
@@ -283,6 +285,7 @@ impl Sender {
         Sender {
             profile,
             level,
+            max_level: LEVELS.len() - 1,
             seq: 0,
             rv: 0,
             misses: 0,
@@ -316,7 +319,7 @@ impl Sender {
     /// The level for the next new data. No effect on data in flight.
     pub fn set_level(&mut self, level: usize) {
         if !self.sent {
-            self.level = level.min(LEVELS.len() - 1);
+            self.level = level.min(self.max_level);
         }
     }
 
@@ -401,7 +404,7 @@ impl Sender {
                 self.rv = 0;
                 self.codes.clear();
                 if !fixed_level {
-                    self.level = usize::from(a.level).min(LEVELS.len() - 1);
+                    self.level = usize::from(a.level).min(self.max_level);
                 }
                 true
             }
@@ -410,8 +413,8 @@ impl Sender {
                 // sequence number, start it again at the level the receiver wants.
                 self.misses = 0;
                 self.rv += 1;
-                if self.rv >= 4 && !fixed_level && usize::from(a.level) != self.level {
-                    self.level = usize::from(a.level).min(LEVELS.len() - 1);
+                if self.rv >= 4 && !fixed_level && usize::from(a.level).min(self.max_level) != self.level {
+                    self.level = usize::from(a.level).min(self.max_level);
                     self.load();
                 }
                 false
@@ -501,6 +504,8 @@ pub struct Receiver {
     profile: Profile,
     expect: u8,
     /// Level and size class of the soft bits in `soft`.
+    /// The operator's limit: the receiver asks for no level above this one.
+    pub max_level: usize,
     held_level: usize,
     /// Soft bits of the whole code of each frame of the sequence number that the
     /// receiver waits for, and the highest repeat number seen.
@@ -520,6 +525,9 @@ pub struct Receiver {
     /// Stream reception: the samples can end before the burst does.
     pub stream: bool,
     cut_short: bool,
+    /// Stream reception: samples that the burst in the buffer needs before
+    /// the receiver can read it (0 = not known). The header gives the length.
+    pub need: usize,
 }
 
 impl Receiver {
@@ -527,6 +535,7 @@ impl Receiver {
         Receiver {
             profile,
             expect: 0,
+            max_level: LEVELS.len() - 1,
             held_level: usize::MAX,
             soft: Vec::new(),
             top_rv: 0,
@@ -543,6 +552,7 @@ impl Receiver {
             bursts_added: 0,
             stream: false,
             cut_short: false,
+            need: 0,
         }
     }
 
@@ -553,7 +563,7 @@ impl Receiver {
         // Among the OFDM levels, go up one level at a time: the SNR figure of a
         // burst with a hard clip does not reach far up.
         let last = self.last_level;
-        (if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }) as u8
+        (if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }).min(self.max_level) as u8
     }
 
     /// The burst that it waits for has the short preamble.
@@ -631,6 +641,7 @@ impl Receiver {
         }
         // An OFDM burst gives a better SNR figure than its short preamble.
         self.cut_short = false;
+        self.need = 0;
         let snr = self.take(rx, pre, mf, s, code);
         if self.cut_short && self.stream {
             return Tried::Wait;
@@ -666,6 +677,7 @@ impl Receiver {
                 // The scrambling sequence of the burst has the ACK bit too.
                 let modem = modem(self.profile, level, code);
                 let Some(llr) = modem.demodulate(mf, s, nbits, modem.pilot_window(s)) else {
+                    self.need = s.origin + modem.burst_len(nbits);
                     self.cut_short = true;
                     return None;
                 };
@@ -682,6 +694,8 @@ impl Receiver {
             }
             Some(wave) => {
                 let Some((llr, snr, points)) = ofdm_part(&wave, rx, pre, s, nbits) else {
+                    let sps = pre.profile.sps();
+                    self.need = s.origin + (pre.chip_count() + HEADER_CHIPS + decarq_phy::pulse::SPAN) * sps + wave.ofdm_len(nbits);
                     self.cut_short = true;
                     return None;
                 };
@@ -750,6 +764,20 @@ impl Receiver {
 mod tests {
     use super::*;
     use decarq_chan::pass;
+
+    #[test]
+    fn the_limits_of_the_operator_hold() {
+        let mut tx = Sender::new(Profile::P2400, 0);
+        tx.max_level = 8;
+        tx.set_level(13);
+        assert_eq!(tx.level, 8);
+        tx.set_level(4);
+        assert_eq!(tx.level, 4);
+        let mut rx = Receiver::new(Profile::P2400);
+        rx.note_snr(40.0);
+        rx.max_level = 2;
+        assert_eq!(rx.reply().level, 2);
+    }
 
     #[test]
     fn the_ack_carries_its_three_fields_at_minus_12_db() {

@@ -984,3 +984,9 @@ The modem has a TCP interface for applications, and `decarq-chat` is the first o
 See [HOST-API.md](HOST-API.md). The KISS port is not done.
 
 Mail between stations through a mailbox station is built (`decarq-mailbox`, `decarq-mail-cli`). The plan for real email addresses is in [MAIL.md](MAIL.md).
+
+### Level limits, path graph and stream load
+
+- **Level limits:** two lists at the bottom of the modem window, **Max rate out** and **Max rate in**. The sender uses no level above the first limit. The receiver asks for no level above the second limit. A limit applies from the next new data. The MFSK levels are not in the link, so they are not in the lists.
+- **Paths:** the sounding panel shows the power against the delay as a line, 30 dB of range, with a mark on each path that the receiver uses.
+- **Stream load:** the stream receiver examined its full buffer each 0.2 s. Near the end of a 6 s burst, one look took up to 170 ms (measured). The header gives the length of the burst, so the receiver now waits for the end. Measured on a 40 000 byte transfer at 30 dB on AWGN: the receive load fell from 14 % to 3 %, and the session time stayed at 67 s.

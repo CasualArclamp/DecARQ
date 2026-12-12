@@ -8,6 +8,7 @@
 //!   --snr DB        SNR in 2400 Hz
 //!   --speed X       clock speed, 1 is real time
 //!   --auto          connect at the start and send test messages
+//!   --max-out N     the highest level out, 1 to 15 (also --max-in N)
 //!   --monitor       start with the monitor (speakers) on
 //!   --volume V      monitor volume, 0 to 1
 //!   --tcp PORT      command port for applications (data port is PORT + 1); default 8515
@@ -32,6 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snr: f32 = value("--snr").and_then(|v| v.parse().ok()).unwrap_or(16.0);
     let speed: f32 = value("--speed").and_then(|v| v.parse().ok()).unwrap_or(1.0);
     let auto = args.iter().any(|a| a == "--auto");
+    // The highest level out and in, 1 to 15.
+    let limit = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()).map_or(usize::MAX, |n| n.saturating_sub(1));
+    let (max_out, max_in) = (limit("--max-out"), limit("--max-in"));
 
     let shared = monitor::Shared::new();
     shared.on.store(args.iter().any(|a| a == "--monitor"), std::sync::atomic::Ordering::Relaxed);
@@ -84,7 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             visuals.window_corner_radius = corner;
             visuals.menu_corner_radius = corner;
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(app::App::new(handle, speed, auto, shared, settings, (channel, snr))))
+            let mut app = app::App::new(handle, speed, auto, shared, settings, (channel, snr));
+            app.set_limits(max_out, max_in);
+            Ok(Box::new(app))
         }),
     )?;
     Ok(())

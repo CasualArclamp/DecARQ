@@ -19,6 +19,9 @@ pub struct Listener {
     fresh: usize,
     /// When the station first saw a preamble that it cannot read.
     since: Option<f64>,
+    /// A burst with a known length is in the buffer: no look before the
+    /// buffer has this many samples. A look at a long buffer costs time.
+    wait_for: usize,
     /// Looks and the time they took, for a load figure.
     pub looks: usize,
     pub busy_s: f64,
@@ -32,7 +35,7 @@ impl Default for Listener {
 
 impl Listener {
     pub fn new() -> Listener {
-        Listener { buf: Vec::new(), fresh: 0, since: None, looks: 0, busy_s: 0.0 }
+        Listener { buf: Vec::new(), fresh: 0, since: None, wait_for: 0, looks: 0, busy_s: 0.0 }
     }
 
     /// Forgets the samples: the station sent a burst, or the audio had a gap.
@@ -40,6 +43,7 @@ impl Listener {
         self.buf.clear();
         self.fresh = 0;
         self.since = None;
+        self.wait_for = 0;
     }
 
     /// New samples; `now` is the time of the last one. True when the station
@@ -47,7 +51,7 @@ impl Listener {
     pub fn push(&mut self, st: &mut Station, x: &[C32], now: f64) -> bool {
         self.buf.extend_from_slice(x);
         self.fresh += x.len();
-        if self.fresh < LOOK {
+        if self.fresh < LOOK || self.buf.len() < self.wait_for {
             return false;
         }
         self.fresh = 0;
@@ -61,6 +65,8 @@ impl Listener {
                 return true;
             }
             Seen::Preamble => {
+                // Not more than the longest burst, if the header was read wrong.
+                self.wait_for = st.need().min(self.buf.len() + (MAX_BURST_S * FS) as usize);
                 let since = *self.since.get_or_insert(now);
                 // The longest burst is over: the station cannot read this one.
                 if now - since > MAX_BURST_S + 0.5 {
@@ -70,6 +76,7 @@ impl Listener {
             }
             Seen::Nothing => {
                 self.since = None;
+                self.wait_for = 0;
                 let keep = (KEEP_S * FS) as usize;
                 if self.buf.len() > keep {
                     self.buf.drain(..self.buf.len() - keep);

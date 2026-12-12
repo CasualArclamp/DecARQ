@@ -46,6 +46,9 @@ pub struct App {
     snr: f32,
     speed: f32,
     auto: bool,
+    /// The operator's limits for the level out and the level in (0 is level 1).
+    max_out: usize,
+    max_in: usize,
     auto_step: u8,
     settings: Settings,
     /// The settings in the Setup window, not yet in use.
@@ -107,6 +110,8 @@ impl App {
             snr,
             speed,
             auto,
+            max_out: decarq_link::LEVELS.len() - 1,
+            max_in: decarq_link::LEVELS.len() - 1,
             auto_step: 0,
             draft: settings.clone(),
             settings,
@@ -396,13 +401,25 @@ impl App {
         p.line_segment([plot.left_bottom(), plot.right_bottom()], Stroke::new(1.0, EDGE));
         if let Some(h) = h {
             let top = h.taps.iter().map(|t| t.1).fold(1e-9, f32::max);
-            let lo = h.taps.iter().map(|t| t.0).fold(0.0, f32::min).min(-0.5);
-            let hi = h.taps.iter().map(|t| t.0).fold(0.0, f32::max).max(4.0);
+            let lo = h.taps.iter().map(|t| t.0).fold(0.0, f32::min).min(-0.5) - 0.5;
+            let hi = h.taps.iter().map(|t| t.0).fold(0.0, f32::max).max(4.0) + 0.5;
+            // 30 dB of range, as a line: power against delay.
+            let height = |power: f32| ((10.0 * (power.max(1e-12) / top).log10() + 30.0) / 30.0).clamp(0.0, 1.0) * plot.height();
+            let x_of_ms = |ms: f32| plot.left() + (ms - lo) / (hi - lo) * plot.width();
+            let step = 1e3 / decarq_core::FS as f32;
+            let line: Vec<egui::Pos2> = h
+                .profile
+                .1
+                .iter()
+                .enumerate()
+                .map(|(i, &power)| (h.profile.0 + i as f32 * step, power))
+                .filter(|(ms, _)| (lo..=hi).contains(ms))
+                .map(|(ms, power)| pos2(x_of_ms(ms), plot.bottom() - height(power)))
+                .collect();
+            p.add(egui::Shape::line(line, Stroke::new(1.5, BLUE)));
+            // A mark on each path that the receiver uses.
             for &(ms, power) in &h.taps {
-                let x = plot.left() + (ms - lo) / (hi - lo) * plot.width();
-                // 30 dB of range.
-                let hgt = ((10.0 * (power / top).log10() + 30.0) / 30.0).clamp(0.03, 1.0) * plot.height();
-                p.line_segment([pos2(x, plot.bottom()), pos2(x, plot.bottom() - hgt)], Stroke::new(4.0, BLUE));
+                p.circle_filled(pos2(x_of_ms(ms), plot.bottom() - height(power)), 2.5, GOOD);
             }
             p.text(plot.left_bottom() + vec2(0.0, 3.0), Align2::LEFT_TOP, format!("{lo:.1} ms"), FontId::monospace(11.0), DIM);
             p.text(plot.right_bottom() + vec2(0.0, 3.0), Align2::RIGHT_TOP, format!("{hi:.1} ms, 30 dB"), FontId::monospace(11.0), DIM);
@@ -595,6 +612,42 @@ impl App {
         });
     }
 
+    pub fn set_limits(&mut self, out: usize, inn: usize) {
+        let top = decarq_link::LEVELS.len() - 1;
+        (self.max_out, self.max_in) = (out.min(top), inn.min(top));
+        self.send(Cmd::Limit(self.max_out, self.max_in));
+    }
+
+    /// Two lists for the highest level that the operator permits, out and in.
+    fn limits(&mut self, ui: &mut Ui) {
+        let top = decarq_link::LEVELS.len() - 1;
+        let name = |i: usize| {
+            let l = &decarq_link::LEVELS[i];
+            let wave = match l.wave {
+                decarq_link::Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
+                decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
+            };
+            let text = format!("Level {}: {wave}, {:.0} bit/s", i + 1, l.net_rate(decarq_core::Profile::P2400));
+            if i == top { format!("No limit ({text})") } else { text }
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for (label, id, value) in [("Max rate out", "max_out", &mut self.max_out), ("Max rate in", "max_in", &mut self.max_in)] {
+                ui.label(RichText::new(label).color(DIM));
+                egui::ComboBox::from_id_salt(id).selected_text(name(*value)).width(250.0).show_ui(ui, |ui| {
+                    for i in (0..=top).rev() {
+                        changed |= ui.selectable_value(value, i, name(i)).changed();
+                    }
+                });
+                ui.add_space(12.0);
+            }
+            ui.label(RichText::new("A limit applies from the next new data.").color(DIM));
+        });
+        if changed {
+            self.send(Cmd::Limit(self.max_out, self.max_in));
+        }
+    }
+
     fn status(&self, ui: &mut Ui) {
         let v = &self.view;
         let lamp = |ui: &mut Ui, name: &str, colour: Color32| {
@@ -678,6 +731,7 @@ impl App {
             let _ = h.cmd.send(Cmd::Speed(self.speed));
             h
         };
+        self.send(Cmd::Limit(self.max_out, self.max_in));
         self.drawn_rows = u64::MAX;
         self.pending.clear();
     }
@@ -774,6 +828,8 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(3.0);
+            self.limits(ui);
             ui.add_space(3.0);
             self.status(ui);
             ui.add_space(3.0);

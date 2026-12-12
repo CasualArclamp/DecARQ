@@ -134,6 +134,10 @@ pub struct Sounding {
     /// Peak of the search over its mean: how sure the detection is.
     pub quality: f32,
     pub taps: Vec<Tap>,
+    /// Power against delay, above the noise floor, one value for each sample.
+    /// The first value is at the delay `profile_start` (samples).
+    pub profile: Vec<f32>,
+    pub profile_start: isize,
 }
 
 impl Sounding {
@@ -335,6 +339,7 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     let v = median(&pdp);
     let top = pdp.iter().cloned().fold(0f32, f32::max) - v;
     let limit = (5.0 * v / (used as f32).sqrt()).max(0.03 * top);
+    let profile: Vec<f32> = pdp.iter().map(|p| p - v).collect();
 
     // ---- 5. Paths. Take the strongest sample, remove the pulse lobe of that path
     // from the profile, and do it again (the CLEAN method of radio astronomy,
@@ -427,6 +432,8 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
         doppler_hz,
         quality,
         taps,
+        profile,
+        profile_start: lo,
     })
 }
 

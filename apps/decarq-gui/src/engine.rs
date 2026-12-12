@@ -39,6 +39,8 @@ pub enum Cmd {
     Send(String),
     /// The far station sends this many bytes.
     FarSend(usize),
+    /// The highest level out and in of the local station (0 is level 1).
+    Limit(usize, usize),
     Channel(String),
     Snr(f32),
     Speed(f32),
@@ -298,6 +300,7 @@ impl Engine {
                         self.log(format!("channel: {}", self.model.name));
                     }
                 }
+                Cmd::Limit(out, inn) => self.st[0].limit(out, inn),
                 Cmd::Snr(db) => self.snr_db = db,
                 Cmd::Speed(x) => self.speed = x.clamp(0.25, 50.0),
             }
