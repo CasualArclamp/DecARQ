@@ -54,7 +54,9 @@ const fn ofdm(qam: Qam, clip_db: f32, frames: usize, bits: usize, snr_db: f32) -
 /// The levels of the 2400 profile (draft): six DSSS levels, then nine OFDM
 /// levels with the clip levels of DESIGN.md section 4.
 pub const LEVELS: [Level; 15] = [
-    dsss(12, false, FrameType::Tiny, 2, 256, -99.0),
+    // The lowest level has no level below it. Its figure is where it works
+    // with less than 5 % repeats (measured on AWGN, `decarq arq --level 1`).
+    dsss(12, false, FrameType::Tiny, 2, 256, -14.0),
     dsss(6, false, FrameType::Short, 1, 1024, -11.5),
     dsss(6, false, FrameType::Short, 2, 512, -8.5),
     dsss(2, false, FrameType::Long, 1, 4096, -8.0),
@@ -714,9 +716,23 @@ impl Receiver {
         for (f, soft) in self.soft.iter_mut().enumerate() {
             let part = &plain[f * l.frame_bits()..(f + 1) * l.frame_bits()];
             ring(rv, l.frame_bits(), total).zip(part).for_each(|(i, &v)| soft[i] += v);
-            if self.done[f].is_none() {
-                self.done[f] = frame.decode(&soft[..prefix.max(frame.code_bits().0)]);
-            }
+        }
+        // Each frame on its own thread: a frame that does not decode uses all
+        // iterations, and a burst has up to 14 frames (measured: a failed burst
+        // of 5 frames stopped the receiver for about 1 s).
+        let len = prefix.max(frame.code_bits().0);
+        let todo: Vec<usize> = (0..self.soft.len()).filter(|&f| self.done[f].is_none()).collect();
+        let (soft, frame_ref) = (&self.soft, &frame);
+        let results: Vec<Option<Vec<u8>>> = if todo.len() < 2 {
+            todo.iter().map(|&f| frame_ref.decode(&soft[f][..len])).collect()
+        } else {
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = todo.iter().map(|&f| sc.spawn(move || frame_ref.decode(&soft[f][..len]))).collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        for (f, r) in todo.into_iter().zip(results) {
+            self.done[f] = r;
         }
         let all = self.done.iter().all(Option::is_some);
         // For a display: the wrong code bits of this burst, in the frames that
