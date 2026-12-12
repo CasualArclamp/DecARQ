@@ -102,6 +102,9 @@ fn clock() -> String {
 }
 
 fn summary(r: &Report) -> String {
+    if let Some(why) = &r.no_proof {
+        return format!("the mailbox did not accept the proof of identity: {why}");
+    }
     let mut text = format!("sent {}, received {}", r.sent.len(), r.received.len());
     if let Some((_, why)) = r.refused.first() {
         text += &format!(", refused {} ({why})", r.refused.len());
@@ -241,7 +244,8 @@ impl App {
                             self.busy_seen = true;
                             if matches!(self.visit, Visit::Calling) {
                                 let mut sync = Sync::new(self.store());
-                                self.send(sync.start());
+                                let first = sync.start(&self.call, &self.settings.mailbox);
+                                self.send(first);
                                 self.visit = Visit::Running(Box::new(sync), Parser::default());
                             }
                         }

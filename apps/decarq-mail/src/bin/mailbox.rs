@@ -71,8 +71,11 @@ fn main() {
                 let now = state == "CONNECTED" || state == "CLOSING";
                 if now && !linked {
                     println!("{}  {p} connects", stamp());
-                    // A new station: no part of an old frame stays.
+                    // A new station: no part of an old frame stays, and no proof.
                     parser = Parser::default();
+                    if let Some(m) = mailbox.as_mut() {
+                        m.proved = false;
+                    }
                 } else if !now && linked {
                     println!("{}  {peer} is gone", stamp());
                 }

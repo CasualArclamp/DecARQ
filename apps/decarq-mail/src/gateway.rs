@@ -480,8 +480,11 @@ mod tests {
         let mut mailbox = Mailbox::new(&root, "XY9ZZZ");
         let m = Message::new("ME", "Friend@Example.com, CD2EFG", "Visit on Saturday", "Can I come at 10:00?\n");
         let send = Frame::new("SEND", &[]).with(deflate(m.text().as_bytes()));
+        assert_eq!(mailbox.handle("AB1CDE", &send).0[0].args, ["no proof of identity"]);
+        mailbox.proved = true;
         assert_eq!(mailbox.handle("AB1CDE", &send).0[0].args, ["no internet gateway at this mailbox"]);
         mailbox.internet = true;
+        mailbox.proved = true;
         assert_eq!(mailbox.handle("AB1CDE", &send).0[0].verb, "OK");
         assert_eq!(accepted(&mailbox.store, "AB1CDE"), ["friend@example.com"]);
         assert_eq!(mailbox.store.list("held/CD2EFG").len(), 1);

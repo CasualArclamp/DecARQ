@@ -7,6 +7,7 @@
 //! - [`Sync`]: the user station. It sends its outbox and gets its mail.
 
 pub mod gateway;
+pub mod identity;
 
 use decarq_chat::{crc32, decode, encode};
 use std::io::{Read, Write};
@@ -260,6 +261,8 @@ pub struct Mailbox {
     pub call: String,
     /// The mailbox has an internet gateway (see [`gateway`]).
     pub internet: bool,
+    /// The station of the link gave its proof of identity (see [`identity`]).
+    pub proved: bool,
 }
 
 /// The folder of the mail that waits for a callsign.
@@ -269,7 +272,7 @@ pub(crate) fn held(call: &str) -> String {
 
 impl Mailbox {
     pub fn new(root: impl Into<PathBuf>, call: &str) -> Mailbox {
-        Mailbox { store: Store::new(root), call: call.to_ascii_uppercase(), internet: false }
+        Mailbox { store: Store::new(root), call: call.to_ascii_uppercase(), internet: false, proved: false }
     }
 
     /// The answer to one frame of `peer`, and a line for the log.
@@ -278,8 +281,20 @@ impl Mailbox {
         if !is_call(peer) {
             return err("no callsign");
         }
+        if !self.proved && ["SEND", "LIST", "GET", "DEL"].contains(&frame.verb.as_str()) {
+            return err("no proof of identity");
+        }
         match frame.verb.as_str() {
             "HELLO" => (vec![Frame::new("HELLO", &[&self.call, "1"])], format!("{peer}: hello")),
+            // Its answer has its own verbs, because the answers come in the sequence of the commands.
+            "AUTH" => match identity::check(&self.store, &self.call, peer, frame, identity::now_ms()) {
+                Ok(proof) => {
+                    self.proved = true;
+                    let first = if proof == identity::Proof::FirstKey { " (first key of this callsign, kept)" } else { "" };
+                    (vec![Frame::new("AUTHOK", &[])], format!("{peer}: proof of identity{first}"))
+                }
+                Err(why) => (vec![Frame::new("AUTHERR", &[&why])], format!("{peer}: proof of identity refused: {why}")),
+            },
             "SEND" => {
                 let Some(mut m) = inflate(&frame.body).and_then(|b| String::from_utf8(b).ok()).and_then(|t| Message::parse(&t)) else {
                     return err("not a message");
@@ -336,6 +351,8 @@ pub struct Report {
     /// Messages that the mailbox refused, and why.
     pub refused: Vec<(String, String)>,
     pub received: Vec<String>,
+    /// Why the mailbox did not accept the proof of identity.
+    pub no_proof: Option<String>,
     pub done: bool,
 }
 
@@ -346,13 +363,14 @@ pub struct Sync {
     store: Store,
     out: Vec<Message>,
     to_get: Vec<String>,
+    bye_sent: bool,
     pub report: Report,
 }
 
 impl Sync {
     pub fn new(store: Store) -> Sync {
         let out = store.list("outbox");
-        Sync { store, out, to_get: Vec::new(), report: Report::default() }
+        Sync { store, out, to_get: Vec::new(), bye_sent: false, report: Report::default() }
     }
 
     /// How many messages are still to send, and still to get.
@@ -362,8 +380,13 @@ impl Sync {
 
     /// The first frames, after the link is up. The commands go in groups, not
     /// one for each turn of the link, because each turn costs air time.
-    pub fn start(&mut self) -> Vec<Frame> {
+    /// `call` is this station, and `mailbox` is the station that it visits.
+    pub fn start(&mut self, call: &str, mailbox: &str) -> Vec<Frame> {
         let mut frames = vec![Frame::new("HELLO", &["1"])];
+        match identity::Identity::of(&self.store) {
+            Ok(id) => frames.push(id.auth(mailbox, call, identity::now_ms())),
+            Err(why) => self.report.no_proof = Some(why),
+        }
         frames.extend(self.out.iter().map(|m| Frame::new("SEND", &[]).with(deflate(m.text().as_bytes()))));
         frames.push(Frame::new("LIST", &[]));
         frames
@@ -376,8 +399,12 @@ impl Sync {
             return Vec::new();
         }
         let mut frames: Vec<Frame> = self.report.received.iter().map(|id| Frame::new("DEL", &[id])).collect();
-        frames.push(Frame::new("BYE", &[]));
+        frames.extend(self.bye());
         frames
+    }
+
+    fn bye(&mut self) -> Vec<Frame> {
+        if std::mem::replace(&mut self.bye_sent, true) { Vec::new() } else { vec![Frame::new("BYE", &[])] }
     }
 
     /// The answer to one frame of the mailbox. The mailbox answers the
@@ -398,7 +425,7 @@ impl Sync {
             "LISTING" => {
                 self.to_get = String::from_utf8_lossy(&frame.body).lines().filter_map(|l| l.split(' ').next().map(str::to_string)).filter(|id| !id.is_empty()).collect();
                 if self.to_get.is_empty() {
-                    return vec![Frame::new("BYE", &[])];
+                    return self.bye();
                 }
                 self.to_get.iter().map(|id| Frame::new("GET", &[id])).collect()
             }
@@ -416,7 +443,13 @@ impl Sync {
                 self.report.done = true;
                 Vec::new()
             }
-            // HELLO, and the answers to DEL.
+            "AUTHERR" => {
+                self.report.no_proof = Some(frame.arg(0).to_string());
+                Vec::new()
+            }
+            // The mailbox refused LIST: the visit has no more steps.
+            "ERR" => self.bye(),
+            // HELLO, AUTHOK, and the answers to DEL.
             _ => Vec::new(),
         }
     }
@@ -474,7 +507,8 @@ mod tests {
         let visit = |mailbox: &mut Mailbox, call: &str, store: &Store| -> Report {
             let mut sync = Sync::new(store.clone());
             let mut parser = (Parser::default(), Parser::default());
-            let mut to_box: Vec<u8> = sync.start().iter().flat_map(Frame::encode).collect();
+            mailbox.proved = false;
+            let mut to_box: Vec<u8> = sync.start(call, "XY9ZZZ").iter().flat_map(Frame::encode).collect();
             for _ in 0..50 {
                 let mut to_user = Vec::new();
                 for f in parser.0.feed(&to_box) {
@@ -512,10 +546,54 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A station with a different key uses the callsign of AB1CDE. It gets
+    /// no mail and it leaves no mail.
+    #[test]
+    fn a_false_station_gets_nothing() {
+        let root = scratch("false");
+        let mut mailbox = Mailbox::new(root.join("box"), "XY9ZZZ");
+        let visit = |mailbox: &mut Mailbox, store: &Store| -> Report {
+            mailbox.proved = false;
+            let mut sync = Sync::new(store.clone());
+            let mut parser = (Parser::default(), Parser::default());
+            let mut to_box: Vec<u8> = sync.start("AB1CDE", "XY9ZZZ").iter().flat_map(Frame::encode).collect();
+            for _ in 0..50 {
+                let mut to_user = Vec::new();
+                for f in parser.0.feed(&to_box) {
+                    to_user.extend(mailbox.handle("AB1CDE", &f).0.iter().flat_map(Frame::encode));
+                }
+                to_box = parser.1.feed(&to_user).iter().flat_map(|f| sync.on_frame(f)).flat_map(|f| f.encode()).collect();
+                if sync.report.done {
+                    break;
+                }
+            }
+            sync.report
+        };
+        let owner = Store::new(root.join("owner"));
+        assert_eq!(visit(&mut mailbox, &owner).no_proof, None);
+        let waits = Message::new("CD2EFG", "AB1CDE", "For the owner", "x");
+        mailbox.store.put("held/AB1CDE", &waits).unwrap();
+
+        let false_station = Store::new(root.join("false"));
+        let forged = Message::new("AB1CDE", "CD2EFG", "Not from the owner", "x");
+        false_station.put("outbox", &forged).unwrap();
+        let report = visit(&mut mailbox, &false_station);
+        assert!(report.done && report.sent.is_empty() && report.received.is_empty());
+        assert_eq!(report.no_proof.as_deref(), Some("a different key is known for this callsign"));
+        assert_eq!(report.refused, [(forged.id.clone(), "no proof of identity".to_string())]);
+        assert!(mailbox.store.list("held/CD2EFG").is_empty() && false_station.get("outbox", &forged.id).is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let report = visit(&mut mailbox, &owner);
+        assert_eq!((report.no_proof, report.received), (None, vec![waits.id]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn the_mailbox_sets_the_sender_from_the_link() {
         let root = scratch("from");
         let mut mailbox = Mailbox::new(&root, "XY9ZZZ");
+        mailbox.proved = true;
         let forged = Message::new("ZZ0FAKE", "CD2EFG", "s", "b");
         let (answer, _) = mailbox.handle("AB1CDE", &Frame::new("SEND", &[]).with(deflate(forged.text().as_bytes())));
         assert_eq!(answer[0].verb, "OK");

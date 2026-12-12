@@ -51,7 +51,7 @@ fn sync(store: Store, host: &str, port: u16, mailbox: &str, timeout: f64) {
                 ("CONNECTED", false) => {
                     linked = true;
                     println!("connected");
-                    let first = sync.start();
+                    let first = sync.start(&call, mailbox);
                     send(first);
                 }
                 ("IDLE", true) => break,
@@ -72,6 +72,9 @@ fn sync(store: Store, host: &str, port: u16, mailbox: &str, timeout: f64) {
     }
     let r = &sync.report;
     println!("sent {}, received {}, refused {}", r.sent.len(), r.received.len(), r.refused.len());
+    if let Some(why) = &r.no_proof {
+        println!("  the mailbox did not accept the proof of identity: {why}");
+    }
     for (id, why) in &r.refused {
         println!("  refused {id}: {why}");
     }

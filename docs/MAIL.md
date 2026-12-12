@@ -61,6 +61,7 @@ Each unit is a header line and a body:
 | From the user station | Answer of the mailbox |
 |---|---|
 | `HELLO 1` | `HELLO call 1` |
+| `AUTH key time signature` | `AUTHOK`, or `AUTHERR reason` |
 | `SEND` with a message | `OK id`, or `ERR reason` |
 | `LIST` | `LISTING count`, with one line for each message: id, size, sender, subject |
 | `GET id` | `MSG id` with the message, or `ERR reason` |
@@ -69,7 +70,7 @@ Each unit is a header line and a body:
 
 A visit has three groups of commands, because each turn of the link costs air time:
 
-1. `HELLO`, one `SEND` for each message of the outbox, and `LIST`.
+1. `HELLO`, `AUTH`, one `SEND` for each message of the outbox, and `LIST`.
 2. One `GET` for each message of the listing.
 3. One `DEL` for each message that is on the disk of the user station, and `BYE`.
 
@@ -77,7 +78,8 @@ The mailbox answers the commands in their sequence.
 
 ### Rules of the mailbox
 
-- The callsign of the link is the identity of the user station.
+- The callsign of the link is the identity of the user station, and `AUTH` is the proof of it.
+- Without an accepted `AUTH`, the mailbox refuses `SEND`, `LIST`, `GET` and `DEL`.
 - The mailbox writes that callsign into the `From` line. A message cannot give a different sender.
 - A station sees and deletes only the mail for its own callsign.
 - A message for an address with `@` gets `ERR no internet gateway at this mailbox`, if the mailbox has no `gateway.txt`.
@@ -87,12 +89,37 @@ The mailbox answers the commands in their sequence.
 Through two VB-Audio cables, with three callsigns and no PTT:
 AB1CDE left a message for CD2EFG at the mailbox XY9ZZZ. CD2EFG then connected and got the message, and the mailbox deleted it.
 
+### Proof of identity
+
+A station can type any callsign into its modem. Thus the mailbox needs a proof.
+
+- Each user station has an Ed25519 key. The first visit makes it, in the file `identity.key` of the mail folder.
+- At each visit the station signs three items: the callsign of the mailbox, its own callsign, and the time in milliseconds.
+- `AUTH` carries the public key, the time and the signature, in base64 with the URL alphabet. That is about 150 bytes for each visit.
+- The mailbox keeps the first public key that it sees for a callsign, in its folder `keys`.
+- After that, only a station with that key can use the callsign at this mailbox.
+- The mailbox refuses a time that is not later than the time of the last visit. Thus a recorded `AUTH` does not work a second time.
+- The mailbox refuses a time that differs from its own clock by more than 15 minutes.
+- The signature tells who the sender is. It hides nothing, and the messages stay in clear.
+
+Rules for the operators:
+
+- Keep a copy of `identity.key`. A station with no key cannot use its callsign at a mailbox that knows the old key.
+- To accept a new key for a callsign, the mailbox operator deletes `keys\CALL.txt`.
+- The first station that uses a callsign at a mailbox gets that callsign there. The mailbox operator must look at the log line "first key of this callsign".
+
+Measured through two VB-Audio cables, with three visits of the callsign AB1CDE:
+
+1. The owner visited. The mailbox kept its key, and the owner sent and got mail.
+2. A station with a different key visited. The mailbox refused its `AUTH`, its `SEND` and its `LIST`.
+3. The owner visited again, and the mailbox accepted it.
+
 ### Open items of part 1
 
-- **No proof of identity.** A station can use the callsign of a different station. The plan is a signed answer to a challenge of the mailbox, with a key for each callsign. Amateur rules permit that, because the message stays in clear.
 - A visit that stops in the middle starts again from the first message.
 - No mail from mailbox to mailbox.
 - No attachments.
+- The proof is for the mail only. The connect burst of the modem and the chat have no proof.
 
 ## Part 2: real email addresses
 
