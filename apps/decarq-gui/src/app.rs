@@ -14,10 +14,10 @@ const PANEL: Color32 = Color32::from_rgb(0x1f, 0x22, 0x28);
 const EDGE: Color32 = Color32::from_rgb(0x33, 0x37, 0x3f);
 const DIM: Color32 = Color32::from_rgb(0x8b, 0x91, 0x9c);
 const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdb, 0xe0);
-const GOOD: Color32 = Color32::from_rgb(0x5d, 0xca, 0xa5);
-const WARN: Color32 = Color32::from_rgb(0xef, 0x9f, 0x27);
-const BAD: Color32 = Color32::from_rgb(0xe2, 0x4b, 0x4a);
-const BLUE: Color32 = Color32::from_rgb(0x37, 0x8a, 0xdd);
+const GOOD: Color32 = Color32::from_rgb(0x6f, 0xa8, 0x92);
+const WARN: Color32 = Color32::from_rgb(0xc9, 0xa2, 0x61);
+const BAD: Color32 = Color32::from_rgb(0xc0, 0x6c, 0x66);
+const BLUE: Color32 = Color32::from_rgb(0x6b, 0x8f, 0xb5);
 /// The empty part of a bar.
 const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
 
@@ -58,7 +58,7 @@ fn code_name(l: &Level) -> String {
 fn heat(v: u8) -> Color32 {
     let t = f32::from(v) / 255.0;
     let mix = |a: [f32; 3], b: [f32; 3], u: f32| Color32::from_rgb((a[0] + (b[0] - a[0]) * u) as u8, (a[1] + (b[1] - a[1]) * u) as u8, (a[2] + (b[2] - a[2]) * u) as u8);
-    let stops = [[6.0, 10.0, 22.0], [10.0, 52.0, 110.0], [29.0, 158.0, 117.0], [239.0, 220.0, 90.0]];
+    let stops = [[8.0, 10.0, 16.0], [28.0, 50.0, 82.0], [70.0, 132.0, 124.0], [218.0, 204.0, 152.0]];
     let x = (t * 3.0).min(2.999);
     mix(stops[x as usize], stops[x as usize + 1], x.fract())
 }
@@ -172,8 +172,8 @@ impl App {
     fn info(&self, ui: &mut Ui, rect: Rect) {
         let v = &self.view;
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 6.0, PANEL);
-        p.rect_stroke(rect, 6.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
+        p.rect_filled(rect, 2.0, PANEL);
+        p.rect_stroke(rect, 2.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
         let mono = FontId::monospace(12.0);
         let head = FontId::proportional(12.0);
         let gap = 14.0;
@@ -193,22 +193,22 @@ impl App {
             Rect::from_min_size(pos2(x_of(c), y + 16.0), vec2(col_w, 6.0))
         };
         let bar = |track: Rect, from: f32, to: f32, colour: Color32| {
-            p.rect_filled(track, 3.0, TRACK);
+            p.rect_filled(track, 1.0, TRACK);
             let (a, b) = (from.clamp(0.0, 1.0), to.clamp(0.0, 1.0));
             if b > a {
                 let part = Rect::from_min_max(pos2(track.left() + a * track.width(), track.top()), pos2(track.left() + b * track.width(), track.bottom()));
-                p.rect_filled(part, 3.0, colour);
+                p.rect_filled(part, 1.0, colour);
             }
         };
         let none = |track: Rect| {
-            p.rect_filled(track, 3.0, TRACK);
+            p.rect_filled(track, 1.0, TRACK);
         };
         // Squares, for counts.
         let cells = |track: Rect, colours: &[Color32]| {
             let n = colours.len().max(1) as f32;
             let w = ((track.width() - (n - 1.0) * 2.0) / n).min(12.0);
             for (i, &colour) in colours.iter().enumerate() {
-                p.rect_filled(Rect::from_min_size(pos2(track.left() + i as f32 * (w + 2.0), track.top() - 1.0), vec2(w, 8.0)), 1.5, colour);
+                p.rect_filled(Rect::from_min_size(pos2(track.left() + i as f32 * (w + 2.0), track.top() - 1.0), vec2(w, 8.0)), 0.0, colour);
             }
         };
 
@@ -266,8 +266,8 @@ impl App {
             _ => ("-", [TRACK, TRACK]),
         };
         let t = line(0, 6, "Turn", turn.to_string(), TEXT);
-        p.rect_filled(Rect::from_min_max(t.min, pos2(t.center().x - 1.0, t.bottom())), 3.0, colours[0]);
-        p.rect_filled(Rect::from_min_max(pos2(t.center().x + 1.0, t.top()), t.max), 3.0, colours[1]);
+        p.rect_filled(Rect::from_min_max(t.min, pos2(t.center().x - 1.0, t.bottom())), 1.0, colours[0]);
+        p.rect_filled(Rect::from_min_max(pos2(t.center().x + 1.0, t.top()), t.max), 1.0, colours[1]);
 
         // ---- FEC
         title(1, "FEC, last data burst in");
@@ -356,8 +356,8 @@ impl App {
 
     fn constellation(&self, ui: &mut Ui, rect: Rect) {
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 6.0, PANEL);
-        p.rect_stroke(rect, 6.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
+        p.rect_filled(rect, 2.0, PANEL);
+        p.rect_stroke(rect, 2.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
         let r = self.view.report.as_ref();
         let title = r.map_or("Symbols".to_string(), |r| format!("{} symbols, level {}", r.points.len(), level_name(r.level)));
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
@@ -389,7 +389,7 @@ impl App {
         };
         for &(a, b, colour) in zones {
             let pts: Vec<Pos2> = (0..=24).map(|i| at(a + (b - a) * i as f32 / 24.0, radius)).collect();
-            p.add(egui::Shape::line(pts, Stroke::new(5.0, colour)));
+            p.add(egui::Shape::line(pts, Stroke::new(3.0, colour)));
         }
         for i in 0..=10 {
             p.line_segment([at(i as f32 / 10.0, radius - 6.0), at(i as f32 / 10.0, radius - 11.0)], Stroke::new(1.0, DIM));
@@ -428,11 +428,11 @@ impl App {
             let on = lit(n);
             let (fill, edge, text) = match (on, own) {
                 (false, _) => (PANEL, EDGE, DIM),
-                (true, true) if *n != "IDLE" => (Color32::from_rgb(0x63, 0x38, 0x06), WARN, Color32::from_rgb(0xfa, 0xc7, 0x75)),
-                (true, _) => (Color32::from_rgb(0x08, 0x50, 0x41), GOOD, Color32::from_rgb(0x9f, 0xe1, 0xcb)),
+                (true, true) if *n != "IDLE" => (Color32::from_rgb(0x46, 0x39, 0x24), WARN, Color32::from_rgb(0xd9, 0xc0, 0x92)),
+                (true, _) => (Color32::from_rgb(0x25, 0x3f, 0x39), GOOD, Color32::from_rgb(0xae, 0xcf, 0xc3)),
             };
-            p.rect_filled(cell, 4.0, fill);
-            p.rect_stroke(cell, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+            p.rect_filled(cell, 1.0, fill);
+            p.rect_stroke(cell, 1.0, Stroke::new(1.0, edge), StrokeKind::Inside);
             p.text(cell.center(), Align2::CENTER_CENTER, *n, FontId::proportional(11.0), text);
         }
     }
@@ -488,8 +488,8 @@ impl App {
             let x = rect.left() + hz as f32 / 3000.0 * rect.width();
             let text = p.layout_no_wrap(format!("{hz}"), FontId::monospace(11.0), TEXT);
             let at = pos2(x - text.size().x / 2.0, rect.top() + 2.0);
-            p.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 2.0, Color32::from_black_alpha(190));
-            p.galley(at, text, TEXT);
+            p.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 0.0, Color32::from_black_alpha(190));
+            p.galley(at, text, DIM);
         }
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
     }

@@ -43,7 +43,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "DecARQ",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
+            // Dark, with almost square corners on all controls.
+            let mut visuals = eframe::egui::Visuals::dark();
+            let corner = eframe::egui::CornerRadius::same(1);
+            let w = &mut visuals.widgets;
+            for part in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                part.corner_radius = corner;
+            }
+            visuals.window_corner_radius = corner;
+            visuals.menu_corner_radius = corner;
+            cc.egui_ctx.set_visuals(visuals);
             Ok(Box::new(app::App::new(handle, speed, auto, shared)))
         }),
     )?;
