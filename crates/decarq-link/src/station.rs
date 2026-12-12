@@ -55,9 +55,13 @@ const CTRL_SF: usize = 12;
 const CTRL_BITS: usize = 256;
 /// The MFSK body of a control frame: the tones of level 16.
 const CTRL_MFSK: Mfsk = Mfsk { tones: 32, guard: 64 };
-/// Connect bursts in the coherent form. The next ones have the MFSK body
-/// (Rory: no answer after three tries, then MFSK).
-const COHERENT_TRIES: u32 = 3;
+/// The form of each connect try. Odd tries have the coherent form, which
+/// connects down to the lowest SNR on a steady path. Even tries have the tone
+/// pattern and the MFSK body, which a flutter path can read. Thus a flutter
+/// path connects at try 2, not at try 4 (Rory: "MFSK connect first").
+fn mfsk_try(tries: u32) -> bool {
+    tries.is_multiple_of(2)
+}
 
 /// Characters of a callsign. A callsign has 9 or fewer: 38^9 < 2^48, so it
 /// fits in the 6 bytes of a tiny frame.
@@ -483,7 +487,7 @@ impl Station {
                     }
                     self.tries += 1;
                     self.connect_tries += 1;
-                    self.flutter_ctrl = self.tries > COHERENT_TRIES;
+                    self.flutter_ctrl = mfsk_try(self.tries);
                     let burst = self.control(Kind::Connect, 0);
                     let wait = answer + Control::seconds(self.profile).max(burst.len() as f64 / FS);
                     (if self.flutter_ctrl { "CONNECT MFSK" } else { "CONNECT" }.to_string(), burst, Wait::After(wait))

@@ -1155,8 +1155,37 @@ Stream mode at 8 dB: flutter 180 s, high-latitude disturbed 196 s, no overlap
 Open:
 
 - The gain is small. The body of the burst, not the preamble, sets the rate of the MFSK levels.
-- Connect tries 1 to 3 are still coherent. They cost 27 s when they fail.
 - The window shows no path profile for a burst with the tone pattern.
 - The limit of 9 tones for the header word is a first value.
 - A long noise-only input was tested for 10 s only.
+
+### The order of the connect tries
+
+Odd connect tries have the coherent form. Even tries have the tone pattern
+and the MFSK body (Rory: "MFSK connect first"). Before, tries 1 to 3 were
+coherent and tries 4 to 8 were MFSK. A flutter path now connects at try 2.
+The coherent form keeps tries 1, 3, 5 and 7 for the lowest SNR on a steady
+path.
+
+Measured, the same seeds before and after (8 calls on the flutter channels,
+12 calls on the others; connected calls, mean connect time):
+
+| Channel, SNR | Tries 1 to 3 coherent | Odd tries coherent |
+|---|---|---|
+| Auroral flutter (25 Hz), 12 dB | 8, 16.7 s | 8, 11.5 s |
+| Auroral flutter (25 Hz), 0 dB | 8, 19.7 s | 8, 11.5 s |
+| High-latitude disturbed, 12 dB | 8, 15.4 s | 8, 11.5 s |
+| High-latitude disturbed, 0 dB | 8, 15.4 s | 8, 11.5 s |
+| AWGN, -16 dB | 2 of 12 | 6 of 12 |
+| AWGN, -14 dB | 12, 9.5 s | 12, 10.2 s |
+| Mid-latitude quiet, -14 dB | 2 of 12 | 4 of 12 |
+| Mid-latitude quiet, -12 dB | 7 of 12 | 8 of 12 |
+| Mid-latitude moderate, -14 dB | 0 of 12 | 3 of 12 |
+| Mid-latitude moderate, -12 dB | 7 of 12 | 8 of 12 |
+| Mid-latitude disturbed, -14 dB | 0 of 12 | 2 of 12 |
+| Mid-latitude disturbed, -12 dB | 5 of 12 | 10 of 12 |
+
+The MFSK form also connects some fading paths at -12 to -16 dB, where the
+coherent form fails. No wrong byte and no collision in these runs. A call
+that connects at try 1 is the same as before.
 
