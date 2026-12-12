@@ -469,6 +469,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "decarq-chat"
+version = "0.0.1"
+
+[[package]]
 name = "decarq-cli"
 version = "0.0.1"
 dependencies = [

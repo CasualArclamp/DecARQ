@@ -10,6 +10,7 @@
 //!   --auto          connect at the start and send test messages
 //!   --monitor       start with the monitor (speakers) on
 //!   --volume V      monitor volume, 0 to 1
+//!   --tcp PORT      command port for applications (data port is PORT + 1); default 8515
 //!   --real          sound card mode, with the saved settings and these:
 //!   --call C --to C --in NAME --out NAME --ptt none|rigctld|rts|dtr
 //!   --ptt-target T --drive D --tx-delay MS
@@ -18,6 +19,7 @@
 mod app;
 mod audio;
 mod engine;
+mod host;
 mod ptt;
 mod real;
 mod settings;
@@ -36,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = value("--volume").and_then(|v| v.parse::<f32>().ok()) {
         shared.set_volume(v.clamp(0.0, 1.0));
     }
+    host::start(value("--tcp").and_then(|v| v.parse().ok()).unwrap_or(host::DEFAULT_PORT));
     // The saved settings, then the flags. The flags are not saved.
     let mut settings = settings::Settings::load();
     let flagged = args.iter().any(|a| a == "--real");

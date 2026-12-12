@@ -978,3 +978,8 @@ Measured link throughput on AWGN with the filter is the same as before: 3411, 54
 Measured on a film of the window at 60 frames a second (simulated link, clock 1x, display at 240 Hz):
 the waterfall moves 1 pixel in 175 of 179 frames, and 60.04 rows a second go to the screen.
 
+## Applications
+
+The modem has a TCP interface for applications, and `decarq-chat` is the first one: a console chat program with file transfer.
+See [HOST-API.md](HOST-API.md). The KISS port is not done.
+

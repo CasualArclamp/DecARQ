@@ -76,6 +76,12 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     log(0.0, format!("in: {}", input.name));
     log(0.0, format!("out: {out_name}"));
     log(0.0, format!("PTT: {method:?}, TX delay {} ms", cfg.tx_delay_ms));
+    let host = crate::host::get();
+    match host.map(|h| &h.port) {
+        Some(Ok(port)) => log(0.0, format!("TCP: commands on {port}, data on {}", port + 1)),
+        Some(Err(why)) => log(0.0, why.clone()),
+        None => {}
+    }
 
     let t0 = Instant::now();
     let mut ear = Listener::new();
@@ -113,6 +119,29 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
             }
+        }
+
+        // ---- Applications on the TCP ports.
+        if let Some(host) = host {
+            for c in host.commands() {
+                match c {
+                    crate::host::HostCmd::Connect(to) => {
+                        if st.connect(&to, now) {
+                            log(now, format!("{} calls {to}", cfg.call));
+                            view.lock().unwrap().far = to;
+                        }
+                    }
+                    crate::host::HostCmd::Disconnect => st.disconnect(now),
+                }
+            }
+            if st.connected() {
+                let bytes = host.take();
+                if !bytes.is_empty() {
+                    st.send(&bytes, now);
+                    view.lock().unwrap().terminal.push((true, format!("({} bytes from the TCP client)", bytes.len())));
+                }
+            }
+            host.status(&cfg.call, st.state, &st.peer, st.waiting());
         }
 
         // ---- Receive.
@@ -173,7 +202,11 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         let got = st.received();
         total += got.len();
         local_rx += got.len();
-        inbox.extend(got);
+        if !got.is_empty() && host.is_some_and(|h| h.deliver(&got)) {
+            view.lock().unwrap().terminal.push((false, format!("({} bytes to the TCP client)", got.len())));
+        } else {
+            inbox.extend(got);
+        }
         while let Some(end) = inbox.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = inbox.drain(..=end).collect();
             view.lock().unwrap().terminal.push((false, String::from_utf8_lossy(&line[..line.len() - 1]).to_string()));

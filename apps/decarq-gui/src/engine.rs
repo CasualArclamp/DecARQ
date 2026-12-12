@@ -307,10 +307,35 @@ impl Engine {
     /// The application at each end: the terminal here, an automatic operator
     /// at the far station.
     fn applications(&mut self) {
+        let host = crate::host::get();
+        if let Some(host) = host {
+            for c in host.commands() {
+                match c {
+                    crate::host::HostCmd::Connect(_) => {
+                        if self.st[0].connect(FAR, self.now) {
+                            self.log(format!("{LOCAL} calls {FAR}"));
+                        }
+                    }
+                    crate::host::HostCmd::Disconnect => self.st[0].disconnect(self.now),
+                }
+            }
+            if self.st[0].connected() {
+                let bytes = host.take();
+                if !bytes.is_empty() {
+                    self.st[0].send(&bytes, self.now);
+                    self.view.lock().unwrap().terminal.push((true, format!("({} bytes from the TCP client)", bytes.len())));
+                }
+            }
+            host.status(LOCAL, self.st[0].state, &self.st[0].peer, self.st[0].waiting());
+        }
         let got = self.st[0].received();
         self.total += got.len();
         self.local_rx += got.len();
-        self.inbox.extend(got);
+        if !got.is_empty() && host.is_some_and(|h| h.deliver(&got)) {
+            self.view.lock().unwrap().terminal.push((false, format!("({} bytes to the TCP client)", got.len())));
+        } else {
+            self.inbox.extend(got);
+        }
         while let Some(end) = self.inbox.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.inbox.drain(..=end).collect();
             let text = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
