@@ -891,8 +891,6 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 
 - The ITU-R F.1487 preset figures in QSB are from memory. Check them against
   the Recommendation before a figure goes into a public claim.
-- The VARA comparison needs VARA audio through virtual cables and QSB, or
-  WAV files. The method is not yet set.
 - The compression method for a stream is not yet selected.
 - The repo is private at this time. Rory decides when it becomes public.
 - The channel model has no sound-card clock offset. The DSSS receiver has no
