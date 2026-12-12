@@ -14,10 +14,11 @@ const PANEL: Color32 = Color32::from_rgb(0x1f, 0x22, 0x28);
 const EDGE: Color32 = Color32::from_rgb(0x33, 0x37, 0x3f);
 const DIM: Color32 = Color32::from_rgb(0x8b, 0x91, 0x9c);
 const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdb, 0xe0);
-const GOOD: Color32 = Color32::from_rgb(0x6f, 0xa8, 0x92);
-const WARN: Color32 = Color32::from_rgb(0xc9, 0xa2, 0x61);
-const BAD: Color32 = Color32::from_rgb(0xc0, 0x6c, 0x66);
-const BLUE: Color32 = Color32::from_rgb(0x6b, 0x8f, 0xb5);
+// The status colours of DecSAT.
+const GOOD: Color32 = Color32::from_rgb(110, 220, 110);
+const WARN: Color32 = Color32::from_rgb(240, 200, 80);
+const BAD: Color32 = Color32::from_rgb(230, 110, 110);
+const BLUE: Color32 = Color32::from_rgb(140, 185, 255);
 /// The empty part of a bar.
 const TRACK: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x36);
 
@@ -54,13 +55,18 @@ fn code_name(l: &Level) -> String {
     format!("{family} {}, rate {:.2}", l.frame.k(), l.frame.k() as f32 / l.bits as f32)
 }
 
-/// Blue to green to yellow, for the waterfall.
+/// The colour map of the waterfall: dark violet through orange to pale yellow.
+/// The stops are those of DecSAT (`apps/decsat-gui/src/waterfall.rs`, same
+/// author, GPL-3.0-or-later), so the apps look the same.
 fn heat(v: u8) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 6] =
+        [(0.0, [0, 0, 4]), (0.2, [40, 11, 84]), (0.4, [101, 21, 110]), (0.6, [159, 42, 99]), (0.8, [237, 105, 37]), (1.0, [252, 255, 164])];
     let t = f32::from(v) / 255.0;
-    let mix = |a: [f32; 3], b: [f32; 3], u: f32| Color32::from_rgb((a[0] + (b[0] - a[0]) * u) as u8, (a[1] + (b[1] - a[1]) * u) as u8, (a[2] + (b[2] - a[2]) * u) as u8);
-    let stops = [[8.0, 10.0, 16.0], [28.0, 50.0, 82.0], [70.0, 132.0, 124.0], [218.0, 204.0, 152.0]];
-    let x = (t * 3.0).min(2.999);
-    mix(stops[x as usize], stops[x as usize + 1], x.fract())
+    let k = STOPS.windows(2).position(|w| t <= w[1].0).unwrap_or(STOPS.len() - 2);
+    let ((t0, c0), (t1, c1)) = (STOPS[k], STOPS[k + 1]);
+    let f = (t - t0) / (t1 - t0);
+    let mix = |a: u8, b: u8| (f32::from(a) + f * (f32::from(b) - f32::from(a))).round() as u8;
+    Color32::from_rgb(mix(c0[0], c1[0]), mix(c0[1], c1[1]), mix(c0[2], c1[2]))
 }
 
 impl App {
@@ -428,8 +434,8 @@ impl App {
             let on = lit(n);
             let (fill, edge, text) = match (on, own) {
                 (false, _) => (PANEL, EDGE, DIM),
-                (true, true) if *n != "IDLE" => (Color32::from_rgb(0x46, 0x39, 0x24), WARN, Color32::from_rgb(0xd9, 0xc0, 0x92)),
-                (true, _) => (Color32::from_rgb(0x25, 0x3f, 0x39), GOOD, Color32::from_rgb(0xae, 0xcf, 0xc3)),
+                (true, true) if *n != "IDLE" => (Color32::from_rgb(0x5a, 0x45, 0x08), WARN, WARN),
+                (true, _) => (Color32::from_rgb(0x14, 0x4a, 0x14), GOOD, GOOD),
             };
             p.rect_filled(cell, 1.0, fill);
             p.rect_stroke(cell, 1.0, Stroke::new(1.0, edge), StrokeKind::Inside);
@@ -482,14 +488,14 @@ impl App {
         let half = Profile::P2400.width_hz() as f32 / 2.0;
         for hz in [1500.0 - half, 1500.0 + half] {
             let x = rect.left() + hz / 3000.0 * rect.width();
-            p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, BAD));
+            p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, Color32::WHITE));
         }
         for hz in [500, 1000, 1500, 2000, 2500] {
             let x = rect.left() + hz as f32 / 3000.0 * rect.width();
             let text = p.layout_no_wrap(format!("{hz}"), FontId::monospace(11.0), TEXT);
             let at = pos2(x - text.size().x / 2.0, rect.top() + 2.0);
             p.rect_filled(Rect::from_min_size(at, text.size()).expand(2.0), 0.0, Color32::from_black_alpha(190));
-            p.galley(at, text, DIM);
+            p.galley(at, text, TEXT);
         }
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
     }
