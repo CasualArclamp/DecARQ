@@ -419,8 +419,10 @@ impl App {
             }
             None => none(t),
         }
-        // Rate against the rate of the top level.
-        let full = LEVELS.last().map_or(1.0, |l| l.net_rate(Profile::P2400) as f32);
+        // Rate against the rate of the fastest level (15). Before, this was
+        // the last level, which is level 24 (1677 bit/s) since the flutter
+        // levels came: the bar was full at 1677 bit/s.
+        let full = LEVELS[decarq_link::NO_LIMIT].net_rate(Profile::P2400) as f32;
         let t = line(0, 3, "Rate", format!("{:.0} bit/s", v.rate), TEXT);
         bar(t, 0.0, v.rate / full, GOOD);
         // Queue on a log scale: 10 B to 100 kB.
@@ -795,10 +797,18 @@ impl App {
         // All levels, the fastest first. A level stands for its rate: the
         // coherent levels and the flutter levels (MFSK, OFDM-S) each go up to
         // their highest level at or below it.
-        let rate = |i: usize| LEVELS[i].net_rate(decarq_core::Profile::P2400);
+        // The net rates and the order, worked out one time: a net rate finds
+        // the burst length, and the sort of each frame took the window from
+        // about 220 to 26 frames a second (measured, v0.1.5).
+        static RATES: std::sync::OnceLock<(Vec<f64>, Vec<usize>)> = std::sync::OnceLock::new();
+        let (rates, order) = RATES.get_or_init(|| {
+            let rates: Vec<f64> = LEVELS.iter().map(|l| l.net_rate(decarq_core::Profile::P2400)).collect();
+            let mut order: Vec<usize> = (0..LEVELS.len()).collect();
+            order.sort_by(|&a, &b| rates[b].total_cmp(&rates[a]).then(a.cmp(&b)));
+            (rates, order)
+        });
+        let rate = |i: usize| rates[i];
         let top = decarq_link::NO_LIMIT;
-        let mut order: Vec<usize> = (0..LEVELS.len()).collect();
-        order.sort_by(|&a, &b| rate(b).total_cmp(&rate(a)).then(a.cmp(&b)));
         let name = |i: usize| {
             let text = format!("Level {}: {}, {:.0} bit/s", i + 1, wave_name(i), rate(i));
             if i == top { format!("No limit ({text})") } else { text }
@@ -808,7 +818,7 @@ impl App {
             for (label, id, value) in [("Max rate out", "max_out", &mut self.max_out), ("Max rate in", "max_in", &mut self.max_in)] {
                 ui.label(RichText::new(label).color(DIM));
                 egui::ComboBox::from_id_salt(id).selected_text(name(*value)).width(250.0).show_ui(ui, |ui| {
-                    for &i in &order {
+                    for &i in order {
                         changed |= ui.selectable_value(value, i, name(i)).changed();
                     }
                 });
