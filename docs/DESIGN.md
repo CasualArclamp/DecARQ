@@ -8,7 +8,7 @@ Change it when a decision changes.
 
 Each number in this document has one of these labels:
 
-- **decided**: Rory selected it in the question round of 2026-12-11.
+- **decided**: Arclamp selected it in the question round of 2026-12-11.
 - **derived**: the arithmetic is shown.
 - **target**: a goal that the simulator must confirm.
 - **draft**: a first value that a measurement can change.
@@ -17,7 +17,7 @@ Each number in this document has one of these labels:
 
 ## 1. Decisions
 
-Rory answered 50 questions on 2026-12-11. These are the results.
+Arclamp answered 50 questions on 2026-12-11. These are the results.
 
 ### Scope
 
@@ -88,8 +88,8 @@ Rory answered 50 questions on 2026-12-11. These are the results.
 | TX/RX switch time | Measured at connect. The default is 150 ms. |
 | Software | Rust: a core, a headless CLI, and an egui GUI |
 | CPU | PC first. Keep a Raspberry Pi 4 possible. |
-| VARA comparison | Dropped (Rory, 2026-12-12). The measure is our own curves on the channel models |
-| On-air tests | The simulator, then one-way tests through public KiwiSDRs. Rory keys the transmitter. |
+| VARA comparison | Dropped (Arclamp, 2026-12-12). The measure is our own curves on the channel models |
+| On-air tests | The simulator, then one-way tests through public KiwiSDRs. Arclamp keys the transmitter. |
 
 ## 2. Signal profiles
 
@@ -417,7 +417,7 @@ Results:
 
 ### The LDPC code (own search)
 
-Rory selected our own search on 2026-12-11, not the 5G NR tables.
+Arclamp selected our own search on 2026-12-11, not the 5G NR tables.
 
 The code is one mother code for the rates 4/5 to 1/5, with 16 information
 block columns. It has a dense core of 4 rows and 60 less dense rows after it.
@@ -459,7 +459,7 @@ a polar code for lengths that are not a power of two.
 
 ### Frame types
 
-Rory asked for a set of tiny, short, long and extra long frame types
+Arclamp asked for a set of tiny, short, long and extra long frame types
 (2026-12-11). File `frame.rs`.
 
 | Type | Coded information | Payload | CRC | Code |
@@ -482,7 +482,7 @@ Rory asked for a set of tiny, short, long and extra long frame types
 
 ## 6. ARQ
 
-Rory selected "ARQ first" on 2026-12-11, before the fast waveforms. The link
+Arclamp selected "ARQ first" on 2026-12-11, before the fast waveforms. The link
 thus runs on the DSSS levels at this time. Crate `decarq-link`.
 
 ### How it works (draft, implemented)
@@ -892,13 +892,13 @@ Tests never key a transmitter. They use a fake rig and a null sink.
 - The ITU-R F.1487 preset figures in QSB are from memory. Check them against
   the Recommendation before a figure goes into a public claim.
 - The compression method for a stream is not yet selected.
-- The repo is private at this time. Rory decides when it becomes public.
+- The repo is private at this time. Arclamp decides when it becomes public.
 - The channel model has no sound-card clock offset. The DSSS receiver has no
   chip-time loop. A 100 ppm offset moves the chips by 0.3 chip in 1.5 s.
 
 ## The window (`decarq-gui` and `decarq-gui-test`)
 
-Rory: "remove the test options in the real exe and have a testing gui just
+Arclamp: "remove the test options in the real exe and have a testing gui just
 for us". The window code is one library with two exes:
 
 | Exe | For | Link | Test options |
@@ -1093,7 +1093,7 @@ Open:
 
 ### Connect and failed tries on flutter channels
 
-Rory's rule: no answer that the station can read after three tries, then MFSK.
+Arclamp's rule: no answer that the station can read after three tries, then MFSK.
 
 - **Control bursts:** connect tries 1 to 3 have the coherent body. The next tries have an MFSK body: the long preamble, a pilot header with the kind and the level, then the two callsign frames as 32-tone MFSK.
 - A station always listens for the two forms. A link that started with the MFSK form, or that is at an MFSK level, sends its accept and disconnect bursts in that form.
@@ -1179,7 +1179,7 @@ Open:
 ### The order of the connect tries
 
 Odd connect tries have the coherent form. Even tries have the tone pattern
-and the MFSK body (Rory: "MFSK connect first"). Before, tries 1 to 3 were
+and the MFSK body (Arclamp: "MFSK connect first"). Before, tries 1 to 3 were
 coherent and tries 4 to 8 were MFSK. A flutter path now connects at try 2.
 The coherent form keeps tries 1, 3, 5 and 7 for the lowest SNR on a steady
 path.
@@ -1208,7 +1208,7 @@ that connects at try 1 is the same as before.
 
 ### Fast MFSK levels for a strong flutter path
 
-Rory: "fast MFSK modes for high SNR flutter". The tone interval stays at
+Arclamp: "fast MFSK modes for high SNR flutter". The tone interval stays at
 150 Hz, so the Doppler spread does the same harm. A fast level sends one tone
 in each of 2 or 4 groups at the same time. Tone k is in group k mod groups, so
 each group has tones over all of the band. Each tone has 1/groups of the power.
@@ -1260,14 +1260,14 @@ Open:
 
 ### Received mode under the constellation
 
-Rory picked mockup 2 of five: the mode of the last data burst in, as a large
+Arclamp picked mockup 2 of five: the mode of the last data burst in, as a large
 name with the code rate, then tags. Row 1: level, interval (tone or carrier
 interval, or the chip rate and spread factor for DSSS) and guard. Row 2:
 frames in a burst and the rate on air. The window is 74 pixels taller.
 
 ### Short-symbol OFDM on a flutter path (measurement only)
 
-Rory asked: "is there something better than MFSK for flutter". `decarq ffofdm`
+Arclamp asked: "is there something better than MFSK for flutter". `decarq ffofdm`
 measures two OFDM receivers with short symbols, QPSK and one long LDPC frame,
 with the burst timing given. Levels 23 and 24 use the QPSK+pil receiver (next
 section).
@@ -1303,9 +1303,9 @@ Result:
 
 ### Short-symbol OFDM levels (23 and 24)
 
-Rory: "Yes, add levels". `decarq_phy::sofdm`: the 64-point QPSK+pil modem of
+Arclamp: "Yes, add levels". `decarq_phy::sofdm`: the 64-point QPSK+pil modem of
 the measurement above, with a timing search. The window and `decarq levels` call
-the mode "OFDM-S QPSK" (Rory: "call it OFDM-S QPSK"); the code calls it
+the mode "OFDM-S QPSK" (Arclamp: "call it OFDM-S QPSK"); the code calls it
 `Sofdm`.
 
 | Level | Code | Frames | Rate on air, bit/s | Selected from |
@@ -1342,7 +1342,7 @@ Open:
 
 ### Live mode and constellation
 
-Rory: "show the mode the modem is reciving after it heres the preamble and
+Arclamp: "show the mode the modem is reciving after it heres the preamble and
 also show the const diagram real time", and "build up all the symbols in the
 frame". `Receiver::peek` reads the header of a data burst that is still coming
 in and demodulates the part that is in. It changes no state. The simulated link
@@ -1358,7 +1358,7 @@ sound-card station calls it each 0.25 s while its listener holds a burst.
 
 ### Monitor clicks at the high levels
 
-Rory: "sometimes there is clicking sound on high modes", "its a rythmic clokc
+Arclamp: "sometimes there is clicking sound on high modes", "its a rythmic clokc
 every 500ms". The cause was the live look. It ran on the audio thread, each
 0.25 s of a far burst. A look at the part that is in takes longer as the burst
 goes on. The table gives the time of each stop of the audio thread (measured,
@@ -1389,7 +1389,7 @@ at the step of the tone itself.
 
 ## CAT control (FT-710 and IC-7300)
 
-Rory: "can you add cat control for ft-710 and ic-7300". His answers: PTT plus
+Arclamp: "can you add cat control for ft-710 and ic-7300". His answers: PTT plus
 frequency and mode, on the USB cable with the default settings of each radio.
 He picked layout 1 of five mockups: the radio in the top bar.
 
@@ -1432,7 +1432,7 @@ that the radio sends by itself (destination not `E0`).
 
 ### Despread symbols in the DSSS diagram
 
-Rory: "can you change the symbol diagram on DSS to despead symbols". The data
+Arclamp: "can you change the symbol diagram on DSS to despead symbols". The data
 bursts of the DSSS levels already showed despread symbols after the path
 combiner. The ACK, turn and control bursts did not: the diagram showed up to
 3000 equalised chips of the preamble. Now it shows:
@@ -1451,7 +1451,7 @@ works below 0 dB per symbol.
 
 ### All levels in the rate lists
 
-Rory: "can you add the other modes to the mode selection drop downs". The
+Arclamp: "can you add the other modes to the mode selection drop downs". The
 "Max rate out" and "Max rate in" lists held levels 1 to 15 only. They now hold
 all 24 levels, the fastest first. A level in the list stands for its net rate:
 
@@ -1466,7 +1466,7 @@ the level out stayed at 19 and the level in went to 23.
 
 ### DSSS data: blocks of 64 chips
 
-Rory picked this view: "add the 64-chip block view for DSSS data". After a
+Arclamp picked this view: "add the 64-chip block view for DSSS data". After a
 DSSS data burst, the diagram shows blocks, not single symbols:
 
 1. The receiver encodes each frame that decoded again, as it does for the bit error count. This gives the sent sign of each soft bit.
@@ -1501,7 +1501,7 @@ as its full scale; it now uses the fastest level (15, 10594 bit/s).
 
 ### Rate lists: level order and the flutter family
 
-Rory: with both limits at level 24 the link stayed on OFDM ("doesn't choose
+Arclamp: with both limits at level 24 the link stayed on OFDM ("doesn't choose
 OFDM S"). The lists, in rate order, were "all messed up", and he asked to
 "sort them in level order". The changes:
 

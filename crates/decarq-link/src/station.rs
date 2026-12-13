@@ -65,7 +65,7 @@ const CTRL_MFSK: Mfsk = Mfsk::new(32, 64);
 /// The form of each connect try. Odd tries have the coherent form, which
 /// connects down to the lowest SNR on a steady path. Even tries have the tone
 /// pattern and the MFSK body, which a flutter path can read. Thus a flutter
-/// path connects at try 2, not at try 4 (Rory: "MFSK connect first").
+/// path connects at try 2, not at try 4 (Arclamp: "MFSK connect first").
 fn mfsk_try(tries: u32) -> bool {
     tries.is_multiple_of(2)
 }
@@ -653,7 +653,7 @@ impl Station {
             self.control_points.clear();
             if let Some(event) = self.read(rx, short, &pre, &mf, &s) {
                 // Despread symbols: one for each period of the preamble, then
-                // those of the burst (Rory: "change the symbol diagram on DSS
+                // those of the burst (Arclamp: "change the symbol diagram on DSS
                 // to despead symbols"). Before, the preamble gave 3000 chips.
                 let mut points = decarq_phy::probe::period_points(&pre, &mf, &s);
                 points.append(&mut self.control_points);

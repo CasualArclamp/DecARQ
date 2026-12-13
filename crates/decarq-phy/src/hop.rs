@@ -1,5 +1,5 @@
 //! The preamble of the flutter bursts: a fixed pattern of tones, which the
-//! receiver finds by tone power only (Rory: "an MFSK preamble, some sort of
+//! receiver finds by tone power only (Arclamp: "an MFSK preamble, some sort of
 //! MFSK DSSS").
 //!
 //! The DSSS preamble marks its end with sign changes between code periods of

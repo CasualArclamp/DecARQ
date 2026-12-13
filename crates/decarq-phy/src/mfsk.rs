@@ -7,7 +7,7 @@
 //! The envelope is constant: the crest factor is 0 dB.
 //!
 //! The fast levels for a strong flutter path send one tone in each of some
-//! groups at the same time (Rory: "fast MFSK modes for high SNR flutter").
+//! groups at the same time (Arclamp: "fast MFSK modes for high SNR flutter").
 //! The tones of a group are not next to each other: tone k is in group
 //! k mod groups, so each group has tones over all of the band. The tone
 //! interval stays the same, so the Doppler spread does the same harm.

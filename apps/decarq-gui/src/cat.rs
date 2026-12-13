@@ -1,4 +1,4 @@
-//! CAT control of two radios over their USB serial port (Rory: "can you add
+//! CAT control of two radios over their USB serial port (Arclamp: "can you add
 //! cat control for ft-710 and ic-7300"): PTT, the dial frequency, and the
 //! data mode.
 //!

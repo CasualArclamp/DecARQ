@@ -95,7 +95,7 @@ pub const LEVELS: [Level; 24] = [
     mfsk(16, 48, 1, FrameType::Short, 1, 1024, -8.0),
     mfsk(16, 48, 1, FrameType::Long, 1, 2048, -5.0),
     // The fast MFSK levels for a strong flutter path: one tone in each of 2
-    // or 4 groups at the same time (Rory: "fast MFSK modes for high SNR
+    // or 4 groups at the same time (Arclamp: "fast MFSK modes for high SNR
     // flutter"). Draft figures, about 2 dB under the SNR for 10 % frame
     // errors on the flutter channel (measured with `decarq mfsk`). More
     // frames in a burst keep the burst near 4 to 6 s, as at level 18.
@@ -103,7 +103,7 @@ pub const LEVELS: [Level; 24] = [
     mfsk(16, 48, 4, FrameType::Long, 2, 2048, 2.0),
     mfsk(16, 48, 4, FrameType::Long, 2, 1536, 4.0),
     mfsk(16, 48, 4, FrameType::Long, 3, 1280, 8.0),
-    // Short-symbol OFDM for a flutter path with a short delay span (Rory:
+    // Short-symbol OFDM for a flutter path with a short delay span (Arclamp:
     // "Yes, add levels"). SNR for 10 % frame errors on the flutter channel:
     // 5.9 dB at rate 1/2, 9.7 dB at rate 2/3 (measured, `decarq ffofdm`).
     // The figures are about 1.5 dB under these, as for the MFSK levels.
@@ -153,7 +153,7 @@ pub fn limit_level(max: usize) -> usize {
 /// The operator's limit is a level; it stands for its net rate.
 ///
 /// - A coherent limit (levels 1 to 15): each family goes up to its highest level at or below that rate.
-/// - A flutter limit (MFSK or OFDM-S, levels 16 to 24) also selects the flutter family: a coherent level becomes the flutter level that works at the same SNR or lower. Rory: with the limit at level 24 the link stayed on OFDM ("doesn't choose OFDM S").
+/// - A flutter limit (MFSK or OFDM-S, levels 16 to 24) also selects the flutter family: a coherent level becomes the flutter level that works at the same SNR or lower. Arclamp: with the limit at level 24 the link stayed on OFDM ("doesn't choose OFDM S").
 fn cap(level: usize, max: usize, profile: Profile) -> usize {
     let max = max.min(LEVELS.len() - 1);
     let top = LEVELS[max].net_rate(profile);
@@ -758,7 +758,7 @@ impl Sender {
                 self.lost_acks += 1;
                 self.misses += 1;
                 self.rv += 1;
-                // Three cycles with no answer (Rory: then go to MFSK). A
+                // Three cycles with no answer (Arclamp: then go to MFSK). A
                 // coherent level in the SNR range of MFSK goes to the lowest
                 // MFSK level. A level below that range goes one level down.
                 // The lowest MFSK level goes to the lowest level of all.
@@ -876,7 +876,7 @@ pub struct DataReport {
     pub block_chips: usize,
 }
 
-/// Chips in a block of the DSSS data view (Rory picked this view: "add the
+/// Chips in a block of the DSSS data view (Arclamp picked this view: "add the
 /// 64-chip block view for DSSS data").
 pub const DSSS_BLOCK_CHIPS: usize = 64;
 

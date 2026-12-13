@@ -1,4 +1,4 @@
-//! The three candidates for the fast levels (DESIGN.md section 4): Rory's
+//! The three candidates for the fast levels (DESIGN.md section 4): Arclamp's
 //! decision was "build and measure all".
 //!
 //! - [`Kind::Ofdm`]: coded OFDM with scattered pilots and clip-and-filter.
@@ -211,7 +211,7 @@ impl Qam {
 
 /// Equalised points that the OFDM receiver keeps for a display: all cells of
 /// the longest burst (level 15: 14 frames of 5120 bits, 8960 cells), so the
-/// display shows each symbol (Rory: "build up all the symbols in the frame").
+/// display shows each symbol (Arclamp: "build up all the symbols in the frame").
 const POINTS: usize = 9000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

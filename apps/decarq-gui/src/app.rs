@@ -263,7 +263,7 @@ impl App {
                 self.setup_open = true;
             }
             if let Some(r) = self.view.radio.clone() {
-                // Layout 1 (Rory's choice): radio name, frequency box, Set
+                // Layout 1 (Arclamp's choice): radio name, frequency box, Set
                 // and the mode in the top bar.
                 ui.separator();
                 ui.label(RichText::new(r.name).color(TEXT));
@@ -321,7 +321,7 @@ impl App {
             if on && self.speakers.is_none() {
                 self.speakers = Some(crate::monitor::open(self.monitor.clone(), None));
             }
-            // The top of the slider is a quarter of full scale (Rory: the
+            // The top of the slider is a quarter of full scale (Arclamp: the
             // monitor was too loud).
             let mut volume = self.monitor.volume() / crate::monitor::MONITOR_TOP;
             if ui.add_enabled(on, egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false).text("volume")).changed() {
@@ -570,7 +570,7 @@ impl App {
             _ => "Symbols".to_string(),
         };
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
-        // The received mode takes the lower part (Rory picked mockup 2: a
+        // The received mode takes the lower part (Arclamp picked mockup 2: a
         // large modcod and tags).
         let mode_h = 74.0;
         let side = (rect.width() - 24.0).min(rect.height() - 40.0 - mode_h);
@@ -804,7 +804,7 @@ impl App {
         static RATES: std::sync::OnceLock<(Vec<f64>, Vec<usize>)> = std::sync::OnceLock::new();
         let (rates, order) = RATES.get_or_init(|| {
             let rates: Vec<f64> = LEVELS.iter().map(|l| l.net_rate(decarq_core::Profile::P2400)).collect();
-            // Level order (Rory: the list sorted by rate was "all messed up";
+            // Level order (Arclamp: the list sorted by rate was "all messed up";
             // "sort them in level order"): 1 to 15, then the flutter levels.
             let order: Vec<usize> = (0..LEVELS.len()).collect();
             (rates, order)

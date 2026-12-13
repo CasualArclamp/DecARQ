@@ -1,5 +1,5 @@
 //! Short-symbol OFDM for a channel that changes fast but has a short delay
-//! span: the flutter levels above MFSK (Rory: "Yes, add levels", after the
+//! span: the flutter levels above MFSK (Arclamp: "Yes, add levels", after the
 //! measurement of DESIGN.md "Short-symbol OFDM on a flutter path").
 //!
 //! 64-point symbols at 12 kHz (5.3 ms, 187.5 Hz carrier interval) with a

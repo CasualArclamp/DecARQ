@@ -1,5 +1,5 @@
 //! `decarq ffofdm`: OFDM with short symbols for a channel that changes fast
-//! (Rory: "is there something better than MFSK for flutter"). A measurement
+//! (Arclamp: "is there something better than MFSK for flutter"). A measurement
 //! only; no level of the link uses it.
 //!
 //! Two receivers:
