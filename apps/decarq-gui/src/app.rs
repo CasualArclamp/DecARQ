@@ -193,8 +193,8 @@ impl App {
             snr,
             speed,
             auto,
-            max_out: decarq_link::FIRST_MFSK - 1,
-            max_in: decarq_link::FIRST_MFSK - 1,
+            max_out: decarq_link::NO_LIMIT,
+            max_in: decarq_link::NO_LIMIT,
             auto_step: 0,
             draft: settings.clone(),
             settings,
@@ -786,8 +786,7 @@ impl App {
     }
 
     pub fn set_limits(&mut self, out: usize, inn: usize) {
-        let top = LEVELS.len() - 1;
-        (self.max_out, self.max_in) = (out.min(top), inn.min(top));
+        (self.max_out, self.max_in) = (decarq_link::limit_level(out), decarq_link::limit_level(inn));
         self.send(Cmd::Limit(self.max_out, self.max_in));
     }
 
@@ -797,7 +796,7 @@ impl App {
         // coherent levels and the flutter levels (MFSK, OFDM-S) each go up to
         // their highest level at or below it.
         let rate = |i: usize| LEVELS[i].net_rate(decarq_core::Profile::P2400);
-        let top = (0..LEVELS.len()).max_by(|&a, &b| rate(a).total_cmp(&rate(b))).unwrap_or(0);
+        let top = decarq_link::NO_LIMIT;
         let mut order: Vec<usize> = (0..LEVELS.len()).collect();
         order.sort_by(|&a, &b| rate(b).total_cmp(&rate(a)).then(a.cmp(&b)));
         let name = |i: usize| {

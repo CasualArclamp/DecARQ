@@ -328,7 +328,7 @@ impl Station {
             state: State::Idle,
             tx: Sender::new(profile, 0),
             rx: Receiver::new(profile),
-            limits: (crate::FIRST_MFSK - 1, crate::FIRST_MFSK - 1),
+            limits: (crate::NO_LIMIT, crate::NO_LIMIT),
             deadline: None,
             reply: None,
             awaiting_ack: false,
@@ -368,8 +368,7 @@ impl Station {
     /// and the highest level that it asks the other station for (0 is level
     /// 1). A limit applies from the next new data, also on a link that is up.
     pub fn limit(&mut self, out: usize, inn: usize) {
-        let top = crate::LEVELS.len() - 1;
-        self.limits = (out.min(top), inn.min(top));
+        self.limits = (crate::limit_level(out), crate::limit_level(inn));
         self.tx.max_level = self.limits.0;
         self.rx.max_level = self.limits.1;
     }

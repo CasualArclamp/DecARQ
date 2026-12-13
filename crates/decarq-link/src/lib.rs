@@ -144,6 +144,15 @@ const MFSK_FROM_LEVEL: usize = 3;
 /// The level under the operator's limit `max` (a coherent level). An MFSK
 /// level stays if its rate is not above the rate of the limit; the lowest
 /// MFSK level always stays.
+/// The limit that is no limit: the fastest level (15, OFDM 256QAM). A limit
+/// past the last level means this one.
+pub const NO_LIMIT: usize = FIRST_MFSK - 1;
+
+/// A limit from the operator, as a level index.
+pub fn limit_level(max: usize) -> usize {
+    if max < LEVELS.len() { max } else { NO_LIMIT }
+}
+
 /// The operator's limit is a level of either family; it stands for its net
 /// rate. Each family then goes up to its highest level at or below that rate.
 fn cap(level: usize, max: usize, profile: Profile) -> usize {
@@ -531,7 +540,7 @@ impl Sender {
         Sender {
             profile,
             level,
-            max_level: FIRST_MFSK - 1,
+            max_level: NO_LIMIT,
             guard: Guard::Medium,
             fixed_guard: None,
             span_ms: f32::NAN,
@@ -905,7 +914,7 @@ impl Receiver {
         Receiver {
             profile,
             expect: 0,
-            max_level: FIRST_MFSK - 1,
+            max_level: NO_LIMIT,
             flutter: false,
             doppler_hz: f32::NAN,
             misses: 0,
@@ -1419,6 +1428,12 @@ mod tests {
         for max in 0..FIRST_MFSK {
             assert_eq!(cap(FIRST_MFSK - 1, max, p), max);
         }
+        // No limit is the fastest level, and a limit past the last level is
+        // no limit (the window gives usize::MAX when none is set).
+        assert!((0..LEVELS.len()).all(|l| rate(l) <= rate(NO_LIMIT)));
+        assert_eq!(limit_level(usize::MAX), NO_LIMIT);
+        assert_eq!(limit_level(LEVELS.len()), NO_LIMIT);
+        assert_eq!(limit_level(18), 18);
         // No limit (level 15) leaves each level as it is.
         assert!((0..LEVELS.len()).all(|l| cap(l, FIRST_MFSK - 1, p) == l));
         // A flutter level as the limit: each family stays at or below its rate.
