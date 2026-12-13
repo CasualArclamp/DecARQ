@@ -1498,3 +1498,17 @@ v0.1.5 ran at 26 frames a second (v0.1.4: about 220, measured with
 and a net rate finds the burst length. The rates are now worked out one time:
 235 frames a second. The rate bar also used the last level (24, 1677 bit/s)
 as its full scale; it now uses the fastest level (15, 10594 bit/s).
+
+### Rate lists: level order and the flutter family
+
+Rory: with both limits at level 24 the link stayed on OFDM ("doesn't choose
+OFDM S"). The lists, in rate order, were "all messed up", and he asked to
+"sort them in level order". The changes:
+
+- The lists are in level order: "OFDM and DSSS" with levels 1 to 15, then "OFDM-S and MFSK only (flutter)" with levels 16 to 24.
+- A limit at level 16 to 24 now selects the flutter family. The receiver asks for flutter levels only. The sender changes a coherent level that the other station asks for into the fastest flutter level that works at the same SNR or lower.
+- A limit at level 1 to 15 works as before: a rate limit for each family.
+- In each family the level is the fastest one that is not above the asked level in SNR, and not above the limit in rate. The flutter levels do not go up in SNR with the level number (OFDM-S comes after MFSK).
+
+Check: the test window on AWGN at 16 dB, with both limits at level 24, ran
+at level 24 (OFDM-S QPSK) in both directions, with 4 of 4 frames right.

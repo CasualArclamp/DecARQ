@@ -804,8 +804,9 @@ impl App {
         static RATES: std::sync::OnceLock<(Vec<f64>, Vec<usize>)> = std::sync::OnceLock::new();
         let (rates, order) = RATES.get_or_init(|| {
             let rates: Vec<f64> = LEVELS.iter().map(|l| l.net_rate(decarq_core::Profile::P2400)).collect();
-            let mut order: Vec<usize> = (0..LEVELS.len()).collect();
-            order.sort_by(|&a, &b| rates[b].total_cmp(&rates[a]).then(a.cmp(&b)));
+            // Level order (Rory: the list sorted by rate was "all messed up";
+            // "sort them in level order"): 1 to 15, then the flutter levels.
+            let order: Vec<usize> = (0..LEVELS.len()).collect();
             (rates, order)
         });
         let rate = |i: usize| rates[i];
@@ -819,7 +820,12 @@ impl App {
             for (label, id, value) in [("Max rate out", "max_out", &mut self.max_out), ("Max rate in", "max_in", &mut self.max_in)] {
                 ui.label(RichText::new(label).color(DIM));
                 egui::ComboBox::from_id_salt(id).selected_text(name(*value)).width(250.0).show_ui(ui, |ui| {
+                    ui.label(RichText::new("OFDM and DSSS").color(DIM));
                     for &i in order {
+                        if i == decarq_link::FIRST_MFSK {
+                            ui.separator();
+                            ui.label(RichText::new("OFDM-S and MFSK only (flutter)").color(DIM));
+                        }
                         changed |= ui.selectable_value(value, i, name(i)).changed();
                     }
                 });

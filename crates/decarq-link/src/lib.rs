@@ -141,9 +141,6 @@ const FLUTTER_HOLD: u8 = 4;
 /// there it goes one level down.
 const MFSK_FROM_LEVEL: usize = 3;
 
-/// The level under the operator's limit `max` (a coherent level). An MFSK
-/// level stays if its rate is not above the rate of the limit; the lowest
-/// MFSK level always stays.
 /// The limit that is no limit: the fastest level (15, OFDM 256QAM). A limit
 /// past the last level means this one.
 pub const NO_LIMIT: usize = FIRST_MFSK - 1;
@@ -153,12 +150,32 @@ pub fn limit_level(max: usize) -> usize {
     if max < LEVELS.len() { max } else { NO_LIMIT }
 }
 
-/// The operator's limit is a level of either family; it stands for its net
-/// rate. Each family then goes up to its highest level at or below that rate.
+/// The operator's limit is a level; it stands for its net rate.
+///
+/// - A coherent limit (levels 1 to 15): each family goes up to its highest level at or below that rate.
+/// - A flutter limit (MFSK or OFDM-S, levels 16 to 24) also selects the flutter family: a coherent level becomes the flutter level that works at the same SNR or lower. Rory: with the limit at level 24 the link stayed on OFDM ("doesn't choose OFDM S").
 fn cap(level: usize, max: usize, profile: Profile) -> usize {
-    let top = LEVELS[max.min(LEVELS.len() - 1)].net_rate(profile);
+    let max = max.min(LEVELS.len() - 1);
+    let top = LEVELS[max].net_rate(profile);
+    let mut level = level.min(LEVELS.len() - 1);
+    if max >= FIRST_MFSK && level < FIRST_MFSK {
+        let snr = LEVELS[level].snr_db;
+        level = (FIRST_MFSK..LEVELS.len()).rev().find(|&l| LEVELS[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
+    }
+    // The fastest level of the family that is not above `level` in index or
+    // in SNR, and not above the limit in rate. The flutter levels do not go
+    // up in SNR with the index (OFDM-S is after MFSK).
     let family = if level < FIRST_MFSK { 0 } else { FIRST_MFSK };
-    (family..=level.min(LEVELS.len() - 1)).rev().find(|&l| LEVELS[l].net_rate(profile) <= top).unwrap_or(family)
+    let snr = LEVELS[level].snr_db;
+    (family..=level)
+        .filter(|&l| LEVELS[l].net_rate(profile) <= top && LEVELS[l].snr_db <= snr)
+        .max_by(|&a, &b| LEVELS[a].net_rate(profile).total_cmp(&LEVELS[b].net_rate(profile)))
+        .unwrap_or(family)
+}
+
+/// The operator's limit selects the flutter family.
+fn flutter_limit(max: usize) -> bool {
+    (FIRST_MFSK..LEVELS.len()).contains(&max)
 }
 
 /// The preamble class of a level: true = short.
@@ -980,7 +997,7 @@ impl Receiver {
     /// The level for the next new data: the highest one that the SNR permits.
     fn want_level(&self) -> u8 {
         let snr = self.snr_db - self.margin_db;
-        if self.flutter {
+        if self.flutter || flutter_limit(self.max_level) {
             let by_snr = (FIRST_MFSK..LEVELS.len()).rev().find(|&l| LEVELS[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
             return cap(by_snr, self.max_level, self.profile) as u8;
         }
@@ -1523,14 +1540,22 @@ mod tests {
         assert_eq!(limit_level(18), 18);
         // No limit (level 15) leaves each level as it is.
         assert!((0..LEVELS.len()).all(|l| cap(l, FIRST_MFSK - 1, p) == l));
-        // A flutter level as the limit: each family stays at or below its rate.
+        // A flutter level as the limit: the flutter family only, at or below
+        // its rate, and a coherent level goes to the flutter level that works
+        // at its SNR or lower.
         for max in FIRST_MFSK..LEVELS.len() {
-            for level in 0..LEVELS.len() {
+            for (level, l) in LEVELS.iter().enumerate() {
                 let got = cap(level, max, p);
-                assert!(rate(got) <= rate(max) || got == 0 || got == FIRST_MFSK, "level {level} max {max} got {got}");
-                assert_eq!(got < FIRST_MFSK, level < FIRST_MFSK);
+                assert!(got >= FIRST_MFSK, "level {level} max {max} got {got}");
+                assert!(rate(got) <= rate(max) || got == FIRST_MFSK, "level {level} max {max} got {got}");
+                if level < FIRST_MFSK && got > FIRST_MFSK {
+                    assert!(LEVELS[got].snr_db <= l.snr_db, "level {level} max {max} got {got}");
+                }
             }
         }
+        // Level 24 as the limit, and a receiver that asks for OFDM 256QAM: the
+        // sender takes the fastest flutter level.
+        assert_eq!(cap(NO_LIMIT, LEVELS.len() - 1, p), LEVELS.len() - 1);
     }
 
     /// The display of an ACK: despread symbols of the preamble periods and
