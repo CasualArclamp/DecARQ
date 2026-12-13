@@ -1479,16 +1479,16 @@ mod tests {
     #[test]
     fn the_dsss_blocks_sit_near_plus_one() {
         let model = decarq_chan::model("awgn").unwrap();
-        for level in 0..FIRST_OFDM {
+        for (level, l) in LEVELS.iter().enumerate().take(FIRST_OFDM) {
             let mut tx = Sender::new(Profile::P2400, level);
             tx.push(&vec![0x5Au8; 4000]);
             let burst = tx.burst();
             // 1 dB above the level's SNR figure.
-            let rx = pass(&burst, &model, LEVELS[level].snr_db + 1.0, 20.0, 3 + level as u64);
+            let rx = pass(&burst, &model, l.snr_db + 1.0, 20.0, 3 + level as u64);
             let mut r = Receiver::new(Profile::P2400);
             r.on_burst(&rx);
             let rep = r.last.clone().unwrap();
-            let Wave::Dsss { sf, .. } = LEVELS[level].wave else { unreachable!() };
+            let Wave::Dsss { sf, .. } = l.wave else { unreachable!() };
             assert!(rep.frames_ok > 0, "level {}", level + 1);
             assert_eq!(rep.block_chips, (DSSS_BLOCK_CHIPS / sf) * sf);
             let n = rep.points.len() as f32;
@@ -1497,7 +1497,7 @@ mod tests {
             // Theory: SNR of a block = chip SNR x chips, with the chip SNR the
             // SNR in 2400 Hz times 2400 / chip rate. The spread (rms distance
             // from the mean) is 1 / sqrt of that.
-            let snr = 10f32.powf((LEVELS[level].snr_db + 1.0) / 10.0) * 2400.0 / Profile::P2400.chip_rate() as f32;
+            let snr = 10f32.powf((l.snr_db + 1.0) / 10.0) * 2400.0 / Profile::P2400.chip_rate() as f32;
             let theory = (1.0 / (snr * rep.block_chips as f32)).sqrt();
             println!("level {} SF{sf}: {} blocks of {} chips, mean {:.2}{:+.2}i, spread {spread:.2} (theory {theory:.2})", level + 1, rep.points.len(), rep.block_chips, mean.re, mean.im);
             assert!((mean - C32::new(1.0, 0.0)).norm() < 0.25 && spread < 1.4 * theory, "level {}: mean {mean} spread {spread} theory {theory}", level + 1);
