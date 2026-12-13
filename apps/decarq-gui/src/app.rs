@@ -89,14 +89,21 @@ fn parse_hz(text: &str) -> Option<u64> {
 }
 
 fn level_name(i: usize) -> String {
+    if LEVELS.get(i).is_none() {
+        return "-".to_string();
+    }
+    format!("{}, {}", i + 1, wave_name(i))
+}
+
+/// The waveform of level `i`, as "MFSK 16x2".
+fn wave_name(i: usize) -> String {
     let Some(l) = LEVELS.get(i) else { return "-".to_string() };
-    let wave = match l.wave {
+    match l.wave {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
         Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
         Wave::Sofdm => "OFDM-S QPSK".to_string(),
-    };
-    format!("{}, {wave}", i + 1)
+    }
 }
 
 /// The code rate as a fraction where it is a common one.
@@ -779,23 +786,22 @@ impl App {
     }
 
     pub fn set_limits(&mut self, out: usize, inn: usize) {
-        let top = decarq_link::FIRST_MFSK - 1;
+        let top = LEVELS.len() - 1;
         (self.max_out, self.max_in) = (out.min(top), inn.min(top));
         self.send(Cmd::Limit(self.max_out, self.max_in));
     }
 
     /// Two lists for the highest level that the operator permits, out and in.
     fn limits(&mut self, ui: &mut Ui) {
-        let top = decarq_link::FIRST_MFSK - 1;
+        // All levels, the fastest first. A level stands for its rate: the
+        // coherent levels and the flutter levels (MFSK, OFDM-S) each go up to
+        // their highest level at or below it.
+        let rate = |i: usize| LEVELS[i].net_rate(decarq_core::Profile::P2400);
+        let top = (0..LEVELS.len()).max_by(|&a, &b| rate(a).total_cmp(&rate(b))).unwrap_or(0);
+        let mut order: Vec<usize> = (0..LEVELS.len()).collect();
+        order.sort_by(|&a, &b| rate(b).total_cmp(&rate(a)).then(a.cmp(&b)));
         let name = |i: usize| {
-            let l = &decarq_link::LEVELS[i];
-            let wave = match l.wave {
-                decarq_link::Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
-                decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
-                decarq_link::Wave::Mfsk { tones, .. } => format!("MFSK {tones}"),
-                decarq_link::Wave::Sofdm => "OFDM-S QPSK".to_string(),
-            };
-            let text = format!("Level {}: {wave}, {:.0} bit/s", i + 1, l.net_rate(decarq_core::Profile::P2400));
+            let text = format!("Level {}: {}, {:.0} bit/s", i + 1, wave_name(i), rate(i));
             if i == top { format!("No limit ({text})") } else { text }
         };
         let mut changed = false;
@@ -803,7 +809,7 @@ impl App {
             for (label, id, value) in [("Max rate out", "max_out", &mut self.max_out), ("Max rate in", "max_in", &mut self.max_in)] {
                 ui.label(RichText::new(label).color(DIM));
                 egui::ComboBox::from_id_salt(id).selected_text(name(*value)).width(250.0).show_ui(ui, |ui| {
-                    for i in (0..=top).rev() {
+                    for &i in &order {
                         changed |= ui.selectable_value(value, i, name(i)).changed();
                     }
                 });

@@ -1448,3 +1448,18 @@ distance of these symbols from +1 or -1 (measured): 0.001 at 40 dB, 0.30 at
 The low DSSS levels show a cloud of data symbols at a low SNR. This is
 correct: SF 2 at -6 dB gives about -2 dB per symbol, and the rate 1/4 code
 works below 0 dB per symbol.
+
+### All levels in the rate lists
+
+Rory: "can you add the other modes to the mode selection drop downs". The
+"Max rate out" and "Max rate in" lists held levels 1 to 15 only. They now hold
+all 24 levels, the fastest first. A level in the list stands for its net rate:
+
+- The coherent levels (DSSS, OFDM) go up to their highest level at or below that rate. Their rates go up with the level, so a coherent limit works as before.
+- The flutter levels (MFSK, OFDM-S) do the same. This was already the rule for them.
+
+Example: with the limit at level 19 (MFSK 16x2, 272 bit/s), the coherent
+levels stop at the fastest one at or below 272 bit/s. `--max-out` and
+`--max-in` take 1 to 24. The test `a_limit_is_a_rate_for_each_family` checks
+the rule. In the test window on flutter at 12 dB, with the limits at 19 and 23,
+the level out stayed at 19 and the level in went to 23.

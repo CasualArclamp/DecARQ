@@ -144,12 +144,12 @@ const MFSK_FROM_LEVEL: usize = 3;
 /// The level under the operator's limit `max` (a coherent level). An MFSK
 /// level stays if its rate is not above the rate of the limit; the lowest
 /// MFSK level always stays.
+/// The operator's limit is a level of either family; it stands for its net
+/// rate. Each family then goes up to its highest level at or below that rate.
 fn cap(level: usize, max: usize, profile: Profile) -> usize {
-    if level < FIRST_MFSK {
-        return level.min(max);
-    }
-    let top = LEVELS[max.min(FIRST_MFSK - 1)].net_rate(profile);
-    (FIRST_MFSK..=level.min(LEVELS.len() - 1)).rev().find(|&l| LEVELS[l].net_rate(profile) <= top).unwrap_or(FIRST_MFSK)
+    let top = LEVELS[max.min(LEVELS.len() - 1)].net_rate(profile);
+    let family = if level < FIRST_MFSK { 0 } else { FIRST_MFSK };
+    (family..=level.min(LEVELS.len() - 1)).rev().find(|&l| LEVELS[l].net_rate(profile) <= top).unwrap_or(family)
 }
 
 /// The preamble class of a level: true = short.
@@ -943,7 +943,7 @@ impl Receiver {
         // burst with a hard clip does not reach far up. From an MFSK level, start
         // not above the first OFDM level.
         let last = if self.last_level >= FIRST_MFSK { FIRST_OFDM - 1 } else { self.last_level };
-        (if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }).min(self.max_level) as u8
+        cap(if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }, self.max_level, self.profile) as u8
     }
 
     /// The burst that it waits for has the short preamble.
@@ -1405,6 +1405,29 @@ mod tests {
             let rx = pass(&ack.burst(Profile::P2400, false), &model, -12.0, 20.0, 40 + n as u64);
             let mut found = None;
             assert_eq!(Ack::receive(Profile::P2400, &rx, false, false, &mut found).map(|x| x.0), Some(*ack));
+        }
+    }
+
+    /// A limit at any level is a rate limit for the two families.
+    #[test]
+    fn a_limit_is_a_rate_for_each_family() {
+        let p = Profile::P2400;
+        let rate = |l: usize| LEVELS[l].net_rate(p);
+        // The coherent ladder goes up in rate, so a coherent limit is the
+        // same as before: the level itself.
+        assert!((1..FIRST_MFSK).all(|l| rate(l) > rate(l - 1)));
+        for max in 0..FIRST_MFSK {
+            assert_eq!(cap(FIRST_MFSK - 1, max, p), max);
+        }
+        // No limit (level 15) leaves each level as it is.
+        assert!((0..LEVELS.len()).all(|l| cap(l, FIRST_MFSK - 1, p) == l));
+        // A flutter level as the limit: each family stays at or below its rate.
+        for max in FIRST_MFSK..LEVELS.len() {
+            for level in 0..LEVELS.len() {
+                let got = cap(level, max, p);
+                assert!(rate(got) <= rate(max) || got == 0 || got == FIRST_MFSK, "level {level} max {max} got {got}");
+                assert_eq!(got < FIRST_MFSK, level < FIRST_MFSK);
+            }
         }
     }
 

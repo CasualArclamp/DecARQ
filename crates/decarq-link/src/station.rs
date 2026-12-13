@@ -368,7 +368,8 @@ impl Station {
     /// and the highest level that it asks the other station for (0 is level
     /// 1). A limit applies from the next new data, also on a link that is up.
     pub fn limit(&mut self, out: usize, inn: usize) {
-        self.limits = (out.min(crate::FIRST_MFSK - 1), inn.min(crate::FIRST_MFSK - 1));
+        let top = crate::LEVELS.len() - 1;
+        self.limits = (out.min(top), inn.min(top));
         self.tx.max_level = self.limits.0;
         self.rx.max_level = self.limits.1;
     }
