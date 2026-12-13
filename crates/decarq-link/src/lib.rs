@@ -854,6 +854,43 @@ pub struct DataReport {
     pub pilot_snr_db: Option<f32>,
     /// The guard option of an OFDM or MFSK burst.
     pub guard: Option<Guard>,
+    /// DSSS: chips in each point, when the points are blocks with the data
+    /// removed (see [`dsss_blocks`]); 0 for one point per symbol.
+    pub block_chips: usize,
+}
+
+/// Chips in a block of the DSSS data view (Rory picked this view: "add the
+/// 64-chip block view for DSSS data").
+pub const DSSS_BLOCK_CHIPS: usize = 64;
+
+/// The DSSS data view: each despread symbol times the conjugate of the symbol
+/// that was sent (from the frames that decoded), then the mean of `per`
+/// symbols. All points then sit near +1, with the despread gain of the whole
+/// block. `sign` gives the sent sign of each soft bit; `None` for a frame that
+/// did not decode, whose symbols stay out.
+fn dsss_blocks(points: &[C32], sign: &[Option<f32>], qpsk: bool, per: usize) -> Vec<C32> {
+    let mut out = Vec::new();
+    let (mut acc, mut n) = (C32::ZERO, 0usize);
+    for (m, z) in points.iter().enumerate() {
+        let sent = if qpsk {
+            match (sign.get(2 * m).copied().flatten(), sign.get(2 * m + 1).copied().flatten()) {
+                (Some(a), Some(b)) => C32::new(a, b) * std::f32::consts::FRAC_1_SQRT_2,
+                _ => continue,
+            }
+        } else {
+            match sign.get(m).copied().flatten() {
+                Some(a) => C32::new(a, 0.0),
+                None => continue,
+            }
+        };
+        acc += z * sent.conj() / sent.norm_sqr();
+        n += 1;
+        if n == per {
+            out.push(acc / n as f32);
+            (acc, n) = (C32::ZERO, 0);
+        }
+    }
+    out
 }
 
 /// What `Receiver::try_data` found.
@@ -1277,6 +1314,26 @@ impl Receiver {
             report.bits += part.len();
             report.bit_errors += ring(rv, l.frame_bits(), total).zip(part).filter(|&(i, &v)| (sent[i] == 0) != (v > 0.0)).count();
         }
+        // DSSS: the block view, when a frame decoded.
+        if let Wave::Dsss { sf, qpsk } = l.wave
+            && report.frames_ok > 0
+            && report.points.len() * if qpsk { 2 } else { 1 } == llr.len()
+        {
+            let fb = l.frame_bits();
+            let at: Vec<usize> = ring(rv, fb, total).collect();
+            let sent: Vec<Option<Vec<u8>>> = self.done.iter().map(|p| p.as_ref().map(|p| frame.encode(p))).collect();
+            let sign: Vec<Option<f32>> = order
+                .iter()
+                .zip(whiten(llr.len()))
+                .map(|(&p, w)| {
+                    let bit = sent.get(p / fb)?.as_ref()?[at[p % fb]];
+                    Some(if (bit == 0) == (w == 0) { 1.0 } else { -1.0 })
+                })
+                .collect();
+            let per = (DSSS_BLOCK_CHIPS / sf).max(1);
+            report.points = dsss_blocks(&report.points, &sign, qpsk, per);
+            report.block_chips = per * sf;
+        }
         self.last = Some(report);
         // The margin moves so that about one first burst in ten fails.
         if first_try {
@@ -1414,6 +1471,36 @@ mod tests {
             let rx = pass(&ack.burst(Profile::P2400, false), &model, -12.0, 20.0, 40 + n as u64);
             let mut found = None;
             assert_eq!(Ack::receive(Profile::P2400, &rx, false, false, &mut found).map(|x| x.0), Some(*ack));
+        }
+    }
+
+    /// The DSSS data view: blocks of about 64 chips with the data removed sit
+    /// near +1, much closer than the symbols one by one.
+    #[test]
+    fn the_dsss_blocks_sit_near_plus_one() {
+        let model = decarq_chan::model("awgn").unwrap();
+        for level in 0..FIRST_OFDM {
+            let mut tx = Sender::new(Profile::P2400, level);
+            tx.push(&vec![0x5Au8; 4000]);
+            let burst = tx.burst();
+            // 1 dB above the level's SNR figure.
+            let rx = pass(&burst, &model, LEVELS[level].snr_db + 1.0, 20.0, 3 + level as u64);
+            let mut r = Receiver::new(Profile::P2400);
+            r.on_burst(&rx);
+            let rep = r.last.clone().unwrap();
+            let Wave::Dsss { sf, .. } = LEVELS[level].wave else { unreachable!() };
+            assert!(rep.frames_ok > 0, "level {}", level + 1);
+            assert_eq!(rep.block_chips, (DSSS_BLOCK_CHIPS / sf) * sf);
+            let n = rep.points.len() as f32;
+            let mean = rep.points.iter().sum::<C32>() / n;
+            let spread = (rep.points.iter().map(|z| (z - mean).norm_sqr()).sum::<f32>() / n).sqrt();
+            // Theory: SNR of a block = chip SNR x chips, with the chip SNR the
+            // SNR in 2400 Hz times 2400 / chip rate. The spread (rms distance
+            // from the mean) is 1 / sqrt of that.
+            let snr = 10f32.powf((LEVELS[level].snr_db + 1.0) / 10.0) * 2400.0 / Profile::P2400.chip_rate() as f32;
+            let theory = (1.0 / (snr * rep.block_chips as f32)).sqrt();
+            println!("level {} SF{sf}: {} blocks of {} chips, mean {:.2}{:+.2}i, spread {spread:.2} (theory {theory:.2})", level + 1, rep.points.len(), rep.block_chips, mean.re, mean.im);
+            assert!((mean - C32::new(1.0, 0.0)).norm() < 0.25 && spread < 1.4 * theory, "level {}: mean {mean} spread {spread} theory {theory}", level + 1);
         }
     }
 

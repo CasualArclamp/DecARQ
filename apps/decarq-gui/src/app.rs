@@ -565,6 +565,7 @@ impl App {
         let title = match (live, other, r) {
             (Some(l), _, _) => format!("{} symbols in, {:.0} %, level {}", l.points.len(), 100.0 * l.bits.0 as f32 / l.bits.1.max(1) as f32, level_name(l.level)),
             (_, Some(h), _) => format!("{} symbols, {}", h.points.len(), h.what),
+            (_, None, Some(r)) if r.block_chips > 0 => format!("{} blocks of {} chips, data removed, level {}", r.points.len(), r.block_chips, level_name(r.level)),
             (_, None, Some(r)) => format!("{} symbols, level {}", r.points.len(), level_name(r.level)),
             _ => "Symbols".to_string(),
         };

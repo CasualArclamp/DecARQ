@@ -1463,3 +1463,38 @@ levels stop at the fastest one at or below 272 bit/s. `--max-out` and
 `--max-in` take 1 to 24. The test `a_limit_is_a_rate_for_each_family` checks
 the rule. In the test window on flutter at 12 dB, with the limits at 19 and 23,
 the level out stayed at 19 and the level in went to 23.
+
+### DSSS data: blocks of 64 chips
+
+Rory picked this view: "add the 64-chip block view for DSSS data". After a
+DSSS data burst, the diagram shows blocks, not single symbols:
+
+1. The receiver encodes each frame that decoded again, as it does for the bit error count. This gives the sent sign of each soft bit.
+2. Each despread symbol is multiplied by the conjugate of the sent symbol. The data is then removed, and the symbol sits near +1.
+3. The mean of 64 / SF symbols gives one point: 60 chips for SF 12 and SF 6, 64 chips for SF 2.
+
+The symbols of a frame that did not decode stay out. With no frame decoded,
+the diagram shows the symbols one by one. The title says "N blocks of C
+chips, data removed". While a burst comes in, the live view shows each symbol,
+because the data is not known yet.
+
+The test `the_dsss_blocks_sit_near_plus_one` runs each DSSS level 1 dB above
+its SNR figure (awgn). The spread is the rms distance of the points from
+their mean. Theory: 1 / sqrt(chip SNR x chips).
+
+| Level | SF | Chips | Spread (measured) | Theory |
+|---|---|---|---|---|
+| 1 | 12 | 60 | 0.63 | 0.53 |
+| 2 | 6 | 60 | 0.40 | 0.39 |
+| 3 | 6 | 60 | 0.30 | 0.28 |
+| 4 | 2 | 64 | 0.25 | 0.26 |
+| 5 | 2 | 64 | 0.20 | 0.18 |
+| 6 | 2 | 64 | 0.15 | 0.13 |
+
+### Frame rate of the window
+
+v0.1.5 ran at 26 frames a second (v0.1.4: about 220, measured with
+`DECARQ_PACE`). The rate lists sorted all 24 levels by net rate in each frame,
+and a net rate finds the burst length. The rates are now worked out one time:
+235 frames a second. The rate bar also used the last level (24, 1677 bit/s)
+as its full scale; it now uses the fastest level (15, 10594 bit/s).
