@@ -1512,3 +1512,32 @@ OFDM S"). The lists, in rate order, were "all messed up", and he asked to
 
 Check: the test window on AWGN at 16 dB, with both limits at level 24, ran
 at level 24 (OFDM-S QPSK) in both directions, with 4 of 4 frames right.
+
+### The station window on a slow processor
+
+Arclamp, on an 8th gen Core: the window ran at 60 frames a second for about
+5 s, then stopped for longer and longer times. The processor was not at
+100 %. The cause:
+
+1. With no burst, the receiver looks at the last 1.6 s of audio each 0.2 s. A look at noise takes 24 ms on a Ryzen 7 9800X3D (measured): `hop::find` 10 ms and `acquire` 13 ms. That is 12 % of one core.
+2. On an older processor, the looks can use all of one core. The other cores stay free, so the total is not 100 %.
+3. When the receiver is slower than the sound card, the audio waits, and the next pass takes longer. The waterfall and the monitor were on the same thread, so they stopped too.
+
+The fixes:
+
+- The waterfall and the monitor have their own thread with their own copy of the input. A decode does not stop them.
+- With no burst, the gap between two looks gets longer if a look takes long: at most 30 % of one core, with a gap from 0.2 s to 1 s. The buffer keeps 1.6 s plus the gap, so that no preamble is cut.
+- If more than 5 s of audio waits, the receiver does not decode the old part. The log says "the receiver fell behind".
+
+`DECARQ_SLOW=N` makes each look N times as long, for a test of a slow processor
+on a fast one. Measured with band noise through VB cable A, 40 s for each run:
+
+| Receiver | Code | Longest waterfall stops |
+|---|---|---|
+| 4x slower | before | 0.6, 0.9, 1.0, 2.1 s, getting longer |
+| 8x slower | before | 0.5, 1.3, 3.9, 17 s, getting longer |
+| 8x slower | gap only | 0.4 s at each look |
+| 8x slower | gap and own thread | 58 ms (60 rows a second) |
+
+Two stations on VB cables A and B, both 4x slower, sent 1500 bytes: all
+1500 bytes went through, and the waterfall had no stop longer than 70 ms.

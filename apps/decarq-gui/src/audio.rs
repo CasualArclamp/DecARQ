@@ -75,6 +75,20 @@ pub struct Input {
     _stream: cpal::Stream,
     pub name: String,
     queue: Arc<Mutex<VecDeque<C32>>>,
+    /// A second copy of the samples, for the waterfall and the monitor.
+    tap: Arc<Mutex<VecDeque<C32>>>,
+}
+
+/// The second copy of the input samples. The waterfall and the monitor
+/// read it on their own thread, so a slow decode does not stop them.
+#[derive(Clone)]
+pub struct Tap(Arc<Mutex<VecDeque<C32>>>);
+
+impl Tap {
+    /// The baseband samples since the last call.
+    pub fn take(&self) -> Vec<C32> {
+        self.0.lock().unwrap().drain(..).collect()
+    }
 }
 
 impl Input {
@@ -98,6 +112,8 @@ impl Input {
         let step = f64::from(config.sample_rate()) / RATE;
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let shared = queue.clone();
+        let tap = Arc::new(Mutex::new(VecDeque::new()));
+        let tap_shared = tap.clone();
         let mut down = Down::new();
         let mut pending: Vec<f32> = Vec::new();
         let mut pos = 0.0f64;
@@ -121,23 +137,29 @@ impl Input {
                     pos -= used as f64;
                     base.clear();
                     down.push(&at48, &mut base);
-                    let mut q = shared.lock().unwrap();
-                    q.extend(base.iter().copied());
-                    // Nobody reads: keep the last 20 s.
-                    let over = q.len().saturating_sub(240_000);
-                    q.drain(..over);
+                    for queue in [&shared, &tap_shared] {
+                        let mut q = queue.lock().unwrap();
+                        q.extend(base.iter().copied());
+                        // Nobody reads: keep the last 20 s.
+                        let over = q.len().saturating_sub(240_000);
+                        q.drain(..over);
+                    }
                 },
                 |e| eprintln!("audio input error: {e}"),
                 None,
             )
             .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Input { _stream: stream, name, queue })
+        Ok(Input { _stream: stream, name, queue, tap })
     }
 
     /// The baseband samples since the last call.
     pub fn take(&self) -> Vec<C32> {
         self.queue.lock().unwrap().drain(..).collect()
+    }
+
+    pub fn tap(&self) -> Tap {
+        Tap(self.tap.clone())
     }
 }
 

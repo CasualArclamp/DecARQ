@@ -8,8 +8,16 @@
 use crate::station::{MAX_BURST_S, Seen, Station};
 use decarq_core::{C32, FS};
 
-/// Samples between two looks: 0.2 s.
+/// Samples between two looks: 0.2 s. With no burst in the buffer, the
+/// listener makes the gap longer on a slow processor (up to `LOOK_MAX`).
 const LOOK: usize = 2400;
+/// The longest gap between two looks with no burst: 1 s.
+const LOOK_MAX: usize = 12000;
+/// The part of the processor time that the looks with no burst can use.
+/// Measured on a Ryzen 7 9800X3D: a look at 1.6 s of noise takes 24 ms
+/// (hop::find 10 ms, acquire 13 ms), 15 % of one core at 0.2 s gaps. An
+/// older processor can need three times as long.
+const IDLE_LOAD: f64 = 0.3;
 /// With no preamble in the samples, the listener keeps this much: more than
 /// the long preamble (1.3 s with its tail).
 const KEEP_S: f64 = 1.6;
@@ -22,9 +30,14 @@ pub struct Listener {
     /// A burst with a known length is in the buffer: no look before the
     /// buffer has this many samples. A look at a long buffer costs time.
     wait_for: usize,
+    /// Samples between two looks with no burst.
+    gap: usize,
     /// Looks and the time they took, for a load figure.
     pub looks: usize,
     pub busy_s: f64,
+    /// For a test of a slow processor: each look takes this many times as
+    /// long (1 = no change). `DECARQ_SLOW` in the station window sets it.
+    pub slow: f64,
 }
 
 impl Default for Listener {
@@ -35,7 +48,7 @@ impl Default for Listener {
 
 impl Listener {
     pub fn new() -> Listener {
-        Listener { buf: Vec::new(), fresh: 0, since: None, wait_for: 0, looks: 0, busy_s: 0.0 }
+        Listener { buf: Vec::new(), fresh: 0, since: None, wait_for: 0, gap: LOOK, looks: 0, busy_s: 0.0, slow: 1.0 }
     }
 
     /// A burst that the station cannot read yet is in the buffer.
@@ -61,14 +74,20 @@ impl Listener {
     pub fn push(&mut self, st: &mut Station, x: &[C32], now: f64) -> bool {
         self.buf.extend_from_slice(x);
         self.fresh += x.len();
-        if self.fresh < LOOK || self.buf.len() < self.wait_for {
+        let gap = if self.since.is_some() { LOOK } else { self.gap };
+        if self.fresh < gap || self.buf.len() < self.wait_for {
             return false;
         }
         self.fresh = 0;
         let t0 = std::time::Instant::now();
         let seen = st.hear_stream(&self.buf, now, false);
         self.looks += 1;
-        self.busy_s += t0.elapsed().as_secs_f64();
+        let mut took = t0.elapsed().as_secs_f64();
+        if self.slow > 1.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(took * (self.slow - 1.0)));
+            took *= self.slow;
+        }
+        self.busy_s += took;
         match seen {
             Seen::Read => {
                 self.clear();
@@ -87,7 +106,11 @@ impl Listener {
             Seen::Nothing => {
                 self.since = None;
                 self.wait_for = 0;
-                let keep = (KEEP_S * FS) as usize;
+                // A gap that keeps the looks under IDLE_LOAD of the time. The
+                // buffer keeps the gap too, so that no preamble is cut.
+                let want = (took / IDLE_LOAD * FS) as usize;
+                self.gap = want.clamp(LOOK, LOOK_MAX);
+                let keep = (KEEP_S * FS) as usize + self.gap;
                 if self.buf.len() > keep {
                     self.buf.drain(..self.buf.len() - keep);
                 }
@@ -226,3 +249,4 @@ mod tests {
         assert_eq!(r.overlaps, 0, "{:#?}", r.log);
     }
 }
+

@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 /// PTT stays on for this long after the queue is empty.
 const TAIL_S: f64 = 0.08;
 
+/// Audio that waits for the receiver: more than this, and the old part is
+/// not decoded.
+const BEHIND_S: f64 = 5.0;
+
 pub fn start(cfg: Settings, monitor: Arc<Shared>) -> Handle {
     let mut first = blank_view(&format!("{} > {}", cfg.input_name(), cfg.output_name()), 0.0);
     first.real = true;
@@ -56,7 +60,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let radio = Shared::radio(cfg.drive);
     let (_out, out_name) = monitor::open(radio.clone(), (!cfg.output.is_empty()).then_some(cfg.output.as_str()))?;
     let mut feed = Feed::new(radio.clone());
-    let mut speaker = Feed::new(monitor);
+    let show = Show::start(input.tap(), Feed::new(monitor), view.clone());
     let method = Method::from_parts(&cfg.ptt, &cfg.ptt_target, cfg.cat_baud);
     let mut ptt = Ptt::open(&method)?;
     // CAT: the data mode at the start, then the frequency each second while
@@ -100,9 +104,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
 
     let t0 = Instant::now();
     let mut ear = Listener::new();
-    let mut fall = Fall::new();
-    // The burst on the air, for the waterfall: shown at the speed of the clock.
-    let mut tx_show: VecDeque<C32> = VecDeque::new();
+    ear.slow = std::env::var("DECARQ_SLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
     let mut tx: Option<(String, f64)> = None; // label, earliest end
     let mut rx_show: Option<(String, f64)> = None;
     let mut heard_at = -1.0f64;
@@ -113,7 +115,6 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let mut inbox: Vec<u8> = Vec::new();
     let mut history: VecDeque<(f64, usize)> = VecDeque::new();
     let (mut total, mut local_rx) = (0usize, 0usize);
-    let mut last = 0.0f64;
     let mut audio_db = -90.0f32;
     let (mut stat_at, mut got_samples) = (0.0f64, 0usize);
     loop {
@@ -192,7 +193,6 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         }
 
         // ---- Receive.
-        let mut new_rows = Vec::new();
         let x = input.take();
         if !x.is_empty() {
             audio_db = 10.0 * (power(&x) + 1e-9).log10();
@@ -207,17 +207,25 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                     }
                     log(now, "end of transmission".to_string());
                     tx = None;
-                    tx_show.clear();
+                    show.own(None);
                     ear.clear();
                     // What came in while the station sent is its own signal.
                     let _ = input.take();
                 }
-                let n = (((now - last) * FS) as usize).min(tx_show.len());
-                let own: Vec<C32> = tx_show.drain(..n).collect();
-                new_rows.extend(fall.push(&own, false));
             }
             None => {
-                for chunk in x.chunks(1200) {
+                // Arclamp, on an 8th gen Core: the window stopped for longer
+                // and longer times. When the receiver is slower than the sound
+                // card, the audio waits and the next pass takes longer. More
+                // than BEHIND_S that waits: the receiver forgets the old part.
+                let mut x_rx = &x[..];
+                if x.len() > (BEHIND_S * FS) as usize {
+                    let skip = x.len() - (0.5 * FS) as usize;
+                    log(now, format!("the receiver fell behind: {:.1} s of audio not decoded", skip as f64 / FS));
+                    ear.clear();
+                    x_rx = &x[skip..];
+                }
+                for chunk in x_rx.chunks(1200) {
                     if ear.push(&mut st, chunk, now) {
                         live = None;
                         look.clear();
@@ -237,11 +245,8 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                         look.ask(looker, ear.samples());
                     }
                 }
-                speaker.push(&x, 1.0);
-                new_rows.extend(fall.push(&x, true));
             }
         }
-        last = now;
         // Each 5 s: how much audio came in, for a fault search.
         got_samples += x.len();
         if now - stat_at >= 5.0 {
@@ -288,9 +293,8 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                     feed.push(&burst, 0.25 / power(&burst).sqrt().max(1e-9));
                     log(now, format!("{}  {label}", cfg.call));
                     let t = t0.elapsed().as_secs_f64();
-                    tx_show = burst.iter().map(|v| v * (0.25 / power(&burst).sqrt().max(1e-9))).collect();
+                    show.own(Some(burst.iter().map(|v| v * (0.25 / power(&burst).sqrt().max(1e-9))).collect()));
                     tx = Some((label, t + burst.len() as f64 / FS));
-                    last = t;
                 }
                 None => log(now, "no answer: the station stops".to_string()),
             }
@@ -306,11 +310,6 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         let counts = st.counts();
         {
             let mut v = view.lock().unwrap();
-            v.rows_total += new_rows.len() as u64;
-            v.rows.extend(new_rows);
-            while v.rows.len() > ROWS {
-                v.rows.pop_front();
-            }
             v.time = now;
             v.state = st.state;
             v.levels = st.levels();
@@ -335,5 +334,64 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         }
         // 5 ms: the window gets new rows and figures for each 60 Hz frame.
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The waterfall and the monitor, on their own thread (Arclamp, on an 8th gen
+/// Core: the window stopped while the receiver decoded). The thread reads its
+/// own copy of the input. While the station sends, it shows the burst at the
+/// speed of the clock in place of the input.
+struct Show {
+    own: Arc<Mutex<Option<VecDeque<C32>>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Show {
+    fn start(tap: crate::audio::Tap, mut speaker: Feed, view: Arc<Mutex<View>>) -> Show {
+        let own: Arc<Mutex<Option<VecDeque<C32>>>> = Arc::default();
+        let stop: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let (own2, stop2) = (own.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut fall = Fall::new();
+            let mut last = Instant::now();
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let x = tap.take();
+                let now = Instant::now();
+                let dt = (now - last).as_secs_f64();
+                last = now;
+                let rows = match own2.lock().unwrap().as_mut() {
+                    Some(burst) => {
+                        let n = ((dt * FS) as usize).min(burst.len());
+                        let part: Vec<C32> = burst.drain(..n).collect();
+                        fall.push(&part, false)
+                    }
+                    None => {
+                        speaker.push(&x, 1.0);
+                        fall.push(&x, true)
+                    }
+                };
+                if !rows.is_empty() {
+                    let mut v = view.lock().unwrap();
+                    v.rows_total += rows.len() as u64;
+                    v.rows.extend(rows);
+                    while v.rows.len() > ROWS {
+                        v.rows.pop_front();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Show { own, stop }
+    }
+
+    /// The burst that the station sends, or None when it is over.
+    fn own(&self, burst: Option<VecDeque<C32>>) {
+        *self.own.lock().unwrap() = burst;
+    }
+}
+
+impl Drop for Show {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
