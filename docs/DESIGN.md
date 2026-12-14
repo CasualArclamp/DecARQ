@@ -1541,3 +1541,28 @@ on a fast one. Measured with band noise through VB cable A, 40 s for each run:
 
 Two stations on VB cables A and B, both 4x slower, sent 1500 bytes: all
 1500 bytes went through, and the waterfall had no stop longer than 70 ms.
+
+### Processor time of each frame
+
+Arclamp, on the 8th gen Core with the receiver fix: "doesnt lock up but only
+stays 60Hz for 5 secounds then is is choppy". A laptop processor often runs
+fast for some seconds, then slower. The window must then fit each frame in
+16.7 ms with time to spare.
+
+`DECARQ_PACE` now also logs the processor time of parts of each frame. Test
+window, AWGN 16 dB, the 20 s after the link starts, Ryzen 7 9800X3D:
+
+| Part | Before (mean) | After (mean) |
+|---|---|---|
+| Symbol diagram | 1.70 ms | 0.00 ms |
+| Waterfall | 0.76 ms (2.2 ms with a new row) | 0.00 ms |
+| Whole frame (ui) | 4.51 ms | 0.36 ms |
+
+The causes and the fixes:
+
+- The mode box and the rate bar found the net rate of a level in each frame. One net rate takes about 1.4 ms, because it finds the burst length. All net rates are now found one time (`level_rate`).
+- Each new waterfall row drew the full picture again, with a colour calculation for each pixel. The texture is now a ring: a new row writes one texture row, and the window draws the ring in two parts. The colours come from a table.
+- The symbol diagram drew each point as a shape in each frame. The points now go into a picture, made again only when the points change.
+
+Check of the ring: a film of the waterfall at 10 frames a second. Each frame
+is the frame before, moved down by 5 to 7 rows, with no pixel difference.

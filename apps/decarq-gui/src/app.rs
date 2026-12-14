@@ -32,7 +32,9 @@ pub struct App {
     handle: Handle,
     view: View,
     texture: Option<TextureHandle>,
-    image: ColorImage,
+    /// The symbol diagram as a picture, and what it shows.
+    dots: Option<TextureHandle>,
+    dots_key: u64,
     drawn_size: [usize; 2],
     drawn_rows: u64,
     /// Rows from the engine that are not on the screen yet. The engine gives
@@ -120,6 +122,15 @@ type Tag = (String, Color32);
 /// The received mode in a few words: the large name, the code rate, then
 /// tags of (text, colour) for the level, the interval, the guard, the frames
 /// and the rate.
+/// The net rate of a level, P2400. Worked out one time: a net rate finds the
+/// burst length, about 1.4 ms on a Ryzen 7 9800X3D (measured). In each frame,
+/// a sort of the rate lists took the window from about 220 to 26 frames a
+/// second (v0.1.5), and the mode box and the rate bar took 2 ms.
+fn level_rate(level: usize) -> f64 {
+    static RATES: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    RATES.get_or_init(|| LEVELS.iter().map(|l| l.net_rate(decarq_core::Profile::P2400)).collect())[level]
+}
+
 fn mode_tags(level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<Tag>)> {
     let l = LEVELS.get(level)?;
     let rate = l.frame.k() as f32 / l.bits as f32;
@@ -150,7 +161,7 @@ fn mode_tags(level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<
         }
     };
     tags.push((format!("{} frame{}", l.frames, if l.frames == 1 { "" } else { "s" }), DIM));
-    tags.push((format!("{:.0} bit/s", l.net_rate(decarq_core::Profile::P2400)), DIM));
+    tags.push((format!("{:.0} bit/s", level_rate(level)), DIM));
     Some((name, rate_name(rate), tags))
 }
 
@@ -163,6 +174,12 @@ fn code_name(l: &Level) -> String {
 /// The stops are those of DecSAT (`apps/decsat-gui/src/waterfall.rs`, same
 /// author, GPL-3.0-or-later), so the apps look the same.
 fn heat(v: u8) -> Color32 {
+    // A table: the waterfall needs one colour for each pixel of each row.
+    static TABLE: std::sync::OnceLock<[Color32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| heat_of(i as u8)))[usize::from(v)]
+}
+
+fn heat_of(v: u8) -> Color32 {
     const STOPS: [(f32, [u8; 3]); 6] =
         [(0.0, [0, 0, 4]), (0.2, [40, 11, 84]), (0.4, [101, 21, 110]), (0.6, [159, 42, 99]), (0.8, [237, 105, 37]), (1.0, [252, 255, 164])];
     let t = f32::from(v) / 255.0;
@@ -173,6 +190,26 @@ fn heat(v: u8) -> Color32 {
     Color32::from_rgb(mix(c0[0], c1[0]), mix(c0[1], c1[1]), mix(c0[2], c1[2]))
 }
 
+/// The colours of one waterfall row, `w` pixels wide: the strongest of the
+/// bins in each pixel; with fewer bins than pixels, between two bins.
+fn pixel_row(row: &[u8; BINS], w: usize) -> Vec<Color32> {
+    (0..w)
+        .map(|x| {
+            let a = x * BINS / w;
+            let b = ((x + 1) * BINS / w).max(a + 1).min(BINS);
+            let v = if BINS >= w {
+                row[a..b].iter().copied().max().unwrap_or(0)
+            } else {
+                let f = (x as f32 + 0.5) * BINS as f32 / w as f32 - 0.5;
+                let i = (f.max(0.0) as usize).min(BINS - 2);
+                let u = (f - i as f32).clamp(0.0, 1.0);
+                (f32::from(row[i]) * (1.0 - u) + f32::from(row[i + 1]) * u) as u8
+            };
+            heat(v)
+        })
+        .collect()
+}
+
 impl App {
     pub fn new(handle: Handle, speed: f32, auto: bool, monitor: std::sync::Arc<crate::monitor::Shared>, settings: Settings, sim: (String, f32), test: bool) -> App {
         let view = handle.view.lock().unwrap().clone();
@@ -181,7 +218,8 @@ impl App {
             handle,
             view,
             texture: None,
-            image: ColorImage::filled([8, 8], heat(0)),
+            dots: None,
+            dots_key: 0,
             drawn_size: [0, 0],
             drawn_rows: 0,
             pending: Default::default(),
@@ -422,7 +460,7 @@ impl App {
         // Rate against the rate of the fastest level (15). Before, this was
         // the last level, which is level 24 (1677 bit/s) since the flutter
         // levels came: the bar was full at 1677 bit/s.
-        let full = LEVELS[decarq_link::NO_LIMIT].net_rate(Profile::P2400) as f32;
+        let full = level_rate(decarq_link::NO_LIMIT) as f32;
         let t = line(0, 3, "Rate", format!("{:.0} bit/s", v.rate), TEXT);
         bar(t, 0.0, v.rate / full, GOOD);
         // Queue on a log scale: 10 B to 100 kB.
@@ -551,7 +589,7 @@ impl App {
         }
     }
 
-    fn constellation(&self, ui: &mut Ui, rect: Rect) {
+    fn constellation(&mut self, ui: &mut Ui, rect: Rect) {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 2.0, PANEL);
         p.rect_stroke(rect, 2.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
@@ -595,11 +633,51 @@ impl App {
             let far = points.iter().map(|z| (0.8 - z.im.abs()).abs() / 0.8).sum::<f32>() / points.len() as f32;
             colour = if far < 0.2 { GOOD } else if far < 0.45 { WARN } else { BAD };
         }
-        for z in points {
-            let q = pos2(sq.center().x + z.re * scale, sq.center().y - z.im * scale);
-            if sq.contains(q) {
-                p.rect_filled(Rect::from_center_size(q, vec2(1.2, 1.2)), 0.0, colour.gamma_multiply(0.75));
+        // The points go into a picture with the physical pixels of the
+        // square, made again only when the points change. Before, each frame
+        // drew each point as a shape: thousands of shapes.
+        let ppp = ui.ctx().pixels_per_point();
+        let n = ((side * ppp).round() as usize).max(8);
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut k = std::collections::hash_map::DefaultHasher::new();
+            (n, points.len(), colour.to_array()).hash(&mut k);
+            for z in points.iter().step_by((points.len() / 64).max(1)).chain(points.last()) {
+                (z.re.to_bits(), z.im.to_bits()).hash(&mut k);
             }
+            k.finish()
+        };
+        if key != self.dots_key || self.dots.is_none() {
+            self.dots_key = key;
+            let mut pixels = vec![Color32::TRANSPARENT; n * n];
+            let dot = colour.gamma_multiply(0.75);
+            // One physical pixel for each point; two at a scale of 1.5 or more.
+            let big = usize::from(ppp >= 1.5) + 1;
+            let k = n as f32 / side;
+            for z in points {
+                let x = (n as f32 / 2.0 + z.re * scale * k).floor();
+                let y = (n as f32 / 2.0 - z.im * scale * k).floor();
+                if x < 0.0 || y < 0.0 {
+                    continue;
+                }
+                let (x, y) = (x as usize, y as usize);
+                for dy in 0..big {
+                    for dx in 0..big {
+                        if x + dx < n && y + dy < n {
+                            pixels[(y + dy) * n + x + dx] = dot;
+                        }
+                    }
+                }
+            }
+            let image = ColorImage::new([n, n], pixels);
+            match &mut self.dots {
+                Some(t) => t.set(image, TextureOptions::NEAREST),
+                None => self.dots = Some(ui.ctx().load_texture("symbols", image, TextureOptions::NEAREST)),
+            }
+        }
+        if let Some(t) = &self.dots {
+            let at = pos2((sq.left() * ppp).round() / ppp, (sq.top() * ppp).round() / ppp);
+            p.image(t.id(), Rect::from_min_size(at, vec2(n as f32 / ppp, n as f32 / ppp)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
 
@@ -696,6 +774,7 @@ impl App {
     }
 
     fn waterfall(&mut self, ui: &mut Ui, height: f32) {
+        let _t = Timer(std::time::Instant::now(), 2);
         let (response, p) = ui.allocate_painter(vec2(ui.available_width(), height), Sense::hover());
         // The picture has exactly the physical pixels of the widget: no scale
         // on the GPU, so no row or bin drops out.
@@ -705,37 +784,50 @@ impl App {
             pos2((response.rect.right() * ppp).round() / ppp, (response.rect.bottom() * ppp).round() / ppp),
         );
         let size = [((rect.width() * ppp).round() as usize).max(8), ((rect.height() * ppp).round() as usize).max(8)];
-        if self.shown_total != self.drawn_rows || size != self.drawn_size {
-            self.drawn_rows = self.shown_total;
-            self.drawn_size = size;
-            let [w, h] = size;
+        // The texture is a ring: row n of the data is at texture row
+        // (-n) mod h. A new row writes one texture row (Arclamp, on an 8th
+        // gen Core: the window got choppy; before, each new row drew the
+        // whole picture again).
+        let [w, h] = size;
+        let row_of = |shown: &std::collections::VecDeque<[u8; BINS]>, total: u64, n: u64| -> Option<Vec<Color32>> {
+            let back = total.checked_sub(n + 1)?;
+            let row = shown.get(shown.len().checked_sub(1 + usize::try_from(back).ok()?)?)?;
+            Some(pixel_row(row, w))
+        };
+        let ring = |n: u64| ((h as u64 - n % h as u64) % h as u64) as usize;
+        let new = self.shown_total.wrapping_sub(self.drawn_rows);
+        if size != self.drawn_size || self.texture.is_none() || self.drawn_rows > self.shown_total || new >= h as u64 {
             let mut pixels = vec![heat(0); w * h];
-            // One row of data for each pixel row, the newest at the top.
-            for (y, row) in self.shown.iter().rev().take(h).enumerate() {
-                for x in 0..w {
-                    // The strongest of the bins in this pixel; with fewer
-                    // bins than pixels, between two bins.
-                    let a = x * BINS / w;
-                    let b = ((x + 1) * BINS / w).max(a + 1).min(BINS);
-                    let v = if BINS >= w {
-                        row[a..b].iter().copied().max().unwrap_or(0)
-                    } else {
-                        let f = (x as f32 + 0.5) * BINS as f32 / w as f32 - 0.5;
-                        let i = (f.max(0.0) as usize).min(BINS - 2);
-                        let u = (f - i as f32).clamp(0.0, 1.0);
-                        (f32::from(row[i]) * (1.0 - u) + f32::from(row[i + 1]) * u) as u8
-                    };
-                    pixels[y * w + x] = heat(v);
+            for back in 0..h as u64 {
+                let Some(n) = self.shown_total.checked_sub(back + 1) else { break };
+                let Some(row) = row_of(&self.shown, self.shown_total, n) else { break };
+                let y = ring(n);
+                pixels[y * w..(y + 1) * w].copy_from_slice(&row);
+            }
+            let image = ColorImage::new(size, pixels);
+            match &mut self.texture {
+                Some(t) => t.set(image, TextureOptions::NEAREST),
+                None => self.texture = Some(ui.ctx().load_texture("waterfall", image, TextureOptions::NEAREST)),
+            }
+        } else if let Some(t) = &mut self.texture {
+            for n in self.drawn_rows..self.shown_total {
+                if let Some(row) = row_of(&self.shown, self.shown_total, n) {
+                    t.set_partial([0, ring(n)], ColorImage::new([w, 1], row), TextureOptions::NEAREST);
                 }
             }
-            self.image = ColorImage::new(size, pixels);
-            match &mut self.texture {
-                Some(t) => t.set(self.image.clone(), TextureOptions::NEAREST),
-                None => self.texture = Some(ui.ctx().load_texture("waterfall", self.image.clone(), TextureOptions::NEAREST)),
-            }
         }
+        self.drawn_rows = self.shown_total;
+        self.drawn_size = size;
         let Some(texture) = &self.texture else { return };
-        p.image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        // The newest row is at the top: texture rows from `top` to the end,
+        // then from 0 to `top`.
+        let top = self.shown_total.checked_sub(1).map_or(0, ring);
+        let split = rect.top() + (h - top) as f32 / ppp;
+        let v = top as f32 / h as f32;
+        p.image(texture.id(), Rect::from_min_max(rect.min, pos2(rect.right(), split)), Rect::from_min_max(pos2(0.0, v), pos2(1.0, 1.0)), Color32::WHITE);
+        if top > 0 {
+            p.image(texture.id(), Rect::from_min_max(pos2(rect.left(), split), rect.max), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, v)), Color32::WHITE);
+        }
         // The limits of the profile: 1500 Hz centre, on a 0 to 3000 Hz axis.
         let half = Profile::P2400.width_hz() as f32 / 2.0;
         for hz in [1500.0 - half, 1500.0 + half] {
@@ -798,21 +890,12 @@ impl App {
         // All levels, the fastest first. A level stands for its rate: the
         // coherent levels and the flutter levels (MFSK, OFDM-S) each go up to
         // their highest level at or below it.
-        // The net rates and the order, worked out one time: a net rate finds
-        // the burst length, and the sort of each frame took the window from
-        // about 220 to 26 frames a second (measured, v0.1.5).
-        static RATES: std::sync::OnceLock<(Vec<f64>, Vec<usize>)> = std::sync::OnceLock::new();
-        let (rates, order) = RATES.get_or_init(|| {
-            let rates: Vec<f64> = LEVELS.iter().map(|l| l.net_rate(decarq_core::Profile::P2400)).collect();
-            // Level order (Arclamp: the list sorted by rate was "all messed up";
-            // "sort them in level order"): 1 to 15, then the flutter levels.
-            let order: Vec<usize> = (0..LEVELS.len()).collect();
-            (rates, order)
-        });
-        let rate = |i: usize| rates[i];
+        // Level order (Arclamp: the list sorted by rate was "all messed up";
+        // "sort them in level order"): 1 to 15, then the flutter levels.
+        let order = 0..LEVELS.len();
         let top = decarq_link::NO_LIMIT;
         let name = |i: usize| {
-            let text = format!("Level {}: {}, {:.0} bit/s", i + 1, wave_name(i), rate(i));
+            let text = format!("Level {}: {}, {:.0} bit/s", i + 1, wave_name(i), level_rate(i));
             if i == top { format!("No limit ({text})") } else { text }
         };
         let mut changed = false;
@@ -821,7 +904,7 @@ impl App {
                 ui.label(RichText::new(label).color(DIM));
                 egui::ComboBox::from_id_salt(id).selected_text(name(*value)).width(250.0).show_ui(ui, |ui| {
                     ui.label(RichText::new("OFDM and DSSS").color(DIM));
-                    for &i in order {
+                    for i in order.clone() {
                         if i == decarq_link::FIRST_MFSK {
                             ui.separator();
                             ui.label(RichText::new("OFDM-S and MFSK only (flutter)").color(DIM));
@@ -875,6 +958,17 @@ impl App {
     }
 }
 
+thread_local! {
+    /// Frame time parts for `DECARQ_PACE`, ms: view copy, symbols, waterfall, whole frame.
+    static PROF: std::cell::RefCell<[f64; 4]> = const { std::cell::RefCell::new([0.0; 4]) };
+}
+struct Timer(std::time::Instant, usize);
+impl Drop for Timer {
+    fn drop(&mut self) {
+        PROF.with(|p| p.borrow_mut()[self.1] = self.0.elapsed().as_secs_f64());
+    }
+}
+
 impl App {
     /// Lets the waterfall rows out evenly. The nominal speed is 60 rows a
     /// second; it follows the number of rows that wait, so the picture does
@@ -906,7 +1000,8 @@ impl App {
             // For a check with nobody at the keyboard: frame time, rows shown, rows that wait.
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{:.2} {} {}", dt * 1e3, self.shown_total, self.pending.len());
+                let q = PROF.with(|p| *p.borrow());
+                let _ = writeln!(f, "{:.2} {} {} {:.2} {:.2} {:.2} {:.2}", dt * 1e3, self.shown_total, self.pending.len(), q[0] * 1e3, q[1] * 1e3, q[2] * 1e3, q[3] * 1e3);
             }
         }
     }
@@ -1033,12 +1128,14 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let t_start = std::time::Instant::now();
         {
             // The rows go out of the shared view: the window keeps them.
             let mut shared = self.handle.view.lock().unwrap();
             self.pending.extend(std::mem::take(&mut shared.rows));
             self.view = shared.clone();
         }
+        PROF.with(|p| p.borrow_mut()[0] = t_start.elapsed().as_secs_f64());
         self.pace();
         self.script();
         // A frame for each refresh of the display (60 Hz or more).
@@ -1066,7 +1163,9 @@ impl eframe::App for App {
             let (top, _) = ui.allocate_exact_size(vec2(w, top_h), Sense::hover());
             let split = top.left() + w - con_w - 8.0;
             self.info(ui, Rect::from_min_max(top.min, pos2(split, top.bottom())));
+            let t = std::time::Instant::now();
             self.constellation(ui, Rect::from_min_max(pos2(split + 8.0, top.top()), top.max));
+            PROF.with(|p| p.borrow_mut()[1] = t.elapsed().as_secs_f64());
             ui.add_space(6.0);
 
             // Middle: meters and lamps.
@@ -1124,6 +1223,7 @@ impl eframe::App for App {
             ui.add_space(6.0);
             self.terminal(ui, term_h - 4.0);
         });
+        PROF.with(|p| p.borrow_mut()[3] = t_start.elapsed().as_secs_f64());
     }
 }
 
