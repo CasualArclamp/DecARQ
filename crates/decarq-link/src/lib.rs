@@ -29,7 +29,8 @@ use decarq_phy::probe::{Preamble, Sounding, Tap, acquire, longer};
 pub enum Wave {
     Dsss { sf: usize, qpsk: bool },
     /// Clipped OFDM (`decarq_phy::fast`), with the clip level in dB.
-    Ofdm { qam: Qam, clip_db: f32 },
+    /// `narrow`: the grid of the 500 profile.
+    Ofdm { qam: Qam, clip_db: f32, narrow: bool },
     /// Noncoherent MFSK (`decarq_phy::mfsk`), for a channel that changes too
     /// fast for the coherent levels. The guard is in samples.
     Mfsk { tones: usize, guard: usize, groups: usize },
@@ -57,7 +58,11 @@ const fn dsss(sf: usize, qpsk: bool, frame: FrameType, frames: usize, bits: usiz
 }
 
 const fn ofdm(qam: Qam, clip_db: f32, frames: usize, bits: usize, snr_db: f32) -> Level {
-    Level { wave: Wave::Ofdm { qam, clip_db }, frame: FrameType::ExtraLong, frames, bits, snr_db }
+    Level { wave: Wave::Ofdm { qam, clip_db, narrow: false }, frame: FrameType::ExtraLong, frames, bits, snr_db }
+}
+
+const fn narrow(qam: Qam, clip_db: f32, frame: FrameType, frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Ofdm { qam, clip_db, narrow: true }, frame, frames, bits, snr_db }
 }
 
 const fn mfsk(tones: usize, guard: usize, groups: usize, frame: FrameType, frames: usize, bits: usize, snr_db: f32) -> Level {
@@ -112,6 +117,41 @@ pub const LEVELS: [Level; 24] = [
     sofdm(4, 1536, 8.5),
 ];
 
+/// The levels of the 500 profile (Arclamp: "can you add a 500HZ mode too"): six
+/// DSSS levels and nine OFDM levels, with the same limits between the families
+/// as in [`LEVELS`]. There are no flutter levels yet. The chip rate is 400 chip/s,
+/// so the frames are shorter and the spread factors lower: a burst stays below
+/// `MAX_BURST_S`. The figures are the SNR (noise in 2400 Hz) at which a level
+/// reaches 90 % of its top rate on white noise (measured, `decarq arq
+/// --profile 500 --level N`).
+pub const NARROW_LEVELS: [Level; 15] = [
+    dsss(4, false, FrameType::Tiny, 2, 256, -14.0),
+    dsss(2, false, FrameType::Short, 1, 1024, -13.0),
+    dsss(2, false, FrameType::Short, 2, 512, -11.0),
+    dsss(2, true, FrameType::Long, 1, 2048, -7.0),
+    dsss(2, true, FrameType::Long, 1, 1792, -5.5),
+    dsss(2, true, FrameType::Long, 2, 1536, -4.0),
+    narrow(Qam::Qpsk, 4.0, FrameType::Long, 2, 1536, -2.0),
+    narrow(Qam::Psk8, 4.0, FrameType::Long, 3, 2048, -0.5),
+    narrow(Qam::Qam16, 4.0, FrameType::ExtraLong, 1, 8192, 1.0),
+    narrow(Qam::Qam32, 4.0, FrameType::ExtraLong, 1, 8192, 4.0),
+    narrow(Qam::Qam64, 5.0, FrameType::Long, 6, 2048, 6.0),
+    narrow(Qam::Qam64, 5.0, FrameType::ExtraLong, 2, 6144, 9.0),
+    narrow(Qam::Qam64, 6.0, FrameType::ExtraLong, 2, 5120, 11.5),
+    narrow(Qam::Qam256, 7.0, FrameType::ExtraLong, 2, 6144, 13.5),
+    narrow(Qam::Qam256, 8.0, FrameType::ExtraLong, 3, 5120, 16.5),
+];
+
+/// The levels of a profile.
+pub fn levels(profile: Profile) -> &'static [Level] {
+    if profile == Profile::P500 { &NARROW_LEVELS } else { &LEVELS }
+}
+
+/// The flutter levels (MFSK and OFDM-S) need the 2400 Hz band.
+pub fn has_flutter(profile: Profile) -> bool {
+    profile != Profile::P500
+}
+
 /// The first short-symbol OFDM level. It is in the flutter family.
 pub const FIRST_SOFDM: usize = 22;
 
@@ -155,21 +195,22 @@ pub fn limit_level(max: usize) -> usize {
 /// - A coherent limit (levels 1 to 15): each family goes up to its highest level at or below that rate.
 /// - A flutter limit (MFSK or OFDM-S, levels 16 to 24) also selects the flutter family: a coherent level becomes the flutter level that works at the same SNR or lower. Arclamp: with the limit at level 24 the link stayed on OFDM ("doesn't choose OFDM S").
 fn cap(level: usize, max: usize, profile: Profile) -> usize {
-    let max = max.min(LEVELS.len() - 1);
-    let top = LEVELS[max].net_rate(profile);
-    let mut level = level.min(LEVELS.len() - 1);
+    let set = levels(profile);
+    let max = if max < set.len() { max } else { NO_LIMIT };
+    let top = set[max].net_rate(profile);
+    let mut level = level.min(set.len() - 1);
     if max >= FIRST_MFSK && level < FIRST_MFSK {
-        let snr = LEVELS[level].snr_db;
-        level = (FIRST_MFSK..LEVELS.len()).rev().find(|&l| LEVELS[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
+        let snr = set[level].snr_db;
+        level = (FIRST_MFSK..set.len()).rev().find(|&l| set[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
     }
     // The fastest level of the family that is not above `level` in index or
     // in SNR, and not above the limit in rate. The flutter levels do not go
     // up in SNR with the index (OFDM-S is after MFSK).
     let family = if level < FIRST_MFSK { 0 } else { FIRST_MFSK };
-    let snr = LEVELS[level].snr_db;
+    let snr = set[level].snr_db;
     (family..=level)
-        .filter(|&l| LEVELS[l].net_rate(profile) <= top && LEVELS[l].snr_db <= snr)
-        .max_by(|&a, &b| LEVELS[a].net_rate(profile).total_cmp(&LEVELS[b].net_rate(profile)))
+        .filter(|&l| set[l].net_rate(profile) <= top && set[l].snr_db <= snr)
+        .max_by(|&a, &b| set[a].net_rate(profile).total_cmp(&set[b].net_rate(profile)))
         .unwrap_or(family)
 }
 
@@ -186,8 +227,17 @@ fn short_pre(level: usize) -> bool {
 /// The first OFDM level.
 const FIRST_OFDM: usize = 6;
 
-/// Chips of the pilot-only header of an OFDM burst (0.26 s).
-pub(crate) const HEADER_CHIPS: usize = 512;
+/// Chips of the pilot-only header of an OFDM burst: 0.26 s in the 2400 profile,
+/// 0.32 s in the 500 profile.
+pub(crate) fn header_chips(profile: Profile) -> usize {
+    if profile == Profile::P500 { 128 } else { 512 }
+}
+
+/// Chips in which a DSSS burst must show its sequence number: 3 s in the 2400
+/// profile, 2.5 s in the 500 profile. Each DSSS burst is longer than that.
+pub(crate) fn name_chips(profile: Profile) -> usize {
+    if profile == Profile::P500 { 1000 } else { 6000 }
+}
 
 /// Probability that one header sequence number passes with no header there.
 /// The list has more than 1000 numbers. With 1e-4, about one DSSS burst in ten
@@ -248,14 +298,15 @@ impl Level {
         self.mfsk().map(|m| if guard == Guard::Long { Mfsk { guard: MFSK_LONG_GUARD, ..m } } else { m })
     }
 
+    /// The OFDM modem of this level with the guard that the sender uses first.
     pub fn fast_wave(&self) -> Option<fast::Wave> {
-        self.fast_wave_guard(Guard::Medium)
+        self.fast_wave_guard(if matches!(self.wave, Wave::Ofdm { narrow: true, .. }) { Guard::Long } else { Guard::Medium })
     }
 
     /// The OFDM modem of this level with a guard option.
     pub fn fast_wave_guard(&self, guard: Guard) -> Option<fast::Wave> {
         match self.wave {
-            Wave::Ofdm { qam, clip_db } => Some(fast::Wave::ofdm(qam, Some(clip_db), guard)),
+            Wave::Ofdm { qam, clip_db, narrow } => Some(fast::Wave::ofdm_grid(qam, Some(clip_db), guard, narrow)),
             Wave::Dsss { .. } | Wave::Mfsk { .. } | Wave::Sofdm => None,
         }
     }
@@ -278,7 +329,7 @@ fn preamble(profile: Profile, level: usize) -> Preamble {
 }
 
 fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
-    let (sf, qpsk) = match LEVELS[level].wave {
+    let (sf, qpsk) = match levels(profile)[level].wave {
         Wave::Dsss { sf, qpsk } => (sf, qpsk),
         Wave::Ofdm { .. } | Wave::Mfsk { .. } | Wave::Sofdm => (1, false),
     };
@@ -411,11 +462,17 @@ pub struct Ack {
     pub turn: bool,
 }
 
-/// Chips of the pilot in the robust ACK (1.0 s) and in the fast ACK (0.26 s).
+/// Chips of the pilot in the robust ACK (1.0 s) and in the fast ACK (0.26 s; in
+/// the 500 profile 0.32 s).
 /// Measured on the fading channels: 4096 chips for the robust ACK gave less
 /// throughput than 2048 (DESIGN.md section 6).
-fn ack_chips(fast: bool) -> usize {
-    if fast { 512 } else { 2048 }
+fn ack_chips(profile: Profile, fast: bool) -> usize {
+    match (profile == Profile::P500, fast) {
+        (false, true) => 512,
+        (false, false) => 2048,
+        (true, true) => 128,
+        (true, false) => 384,
+    }
 }
 
 /// Probability that noise gives an ACK (draft).
@@ -428,8 +485,8 @@ fn ack_preamble(profile: Profile, fast: bool) -> Preamble {
 /// Which of `codes` an ACK or a turn burst has. On a channel that changes
 /// fast the long blocks find nothing: the short blocks then get a try.
 pub fn ack_code(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], fast: bool, flutter: bool) -> Option<u32> {
-    detect(pre, mf, s, codes, ack_chips(fast), ACK_P_FALSE)
-        .or_else(|| if flutter { detect_moved(pre, mf, s, codes, ack_chips(fast), ACK_P_FALSE).map(|x| x.0) } else { None })
+    detect(pre, mf, s, codes, ack_chips(pre.profile, fast), ACK_P_FALSE)
+        .or_else(|| if flutter { detect_moved(pre, mf, s, codes, ack_chips(pre.profile, fast), ACK_P_FALSE).map(|x| x.0) } else { None })
 }
 
 /// As `detect` with the short blocks, for a channel that changes fast. There
@@ -479,11 +536,11 @@ impl Ack {
     }
 
     /// All sequence numbers of one ACK class.
-    pub fn codes(fast: bool) -> Vec<u32> {
+    pub fn codes(profile: Profile, fast: bool) -> Vec<u32> {
         // Only the numbers with levels that exist: a shorter list is less work
         // and gives fewer false ACKs.
         let base = ACK_CODE + u32::from(fast) * ACK_SPAN;
-        let n = LEVELS.len() as u32;
+        let n = levels(profile).len() as u32;
         (base..base + ACK_SPAN).filter(|c| (c & 31) < n && (c >> 5 & 31) < n).collect()
     }
 
@@ -492,7 +549,7 @@ impl Ack {
     }
 
     pub fn burst(&self, profile: Profile, fast: bool) -> Vec<C32> {
-        tone(&ack_preamble(profile, fast), self.code(fast), ack_chips(fast))
+        tone(&ack_preamble(profile, fast), self.code(fast), ack_chips(profile, fast))
     }
 
     /// The ACK and the SNR at which it came in. `found` tells if the preamble
@@ -501,7 +558,7 @@ impl Ack {
         let pre = ack_preamble(profile, fast);
         let (mf, s) = acquire(&pre, rx)?;
         *found = Some(s.clone());
-        let code = ack_code(&pre, &mf, &s, &Ack::codes(fast), fast, flutter)?;
+        let code = ack_code(&pre, &mf, &s, &Ack::codes(profile, fast), fast, flutter)?;
         Some((Ack::from_code(code), s.snr_db))
     }
 }
@@ -558,7 +615,7 @@ impl Sender {
             profile,
             level,
             max_level: NO_LIMIT,
-            guard: Guard::Medium,
+            guard: if profile == Profile::P500 { Guard::Long } else { Guard::Medium },
             fixed_guard: None,
             span_ms: f32::NAN,
             doppler_hz: f32::NAN,
@@ -595,6 +652,10 @@ impl Sender {
         self.doppler_hz = if self.doppler_hz.is_nan() { s.doppler_hz } else { 0.75 * self.doppler_hz + 0.25 * s.doppler_hz };
         self.guard = match self.guard {
             _ if self.fixed_guard.is_some() => self.fixed_guard.unwrap(),
+            // The 500 profile: the long guard has the most carriers (21 x 23.4
+            // Hz). It was better than the medium guard on each channel tried
+            // (measured, `mm`, `md`, `nvis` and `lm` at 12 and 24 dB).
+            _ if self.profile == Profile::P500 => Guard::Long,
             Guard::Long if self.span_ms > LONG_OFF_MS => Guard::Long,
             _ if self.span_ms > LONG_ON_MS => Guard::Long,
             Guard::Short if self.doppler_hz > SHORT_OFF_HZ && fast => Guard::Short,
@@ -605,6 +666,10 @@ impl Sender {
 
     /// The channel figures of an earlier sender (a connect starts a new one).
     pub fn keep_channel(&mut self, old: &Sender) {
+        if old.span_ms.is_nan() {
+            self.fixed_guard = old.fixed_guard;
+            return;
+        }
         (self.guard, self.fixed_guard, self.span_ms, self.doppler_hz, self.heard_snr_db) = (old.guard, old.fixed_guard, old.span_ms, old.doppler_hz, old.heard_snr_db);
     }
 
@@ -650,7 +715,7 @@ impl Sender {
     /// way each time at one level: the receiver adds the soft bits of all bursts
     /// of one level.
     fn load(&mut self) {
-        let l = &LEVELS[self.level];
+        let l = &levels(self.profile)[self.level];
         let size = l.frame.payload_bytes();
         let waiting = self.queue.len();
         let (count, class) = *self.framed[self.level].get_or_insert_with(|| {
@@ -680,7 +745,7 @@ impl Sender {
             self.load();
             self.sent = true;
         }
-        let l = &LEVELS[self.level];
+        let l = &levels(self.profile)[self.level];
         let mut bits = Vec::with_capacity(self.codes.len() * l.frame_bits());
         for code in &self.codes {
             bits.extend(ring(self.rv, l.frame_bits(), code.len()).map(|i| code[i]));
@@ -710,7 +775,7 @@ impl Sender {
             None => modem(self.profile, self.level, code).modulate(&mixed),
             Some(wave) => {
                 // Preamble and header, then the OFDM symbols at the same mean power.
-                let mut tx = tone(&preamble(self.profile, self.level), code, HEADER_CHIPS);
+                let mut tx = tone(&preamble(self.profile, self.level), code, header_chips(self.profile));
                 let scale = 1.0 / (self.profile.sps() as f32).sqrt();
                 tx.extend(wave.modulate(&mixed).iter().map(|v| v * scale));
                 tx
@@ -764,6 +829,8 @@ impl Sender {
                 // The lowest MFSK level goes to the lowest level of all.
                 if self.misses >= 3 && !fixed_level && self.level > 0 {
                     self.level = match self.level {
+                        // No flutter levels: the fastest level with the robust preamble.
+                        l if !has_flutter(self.profile) && l >= FIRST_SHORT => FIRST_SHORT - 1,
                         FIRST_MFSK => 0,
                         l if (MFSK_FROM_LEVEL..FIRST_MFSK).contains(&l) => FIRST_MFSK,
                         l => l - 1,
@@ -790,7 +857,7 @@ fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits:
     let early = strong().min().unwrap_or(0).min(0) - 2;
     // The delay span of the same taps, with a margin, inside the guard.
     let span_ms = (strong_span_ms(s) + 0.5).min(wave.guard.guard_ms() - 0.5);
-    let head = (pre.chip_count() + HEADER_CHIPS) * sps + 2 * decarq_phy::pulse::SPAN * sps;
+    let head = (pre.chip_count() + header_chips(pre.profile)) * sps + 2 * decarq_phy::pulse::SPAN * sps;
     let start = s.origin as isize - (decarq_phy::pulse::SPAN * sps) as isize + early + head as isize;
     let len = wave.ofdm_len(nbits);
     if start < 0 || start as usize + len > rx.len() {
@@ -811,11 +878,11 @@ fn ofdm_part(wave: &fast::Wave, rx: &[C32], pre: &Preamble, s: &Sounding, nbits:
 
 /// The scrambling sequences of the data bursts after a preamble of one class.
 /// `kind`: 0 = DSSS, 1 = OFDM, 2 = MFSK.
-fn data_codes(short: bool, kind: u8) -> Vec<u32> {
-    let set = (0..LEVELS.len()).filter(move |&l| {
+fn data_codes(profile: Profile, short: bool, kind: u8) -> Vec<u32> {
+    let set = (0..levels(profile).len()).filter(move |&l| {
         short_pre(l) == short
             && kind
-                == match LEVELS[l].wave {
+                == match levels(profile)[l].wave {
                     Wave::Dsss { .. } => 0,
                     Wave::Ofdm { .. } => 1,
                     Wave::Mfsk { .. } | Wave::Sofdm => 2,
@@ -841,6 +908,7 @@ fn bits_in(total: usize, have: usize, len: impl Fn(usize) -> usize) -> usize {
 /// header, and the equalised symbols of the part that is in.
 #[derive(Clone, Debug)]
 pub struct Live {
+    pub profile: Profile,
     pub level: usize,
     pub guard: Guard,
     pub frames: usize,
@@ -853,6 +921,8 @@ pub struct Live {
 /// What the receiver measured on the last data burst, for a display.
 #[derive(Clone, Debug, Default)]
 pub struct DataReport {
+    /// The level counts in the table of this profile.
+    pub profile: Profile,
     pub level: usize,
     pub repeat: u8,
     pub frames: usize,
@@ -997,11 +1067,11 @@ impl Receiver {
     /// The level for the next new data: the highest one that the SNR permits.
     fn want_level(&self) -> u8 {
         let snr = self.snr_db - self.margin_db;
-        if self.flutter || flutter_limit(self.max_level) {
+        if has_flutter(self.profile) && (self.flutter || flutter_limit(self.max_level)) {
             let by_snr = (FIRST_MFSK..LEVELS.len()).rev().find(|&l| LEVELS[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
             return cap(by_snr, self.max_level, self.profile) as u8;
         }
-        let by_snr = LEVELS[..FIRST_MFSK].iter().rposition(|l| l.snr_db <= snr).unwrap_or(0);
+        let by_snr = levels(self.profile)[..FIRST_MFSK].iter().rposition(|l| l.snr_db <= snr).unwrap_or(0);
         // Among the OFDM levels, go up one level at a time: the SNR figure of a
         // burst with a hard clip does not reach far up. From an MFSK level, start
         // not above the first OFDM level.
@@ -1035,7 +1105,7 @@ impl Receiver {
         self.doppler_hz = if self.doppler_hz.is_nan() { doppler_hz } else { 0.5 * self.doppler_hz + 0.5 * doppler_hz };
         // A link that went to MFSK after misses stays there while the spread
         // is above the lower figure.
-        self.flutter = self.hold > 0 || self.doppler_hz > if self.flutter { FLUTTER_MISS_HZ.min(FLUTTER_OFF_HZ) } else { FLUTTER_ON_HZ };
+        self.flutter = has_flutter(self.profile) && (self.hold > 0 || self.doppler_hz > if self.flutter { FLUTTER_MISS_HZ.min(FLUTTER_OFF_HZ) } else { FLUTTER_ON_HZ });
     }
 
     /// A burst that the receiver found but could not read. Two of them in
@@ -1051,7 +1121,7 @@ impl Receiver {
     /// As `note_miss`, for a burst that the receiver read but did not decode.
     fn miss(&mut self) {
         self.misses = self.misses.saturating_add(1);
-        if self.misses >= 2 && self.doppler_hz > FLUTTER_MISS_HZ {
+        if self.misses >= 2 && self.doppler_hz > FLUTTER_MISS_HZ && has_flutter(self.profile) {
             self.flutter = true;
         }
     }
@@ -1086,7 +1156,8 @@ impl Receiver {
         // one of the level that it asked for first. A burst counts as found with
         // the wrong preamble too; the scrambling sequence then does not show.
         // An MFSK burst has the tone pattern, not a preamble.
-        if let Ok(f) = hop::find(rx)
+        if has_flutter(self.profile)
+            && let Ok(f) = hop::find(rx)
             && let Tried::Data { fast } = self.try_flutter(rx, &f)
         {
             return Some((self.reply(), fast));
@@ -1162,17 +1233,17 @@ impl Receiver {
         if !short && !self.stream {
             self.note_doppler(s.doppler_hz);
         }
-        let codes_of = |kind: u8| data_codes(short, kind);
+        let codes_of = |kind: u8| data_codes(self.profile, short, kind);
         // An OFDM burst has a pilot-only header. A DSSS burst has its pilot
         // under the data, through the burst.
         let at = s.clone();
         let header = codes_of(1);
-        let mut code = if header.is_empty() { None } else { detect(pre, mf, s, &header, HEADER_CHIPS, HEADER_P_FALSE) };
+        let mut code = if header.is_empty() { None } else { detect(pre, mf, s, &header, header_chips(self.profile), HEADER_P_FALSE) };
         let s = &at;
         if code.is_none() {
             let mut list = codes_of(0);
             list.extend_from_slice(extra);
-            code = identify(pre, mf, s, &list, 6000).filter(|x| x.1 >= 1.25).map(|x| x.0);
+            code = identify(pre, mf, s, &list, name_chips(self.profile)).filter(|x| x.1 >= 1.25).map(|x| x.0);
         }
         let Some(code) = code else { return Tried::No };
         if extra.contains(&code) {
@@ -1199,11 +1270,8 @@ impl Receiver {
     /// Takes a burst in. Gives the SNR from the pilots of an OFDM burst.
     fn take(&mut self, rx: &[C32], pre: &Preamble, mf: &[C32], s: &Sounding, code: u32, hop: Option<&hop::Found>) -> Option<f32> {
         let (level, seq, rv) = ((code >> 4 & 31) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
-        if level >= LEVELS.len() {
-            return None;
-        }
+        let l = levels(self.profile).get(level)?;
         self.last_level = level;
-        let l = &LEVELS[level];
         let frame = Frame::new(l.frame, l.frame_bits());
         let total = frame.code_bits().1;
         let class = (code >> 10 & 3) as u8;
@@ -1214,7 +1282,7 @@ impl Receiver {
             // stream, the answer must wait for the end of the burst, or it
             // goes out while the other station still sends.
             let sps = pre.profile.sps();
-            let head = (pre.chip_count() + HEADER_CHIPS + decarq_phy::pulse::SPAN) * sps;
+            let head = (pre.chip_count() + header_chips(self.profile) + decarq_phy::pulse::SPAN) * sps;
             let end = s.origin
                 + match (l.fast_wave_guard(guard_of(code)), l.mfsk()) {
                     (Some(wave), _) => head + wave.ofdm_len(nbits),
@@ -1280,7 +1348,7 @@ impl Receiver {
             Some(wave) => {
                 let Some((llr, snr, points)) = ofdm_part(&wave, rx, pre, s, nbits) else {
                     let sps = pre.profile.sps();
-                    self.need = s.origin + (pre.chip_count() + HEADER_CHIPS + decarq_phy::pulse::SPAN) * sps + wave.ofdm_len(nbits);
+                    self.need = s.origin + (pre.chip_count() + header_chips(self.profile) + decarq_phy::pulse::SPAN) * sps + wave.ofdm_len(nbits);
                     self.cut_short = true;
                     return None;
                 };
@@ -1324,6 +1392,7 @@ impl Receiver {
         // For a display: the wrong code bits of this burst, in the frames that
         // decoded.
         let mut report = DataReport {
+            profile: self.profile,
             level,
             repeat: rv,
             frames,
@@ -1357,7 +1426,8 @@ impl Receiver {
                     Some(if (bit == 0) == (w == 0) { 1.0 } else { -1.0 })
                 })
                 .collect();
-            let per = (DSSS_BLOCK_CHIPS / sf).max(1);
+            // A quarter of the chips in the 500 profile, for enough points.
+            let per = (if self.profile == Profile::P500 { DSSS_BLOCK_CHIPS / 4 } else { DSSS_BLOCK_CHIPS } / sf).max(1);
             report.points = dsss_blocks(&report.points, &sign, qpsk, per);
             report.block_chips = per * sf;
         }
@@ -1398,7 +1468,9 @@ pub struct Looker {
 
 impl Looker {
     pub fn look(self, rx: &[C32]) -> Option<Live> {
-        if let Ok(f) = hop::find(rx) {
+        if has_flutter(self.profile)
+            && let Ok(f) = hop::find(rx)
+        {
             let w = u32::from(f.word);
             if w >> 11 != 0 {
                 return None;
@@ -1407,11 +1479,11 @@ impl Looker {
                 7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
                 c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
             };
-            let l = LEVELS.get(level)?;
+            let l = levels(self.profile).get(level)?;
             let frames = frames_of(l, (w >> 5 & 3) as u8);
             let total = frames * l.frame_bits();
             let have = rx.len().saturating_sub(f.body);
-            let mut live = Live { level, guard, frames, repeat: (w & 3) as u8, points: Vec::new(), bits: (0, total) };
+            let mut live = Live { profile: self.profile, level, guard, frames, repeat: (w & 3) as u8, points: Vec::new(), bits: (0, total) };
             if let Some(m) = l.mfsk_guard(guard) {
                 let nb = bits_in(total, have, |b| m.burst_len(b));
                 if nb > 0 {
@@ -1435,18 +1507,18 @@ impl Looker {
             if short && longer(&pre, &mf, &s) {
                 continue;
             }
-            let ofdm = data_codes(short, 1);
-            let code = if ofdm.is_empty() { None } else { detect(&pre, &mf, &s, &ofdm, HEADER_CHIPS, HEADER_P_FALSE) }
-                .or_else(|| identify(&pre, &mf, &s, &data_codes(short, 0), 6000).filter(|x| x.1 >= 1.25).map(|x| x.0))?;
+            let ofdm = data_codes(self.profile, short, 1);
+            let code = if ofdm.is_empty() { None } else { detect(&pre, &mf, &s, &ofdm, header_chips(self.profile), HEADER_P_FALSE) }
+                .or_else(|| identify(&pre, &mf, &s, &data_codes(self.profile, short, 0), name_chips(self.profile)).filter(|x| x.1 >= 1.25).map(|x| x.0))?;
             let level = (code >> 4 & 31) as usize;
-            let l = LEVELS.get(level)?;
+            let l = levels(self.profile).get(level)?;
             let frames = frames_of(l, (code >> 10 & 3) as u8);
             let total = frames * l.frame_bits();
             let guard = guard_of(code);
-            let mut live = Live { level, guard, frames, repeat: (code & 3) as u8, points: Vec::new(), bits: (0, total) };
+            let mut live = Live { profile: self.profile, level, guard, frames, repeat: (code & 3) as u8, points: Vec::new(), bits: (0, total) };
             let sps = pre.profile.sps();
             if let Some(wave) = l.fast_wave_guard(guard) {
-                let head = (pre.chip_count() + HEADER_CHIPS + 2 * decarq_phy::pulse::SPAN) * sps;
+                let head = (pre.chip_count() + header_chips(self.profile) + 2 * decarq_phy::pulse::SPAN) * sps;
                 let have = rx.len().saturating_sub(s.origin + head);
                 let nb = bits_in(total, have, |b| wave.ofdm_len(b));
                 if nb > 0
@@ -1495,9 +1567,11 @@ mod tests {
     fn the_ack_carries_its_three_fields_at_minus_12_db() {
         let model = decarq_chan::model("awgn").unwrap();
         for (n, ack) in [Ack { expect: 3, level: 5, got_level: 2, turn: false }, Ack { expect: 0, level: 0, got_level: 0, turn: true }, Ack { expect: 1, level: 12, got_level: 4, turn: false }].iter().enumerate() {
-            let rx = pass(&ack.burst(Profile::P2400, false), &model, -12.0, 20.0, 40 + n as u64);
-            let mut found = None;
-            assert_eq!(Ack::receive(Profile::P2400, &rx, false, false, &mut found).map(|x| x.0), Some(*ack));
+            for profile in [Profile::P2400, Profile::P500] {
+                let rx = pass(&ack.burst(profile, false), &model, -12.0, 20.0, 40 + n as u64);
+                let mut found = None;
+                assert_eq!(Ack::receive(profile, &rx, false, false, &mut found).map(|x| x.0), Some(*ack));
+            }
         }
     }
 
@@ -1528,6 +1602,35 @@ mod tests {
             let theory = (1.0 / (snr * rep.block_chips as f32)).sqrt();
             println!("level {} SF{sf}: {} blocks of {} chips, mean {:.2}{:+.2}i, spread {spread:.2} (theory {theory:.2})", level + 1, rep.points.len(), rep.block_chips, mean.re, mean.im);
             assert!((mean - C32::new(1.0, 0.0)).norm() < 0.25 && spread < 1.4 * theory, "level {}: mean {mean} spread {spread} theory {theory}", level + 1);
+        }
+    }
+
+    /// Each burst of the 500 profile stays in its band, the rate goes up with
+    /// each level, and a flutter level as the limit is no limit there.
+    #[test]
+    fn the_narrow_bursts_stay_in_500_hz() {
+        let p = Profile::P500;
+        let rates: Vec<f64> = levels(p).iter().map(|l| l.net_rate(p)).collect();
+        assert!(rates.windows(2).all(|w| w[1] > w[0]), "{rates:?}");
+        assert_eq!(cap(NO_LIMIT, LEVELS.len() - 1, p), NO_LIMIT);
+        for level in 0..levels(p).len() {
+            let mut tx = Sender::new(p, level);
+            tx.push(&(0..4000).map(|i| stream_byte(3, i)).collect::<Vec<u8>>());
+            let burst = tx.burst();
+            // Blocks of 4096 samples with a window, so the cut does not add
+            // side lobes: 2.9 Hz for each bin.
+            let mut bins = vec![0f64; 4096];
+            for part in burst.as_chunks::<4096>().0 {
+                let mut x: Vec<C32> = part.iter().enumerate().map(|(i, v)| v * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 4096.0).cos())).collect();
+                fast::fft(&mut x, false);
+                bins.iter_mut().zip(&x).for_each(|(b, v)| *b += f64::from(v.norm_sqr()));
+            }
+            let outside = |hz: f64| {
+                let out: f64 = bins.iter().enumerate().filter(|&(i, _)| (if i < 2048 { i as f64 } else { i as f64 - 4096.0 } * decarq_core::FS / 4096.0).abs() > hz).map(|x| x.1).sum();
+                10.0 * (out / bins.iter().sum::<f64>()).log10()
+            };
+            println!("level {}: {:.2} s, outside 500 Hz {:.1} dB, outside 660 Hz {:.1} dB", level + 1, burst.len() as f64 / decarq_core::FS, outside(250.0), outside(330.0));
+            assert!(outside(250.0) < -20.0 && outside(330.0) < -45.0, "level {}", level + 1);
         }
     }
 
@@ -1582,8 +1685,8 @@ mod tests {
                 let (mf, s) = acquire(&pre, &rx).unwrap();
                 let mut points = decarq_phy::probe::period_points(&pre, &mf, &s);
                 assert_eq!(points.len(), pre.periods());
-                let pilot = decarq_phy::dsss::pilot_points(&pre, &mf, &s, ack.code(fast), ack_chips(fast), 64).unwrap();
-                assert_eq!(pilot.len(), ack_chips(fast) / 64);
+                let pilot = decarq_phy::dsss::pilot_points(&pre, &mf, &s, ack.code(fast), ack_chips(Profile::P2400, fast), 64).unwrap();
+                assert_eq!(pilot.len(), ack_chips(Profile::P2400, fast) / 64);
                 points.extend(pilot);
                 let far = points.iter().map(|z| (C32::new(z.re.signum(), 0.0) - z).norm()).sum::<f32>() / points.len() as f32;
                 println!("{key} {snr} dB fast {fast}: {} points, mean distance {far:.3}", points.len());

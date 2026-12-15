@@ -169,15 +169,20 @@ pub fn run(model: &decarq_chan::Model, snr_db: f32, messages: &[(usize, usize)],
 /// As `run`, with stations on slow processors: each burst of station `i` goes
 /// out `late[i]` seconds after its time.
 pub fn run_late(model: &decarq_chan::Model, snr_db: f32, messages: &[(usize, usize)], seed: u64, max_s: f64, late: [f64; 2]) -> StreamRun {
+    run_width(decarq_core::Profile::P2400, model, snr_db, messages, seed, max_s, late)
+}
+
+/// As `run_late`, for a call of a width. The other station has the 2400 Hz
+/// width selected, so it must find the width of the call.
+pub fn run_width(profile: decarq_core::Profile, model: &decarq_chan::Model, snr_db: f32, messages: &[(usize, usize)], seed: u64, max_s: f64, late: [f64; 2]) -> StreamRun {
     use crate::station::{Control, Kind};
     use decarq_chan::{Channel, Noise};
     use decarq_core::{Profile, power};
     use std::collections::VecDeque;
 
     const TICK: usize = 1200;
-    let profile = Profile::P2400;
     let calls = crate::sim::CALLS;
-    let mut st = [Station::new(profile, calls[0]).unwrap(), Station::new(profile, calls[1]).unwrap()];
+    let mut st = [Station::new(profile, calls[0]).unwrap(), Station::new(Profile::P2400, calls[1]).unwrap()];
     let mut ear = [Listener::new(), Listener::new()];
     let mut chan = [Channel::new(model, seed), Channel::new(model, seed ^ 0xBAC0)];
     let ref_power = power(&Control { kind: Kind::Connect, level: 0, to: calls[1].into(), from: calls[0].into() }.burst(profile));
@@ -289,6 +294,17 @@ mod tests {
         println!("{:.0} s, {:#?}", r.seconds, r.log);
         assert!(r.right, "{:?}", r.delivered);
         assert!(!r.log.iter().any(|l| l.contains("DATA level 2") || l.contains("DATA level 16")), "{:#?}", r.log);
+    }
+
+    /// A call in the 500 Hz width. The other station has the 2400 Hz width
+    /// selected: it finds the width of the call.
+    #[test]
+    fn a_narrow_call_finds_a_wide_station() {
+        let model = decarq_chan::model("mq").unwrap();
+        let r = run_width(decarq_core::Profile::P500, &model, 12.0, &[(0, 1500), (1, 600)], 2, 400.0, [0.0; 2]);
+        println!("{:.0} s, {:#?}", r.seconds, r.log);
+        assert!(r.connected && r.closed && r.right && r.delivered == [600, 1500], "{:?} {:#?}", r.delivered, r.log);
+        assert_eq!(r.overlaps, 0, "{:#?}", r.log);
     }
 
     /// The other station answers late, as on a slow processor (Arclamp: "the

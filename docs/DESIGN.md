@@ -1631,3 +1631,88 @@ station calculated the power of the full burst again for each part, after the
 sound started, and the thread lost parts of a sample at each step. Both are
 now done one time, before the sound starts. The picture is now about 0.13 s
 from the sound.
+
+## The 500 Hz width
+
+The calling station selects the width: 500 or 2400 Hz. A station that waits
+listens for calls in the two widths. It answers in the width of the call.
+Each burst of the link then has that width.
+
+### Levels
+
+The table has 15 levels. The rates are net rates from the simulator
+(`decarq levels --profile 500`). The SNR is in 2400 Hz, as for all figures.
+
+| Level | Waveform | Payload, bit/s | Select at, dB |
+|---|---|---|---|
+| 1 | DSSS BPSK SF4 | 19 | -14 |
+| 2, 3 | DSSS BPSK SF2 | 45, 91 | -13, -11 |
+| 4 to 6 | DSSS QPSK SF2 | 194, 221, 258 | -7, -5.5, -4 |
+| 7, 8 | OFDM QPSK, 8PSK | 440, 494 | -2, -0.5 |
+| 9, 10 | OFDM 16QAM, 32QAM | 674, 844 | 1, 4 |
+| 11 to 13 | OFDM 64QAM | 987, 1348, 1620 | 6, 9, 11.5 |
+| 14, 15 | OFDM 256QAM | 1802, 2168 | 13.5, 16.5 |
+
+There are no flutter levels (MFSK, OFDM-S) in this width. On a flutter path,
+use 2400 Hz.
+
+- DSSS uses 400 chip/s with a roll-off of 0.25: 500 Hz (derived).
+- OFDM has 21 carriers, 23.4 Hz apart, with the long guard (8 ms).
+- A filter of its own keeps the OFDM signal in the band: flat to 245 Hz from the centre, stop band from 325 Hz.
+- The power more than 330 Hz from the centre is -50 dB or less for each level (measured, the test `the_narrow_bursts_stay_in_500_hz`).
+
+The long guard is the only one in this width. It has the most carriers, and
+it was the best on each channel (measured, bit/s at 12 and 24 dB):
+
+| Channel | Short | Medium | Long |
+|---|---|---|---|
+| `mm` | 260, 548 | 367, 857 | 497, 923 |
+| `md` | 25, 9 | 357, 570 | 453, 695 |
+| `nvis` | 0, 0 | 0, 0 | 519, 756 |
+| `lm` | 18, 18 | 377, 546 | 442, 596 |
+
+### Measured: throughput with rate control
+
+`decarq arq`, 900 s for each figure, seed 9, bit/s. The figures include the
+ACKs and the pauses.
+
+| Channel | Width | -6 dB | 2 dB | 10 dB | 18 dB | 26 dB |
+|---|---|---|---|---|---|---|
+| `awgn` | 500 | 140 | 413 | 815 | 1336 | 1352 |
+| `awgn` | 2400 | 135 | 676 | 2220 | 4513 | 7352 |
+| `mq` | 500 | 34 | 146 | 400 | 690 | 917 |
+| `mq` | 2400 | 41 | 287 | 1331 | 2902 | 5488 |
+| `mm` | 500 | 38 | 137 | 489 | 755 | 935 |
+| `mm` | 2400 | 47 | 367 | 1539 | 2831 | 5197 |
+| `md` | 500 | 24 | 120 | 382 | 714 | 788 |
+| `nvis` | 500 | 45 | 144 | 439 | 619 | 773 |
+
+At the same total power, 500 Hz does not reach further than 2400 Hz. Its
+advantage is the width: it fits in a narrow segment and a narrow filter, and
+it avoids more of the interference.
+
+Full sessions (`decarq stream --profile 500`, 1500 and 800 bytes, 6 runs, a
+called station with 2400 Hz selected) took these mean times:
+
+- 6 dB: 83 s on `mq`, 73 s on `mm`.
+- 20 dB: 46 s on `mq`, 46 s on `mm`.
+- -6 dB: 9 of 11 runs were complete in the limit of 600 s.
+
+Two station windows on audio cables sent 12 000 bytes in 81 s with no repeat.
+The 2400 Hz width took 17 s.
+
+### False paths in the short preamble
+
+The code of this width has 31 chips. The sign changes in the tail of the short
+preamble gave false paths about 16 dB below the true path. On an audio cable
+the window showed a delay span of 44 ms. A response after the main path holds
+a part of the next period, and a response before it holds a part of the
+previous one. Each side now uses only the periods where that neighbour has the
+same sign. The span is now 0 ms on `awgn` and 7 ms on `nvis` (measured).
+
+### Load
+
+The receiver looks for the two preambles while it waits. The matched filter of
+this width has 601 taps, so the filters now use sums of 8 lanes for the vector
+instructions of the processor. A 500 Hz session at 20 dB takes about 0.18 of
+one processor core (measured on a Ryzen 7 9800X3D), and 2400 Hz takes 0.08.

@@ -10,7 +10,7 @@ use crate::engine::{Cmd, Fall, Handle, ROWS, View, blank_view};
 use crate::monitor::{self, Feed, Shared};
 use crate::ptt::{Method, Ptt};
 use crate::settings::Settings;
-use decarq_core::{C32, FS, Profile, power};
+use decarq_core::{C32, FS, power};
 use decarq_link::station::{State, Station};
 use decarq_link::stream::Listener;
 use std::collections::VecDeque;
@@ -54,8 +54,7 @@ impl Settings {
 }
 
 fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Arc<Shared>) -> Result<(), String> {
-    let profile = Profile::P2400;
-    let mut st = Station::new(profile, &cfg.call).ok_or_else(|| format!("{:?} is not a callsign that the modem can send", cfg.call))?;
+    let mut st = Station::new(cfg.width, &cfg.call).ok_or_else(|| format!("{:?} is not a callsign that the modem can send", cfg.call))?;
     let input = Input::open((!cfg.input.is_empty()).then_some(cfg.input.as_str()))?;
     let radio = Shared::radio(cfg.drive);
     let (_out, out_name) = monitor::open(radio.clone(), (!cfg.output.is_empty()).then_some(cfg.output.as_str()))?;
@@ -123,7 +122,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
             match cmd.try_recv() {
                 Ok(Cmd::Connect(to)) => {
                     if st.connect(&to, now) {
-                        log(now, format!("{} calls {to}", cfg.call));
+                        log(now, format!("{} calls {to}, {} Hz", cfg.call, st.link_width().name()));
                         view.lock().unwrap().far = to;
                     } else {
                         log(now, format!("cannot call {to:?}"));
@@ -131,6 +130,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 }
                 Ok(Cmd::Disconnect) => st.disconnect(now),
                 Ok(Cmd::Limit(out, inn)) => st.limit(out, inn),
+                Ok(Cmd::Width(width)) => st.set_width(width),
                 // The radio changes frequency only while it does not send.
                 Ok(Cmd::Tune(hz)) => tune = Some(hz),
                 Ok(Cmd::Send(text)) => {
@@ -175,11 +175,12 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 match c {
                     crate::host::HostCmd::Connect(to) => {
                         if st.connect(&to, now) {
-                            log(now, format!("{} calls {to}", cfg.call));
+                            log(now, format!("{} calls {to}, {} Hz", cfg.call, st.link_width().name()));
                             view.lock().unwrap().far = to;
                         }
                     }
                     crate::host::HostCmd::Disconnect => st.disconnect(now),
+                    crate::host::HostCmd::Width(width) => st.set_width(width),
                 }
             }
             if st.connected() {
@@ -319,6 +320,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
             let mut v = view.lock().unwrap();
             v.time = now;
             v.state = st.state;
+            v.width = st.link_width();
             v.levels = st.levels();
             v.heard = st.heard.clone();
             v.report = st.report().cloned();

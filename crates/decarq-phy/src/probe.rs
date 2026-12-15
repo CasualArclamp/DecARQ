@@ -387,6 +387,7 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     // periods with +1 neighbours on each side go into the measurement: there the
     // periodic autocorrelation of the code is ideal at all delays.
     let mut g: Vec<Vec<C32>> = Vec::with_capacity(w);
+    let mut period_of: Vec<usize> = Vec::with_capacity(w);
     // A short preamble has too few such periods: there all periods go in, and the
     // sign changes of the tail put a floor about 20 dB under the paths.
     let (from, to) = if w >= 8 { (1, w - 1) } else { (0, total) };
@@ -401,15 +402,36 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
         let im = median(&h.iter().map(|v| v.im).collect::<Vec<_>>());
         h.iter_mut().for_each(|v| *v -= C32::new(re, im));
         g.push(h);
+        period_of.push(p);
     }
     let used = g.len();
     if used == 0 {
         return None;
     }
     let mut pdp: Vec<f32> = (0..n).map(|i| g.iter().map(|h| h[i].norm_sqr()).sum::<f32>() / used as f32).collect();
+    let mut averaged = used;
+    if w < 8 && pre.profile == Profile::P500 {
+        // The code of 31 chips is short: the products of the sign changes are
+        // about 16 dB under the path, and they counted as paths (measured on an
+        // audio cable: a delay span of 44 ms). A response after the strongest
+        // path holds a part of the next period, a response before it a part of
+        // the previous one. So each side uses only the periods where that
+        // neighbour has the same sign.
+        let main = (0..n).max_by(|&a, &b| pdp[a].total_cmp(&pdp[b])).unwrap();
+        let alike = |p: usize, next: bool| if next { signs.get(p + 1) } else { p.checked_sub(1).map(|b| &signs[b]) } == Some(&signs[p]);
+        let side = |next: bool| -> Vec<usize> { (0..used).filter(|&k| alike(period_of[k], next)).collect() };
+        let (before, after) = (side(false), side(true));
+        if !before.is_empty() && !after.is_empty() {
+            averaged = before.len().min(after.len());
+            for (i, o) in pdp.iter_mut().enumerate().filter(|&(i, _)| i != main) {
+                let rows = if i > main { &after } else { &before };
+                *o = rows.iter().map(|&k| g[k][i].norm_sqr()).sum::<f32>() / rows.len() as f32;
+            }
+        }
+    }
     let v = median(&pdp);
     let top = pdp.iter().cloned().fold(0f32, f32::max) - v;
-    let limit = (5.0 * v / (used as f32).sqrt()).max(0.03 * top);
+    let limit = (5.0 * v / (averaged as f32).sqrt()).max(0.03 * top);
     let profile: Vec<f32> = pdp.iter().map(|p| p - v).collect();
 
     // ---- 5. Paths. Take the strongest sample, remove the pulse lobe of that path

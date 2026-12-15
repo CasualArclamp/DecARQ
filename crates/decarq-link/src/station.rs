@@ -14,7 +14,7 @@
 //! The station has no clock of its own: the caller gives it the time, asks
 //! it for a burst at its deadline, and gives it what the radio heard.
 
-use crate::{Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, flutter_burst, hop_sounding, shuffle};
+use crate::{Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, flutter_burst, has_flutter, hop_sounding, levels, name_chips, shuffle};
 use decarq_phy::hop;
 use decarq_phy::mfsk::Mfsk;
 use decarq_core::{C32, FS, Profile};
@@ -73,6 +73,8 @@ const TURN_CODE: u32 = 32768;
 const CTRL_CODE: u32 = 32768 + 256;
 /// A control burst is two tiny frames, with the spread factor of level 1.
 const CTRL_SF: usize = 12;
+/// The same in the 500 profile (3.8 s on the air; 4.1 s in the 2400 profile).
+const CTRL_SF_NARROW: usize = 2;
 const CTRL_BITS: usize = 256;
 /// The MFSK body of a control frame: the tones of level 16.
 const CTRL_MFSK: Mfsk = Mfsk::new(32, 64);
@@ -144,7 +146,7 @@ impl Control {
     }
 
     fn modem(profile: Profile, code: u32) -> Dsss {
-        Dsss { pre: Preamble::connect(profile), sf: CTRL_SF, qpsk: false, code }
+        Dsss { pre: Preamble::connect(profile), sf: if profile == Profile::P500 { CTRL_SF_NARROW } else { CTRL_SF }, qpsk: false, code }
     }
 
     /// Seconds on the air.
@@ -200,8 +202,8 @@ impl Control {
     }
 
     /// Sequence numbers of some kinds.
-    fn codes(kinds: &[Kind]) -> Vec<u32> {
-        kinds.iter().flat_map(|&k| (0..crate::LEVELS.len() as u8).map(move |l| Control::code(k, l))).collect()
+    fn codes(profile: Profile, kinds: &[Kind]) -> Vec<u32> {
+        kinds.iter().flat_map(|&k| (0..levels(profile).len() as u8).map(move |l| Control::code(k, l))).collect()
     }
 
     /// The frames of a burst with a known sequence number.
@@ -223,7 +225,7 @@ impl Control {
     pub fn receive(profile: Profile, rx: &[C32], kinds: &[Kind]) -> Option<(Control, f32)> {
         let pre = Preamble::connect(profile);
         let (mf, s) = acquire(&pre, rx)?;
-        let (code, ratio) = identify(&pre, &mf, &s, &Control::codes(kinds), 6000)?;
+        let (code, ratio) = identify(&pre, &mf, &s, &Control::codes(profile, kinds), name_chips(profile))?;
         (ratio >= 1.25).then(|| Control::read(profile, code, &mf, &s)).flatten().map(|c| (c.0, s.snr_db))
     }
 }
@@ -297,7 +299,11 @@ pub enum Seen {
 }
 
 pub struct Station {
+    /// The width of the present link. An idle station looks for calls of each
+    /// width in turn.
     profile: Profile,
+    /// The width for the next call from this station.
+    width: Profile,
     pub call: String,
     pub peer: String,
     pub state: State,
@@ -348,6 +354,7 @@ impl Station {
         pack_call(call)?;
         Some(Station {
             profile,
+            width: profile,
             call: call.trim().to_ascii_uppercase(),
             peer: String::new(),
             state: State::Idle,
@@ -410,11 +417,27 @@ impl Station {
         if self.state != State::Idle || pack_call(to).is_none() {
             return false;
         }
+        self.profile = self.width;
         self.reset(to);
         self.state = State::Calling;
         self.connect_tries = 0;
         self.deadline = Some(now);
         true
+    }
+
+    /// The width for the next call from this station. The width of a link that
+    /// is up does not change. A call from another station comes in at its width
+    /// (Arclamp: "Caller selects").
+    pub fn set_width(&mut self, width: Profile) {
+        self.width = width;
+        if self.state == State::Idle && self.reply.is_none() {
+            self.profile = width;
+        }
+    }
+
+    /// The width of the link, or of the next call when there is none.
+    pub fn link_width(&self) -> Profile {
+        self.profile
     }
 
     pub fn connected(&self) -> bool {
@@ -536,7 +559,7 @@ impl Station {
     }
 
     fn ack_seconds(&self, fast: bool) -> f64 {
-        (ack_preamble(self.profile, fast).chip_count() + ack_chips(fast)) as f64 / self.profile.chip_rate()
+        (ack_preamble(self.profile, fast).chip_count() + ack_chips(self.profile, fast)) as f64 / self.profile.chip_rate()
     }
 
     /// The burst for the present deadline, with a name for a log. `None`: the
@@ -574,7 +597,7 @@ impl Station {
                     }
                     self.tries += 1;
                     self.connect_tries += 1;
-                    self.flutter_ctrl = mfsk_try(self.tries);
+                    self.flutter_ctrl = has_flutter(self.profile) && mfsk_try(self.tries);
                     let burst = self.control(Kind::Connect, 0);
                     let wait = answer + Control::seconds(self.profile).max(burst.len() as f64 / FS);
                     (if self.flutter_ctrl { "CONNECT MFSK" } else { "CONNECT" }.to_string(), burst, Wait::After(wait))
@@ -653,7 +676,7 @@ impl Station {
     fn offer(&mut self) -> (String, Vec<C32>, Wait) {
         let fast = self.last_snr >= FAST_ACK_SNR_DB;
         let code = TURN_CODE + (u32::from(fast) << 5 | u32::from(self.rx.reply().level));
-        ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(fast)), Wait::After(OFFER_WAIT_S + self.slack - SLACK_MIN_S))
+        ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(self.profile, fast)), Wait::After(OFFER_WAIT_S + self.slack - SLACK_MIN_S))
     }
 
     /// What the radio heard, and the time at which it ended.
@@ -682,6 +705,28 @@ impl Station {
     /// With `last` false, a burst that the station cannot read yet changes
     /// nothing: the caller gives the samples again when there are more.
     pub fn hear_stream(&mut self, rx: &[C32], end: f64, last: bool) -> Seen {
+        if self.state != State::Idle || self.reply.is_some() {
+            return self.hear_width(rx, end, last);
+        }
+        // An idle station does not know the width of the next call. The wide
+        // one goes first: its tone pattern gives the length of a burst.
+        let mut seen = Seen::Nothing;
+        for width in [Profile::P2400, Profile::P500] {
+            self.profile = width;
+            match self.hear_width(rx, end, last) {
+                Seen::Read => return Seen::Read,
+                Seen::Preamble => seen = Seen::Preamble,
+                Seen::Nothing => {}
+            }
+            if self.rx.need > 0 {
+                break;
+            }
+        }
+        self.profile = self.width;
+        seen
+    }
+
+    fn hear_width(&mut self, rx: &[C32], end: f64, last: bool) -> Seen {
         self.rx.stream = !last;
         self.rx.need = 0;
         let short_first = match self.state {
@@ -701,6 +746,7 @@ impl Station {
         let found = self.found.take().filter(|f| !last && f.0 <= rx.len());
         // A burst with the tone pattern: MFSK data or an MFSK control burst.
         let pattern = match found {
+            _ if !has_flutter(self.profile) => Err(0),
             Some((_, false)) => Err(0),
             Some((n, true)) => hop::find(&rx[..n]),
             None => hop::find(rx),
@@ -856,16 +902,16 @@ impl Station {
         // The bursts with a pilot only: the ACK and the turn burst.
         let mut tones = Vec::new();
         if self.state == State::Sending && self.awaiting_ack && short == self.tx.fast_ack {
-            tones = Ack::codes(short);
+            tones = Ack::codes(self.profile, short);
         }
         if self.connected() {
             let base = TURN_CODE + (u32::from(short) << 5);
-            tones.extend(base..base + crate::LEVELS.len() as u32);
+            tones.extend(base..base + levels(self.profile).len() as u32);
         }
         if !tones.is_empty()
             && let Some(code) = crate::ack_code(pre, mf, s, &tones, short, self.tx.flutter() || self.rx.flutter())
         {
-            self.control_points = decarq_phy::dsss::pilot_points(pre, mf, s, code, crate::ack_chips(short), ACK_BLOCK).unwrap_or_default();
+            self.control_points = decarq_phy::dsss::pilot_points(pre, mf, s, code, ack_chips(self.profile, short), if self.profile == Profile::P500 { ACK_BLOCK / 4 } else { ACK_BLOCK }).unwrap_or_default();
             return Some(if code >= TURN_CODE { Event::Turn((code & 31) as u8) } else { Event::Ack(Ack::from_code(code)) });
         }
         // Control frames have the long preamble.
@@ -874,7 +920,7 @@ impl Station {
             State::Calling => &[Kind::Accept],
             _ => &[Kind::Disconnect],
         };
-        let control = if short { Vec::new() } else { Control::codes(kinds) };
+        let control = if short { Vec::new() } else { Control::codes(self.profile, kinds) };
         let code = if matches!(self.state, State::Offering | State::Receiving) {
             match self.rx.try_data(rx, short, pre, mf, s, &control) {
                 Tried::Data { fast } => return Some(Event::Data { fast }),
@@ -885,7 +931,7 @@ impl Station {
         } else if short {
             None
         } else {
-            identify(pre, mf, s, &control, 6000).filter(|x| x.1 >= 1.25).map(|x| x.0)
+            identify(pre, mf, s, &control, name_chips(self.profile)).filter(|x| x.1 >= 1.25).map(|x| x.0)
         };
         if let Some(code) = code {
             let (control, points) = Control::read(self.profile, code, mf, s)?;
@@ -1011,22 +1057,24 @@ mod tests {
     fn a_control_burst_carries_the_callsigns_at_minus_12_db() {
         let model = decarq_chan::model("awgn").unwrap();
         let c = Control { kind: Kind::Accept, level: 9, to: "AB1CDE".into(), from: "XY9ZZZ/P".into() };
-        for seed in 0..5 {
-            let rx = pass(&c.burst(Profile::P2400), &model, -12.0, 30.0, 60 + seed);
-            assert_eq!(Control::receive(Profile::P2400, &rx, &[Kind::Accept, Kind::Disconnect]).map(|x| x.0), Some(c.clone()));
+        for (profile, seed) in [Profile::P2400, Profile::P500].into_iter().flat_map(|p| (0..5).map(move |s| (p, s))) {
+            let rx = pass(&c.burst(profile), &model, -12.0, 30.0, 60 + seed);
+            assert_eq!(Control::receive(profile, &rx, &[Kind::Accept, Kind::Disconnect]).map(|x| x.0), Some(c.clone()));
         }
     }
 
     #[test]
     fn no_data_burst_is_longer_than_the_wait_of_a_turn_offer() {
-        for level in 0..LEVELS.len() {
-            for guard in decarq_phy::fast::Guard::ALL {
-                let mut tx = Sender::new(Profile::P2400, level);
-                tx.fixed_guard = Some(guard);
-                tx.push(&[7; 8192]);
-                let secs = tx.burst().len() as f64 / FS;
-                assert!(secs + AIR_S < MAX_BURST_S, "level {} with {guard:?} is {secs:.2} s", level + 1);
-            }
+        use decarq_phy::fast::Guard;
+        // The 500 profile uses the long guard only.
+        let narrow = (0..levels(Profile::P500).len()).map(|l| (Profile::P500, l, Guard::Long));
+        let wide = (0..LEVELS.len()).flat_map(|l| Guard::ALL.map(|g| (Profile::P2400, l, g)));
+        for (profile, level, guard) in wide.chain(narrow) {
+            let mut tx = Sender::new(profile, level);
+            tx.fixed_guard = Some(guard);
+            tx.push(&[7; 8192]);
+            let secs = tx.burst().len() as f64 / FS;
+            assert!(secs + AIR_S < MAX_BURST_S, "{} Hz level {} with {guard:?} is {secs:.2} s", profile.name(), level + 1);
         }
     }
 }

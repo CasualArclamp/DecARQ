@@ -325,7 +325,26 @@ pub struct Wave {
     distortion: f32,
     /// The guard option (plain OFDM only; the others use the medium grid).
     pub guard: Guard,
+    /// The grid of the 500 profile (plain OFDM only).
+    pub narrow: bool,
 }
+
+/// Carriers of the 500 profile for each guard option, in 500 Hz (derived:
+/// carriers x spacing): 5 x 93.8 = 469 Hz, 9 x 46.9 = 422 Hz, 21 x 23.4 =
+/// 492 Hz. The long guard fills the band best, so it is the first choice.
+/// Each second carrier has pilots, and the two outer ones too.
+fn narrow_carriers(guard: Guard) -> usize {
+    match guard {
+        Guard::Short => 5,
+        Guard::Medium => 9,
+        Guard::Long => 21,
+    }
+}
+
+/// The pass band and the stop band of the narrow filter, Hz: the outer carrier
+/// is at 10 x 23.4 = 234 Hz.
+const NARROW_PASS_HZ: f32 = 245.0;
+const NARROW_STOP_HZ: f32 = 325.0;
 
 fn bin(k: isize, n: usize) -> usize {
     k.rem_euclid(n as isize) as usize
@@ -345,12 +364,22 @@ const BAND_STOP_HZ: f32 = 1500.0;
 pub fn band_filter(x: &[C32]) -> Vec<C32> {
     use std::sync::OnceLock;
     static TAPS: OnceLock<Vec<f32>> = OnceLock::new();
-    let taps = TAPS.get_or_init(|| {
+    pulse::fir(x, TAPS.get_or_init(|| low_pass(BAND_PASS_HZ, BAND_STOP_HZ)))
+}
+
+/// As [`band_filter`], for the 500 profile.
+pub fn band_filter_narrow(x: &[C32]) -> Vec<C32> {
+    use std::sync::OnceLock;
+    static TAPS: OnceLock<Vec<f32>> = OnceLock::new();
+    pulse::fir(x, TAPS.get_or_init(|| low_pass(NARROW_PASS_HZ, NARROW_STOP_HZ)))
+}
+
+fn low_pass(pass_hz: f32, stop_hz: f32) -> Vec<f32> {
         let fs = decarq_core::FS as f32;
         // Blackman: the transition is 5.5 / len of the sample rate.
-        let len = ((5.5 * fs / (BAND_STOP_HZ - BAND_PASS_HZ)).ceil() as usize) | 1;
+        let len = ((5.5 * fs / (stop_hz - pass_hz)).ceil() as usize) | 1;
         let mid = (len / 2) as f32;
-        let fc = (BAND_PASS_HZ + BAND_STOP_HZ) / 2.0 / fs;
+        let fc = (pass_hz + stop_hz) / 2.0 / fs;
         let mut h: Vec<f32> = (0..len)
             .map(|i| {
                 let t = i as f32 - mid;
@@ -363,15 +392,6 @@ pub fn band_filter(x: &[C32]) -> Vec<C32> {
         let sum: f32 = h.iter().sum();
         h.iter_mut().for_each(|v| *v /= sum);
         h
-    });
-    let half = taps.len() / 2;
-    (0..x.len())
-        .map(|n| {
-            let lo = (n + half + 1).saturating_sub(x.len());
-            let hi = taps.len().min(n + half + 1);
-            (lo..hi).map(|k| x[n + half - k] * taps[k]).sum()
-        })
-        .collect()
 }
 
 /// Carrier numbers of an OFDM grid with `count` carriers.
@@ -544,7 +564,7 @@ fn ofdm_symbols(points: usize, k: usize) -> usize {
 
 impl Wave {
     pub fn new(kind: Kind, qam: Qam, clip_db: Option<f32>) -> Wave {
-        let mut w = Wave { kind, qam, clip_db: if kind == Kind::Single { None } else { clip_db }, distortion: 0.0, guard: Guard::Medium };
+        let mut w = Wave { kind, qam, clip_db: if kind == Kind::Single { None } else { clip_db }, distortion: 0.0, guard: Guard::Medium, narrow: false };
         if w.clip_db.is_some() {
             w.distortion = w.measure_distortion();
         }
@@ -553,7 +573,13 @@ impl Wave {
 
     /// Plain OFDM with a guard option.
     pub fn ofdm(qam: Qam, clip_db: Option<f32>, guard: Guard) -> Wave {
-        let mut w = Wave { kind: Kind::Ofdm, qam, clip_db, distortion: 0.0, guard };
+        Wave::ofdm_grid(qam, clip_db, guard, false)
+    }
+
+    /// Plain OFDM with a guard option, on the grid of the 500 profile when
+    /// `narrow` is true.
+    pub fn ofdm_grid(qam: Qam, clip_db: Option<f32>, guard: Guard, narrow: bool) -> Wave {
+        let mut w = Wave { kind: Kind::Ofdm, qam, clip_db, distortion: 0.0, guard, narrow };
         if w.clip_db.is_some() {
             w.distortion = w.measure_distortion();
         }
@@ -571,10 +597,15 @@ impl Wave {
         self
     }
 
+    /// Carriers of plain OFDM.
+    pub fn count(&self) -> usize {
+        if self.narrow { narrow_carriers(self.guard) } else { self.guard.carriers() }
+    }
+
     /// FFT length, guard samples and carriers of this wave.
     fn grid(&self) -> (usize, usize, usize) {
         match self.kind {
-            Kind::Ofdm => (self.guard.n(), self.guard.cp(), self.guard.carriers()),
+            Kind::Ofdm => (self.guard.n(), self.guard.cp(), self.count()),
             _ => (N, CP, K_DFTS),
         }
     }
@@ -596,7 +627,7 @@ impl Wave {
     }
 
     fn ofdm_grids(&self, bits: &[u8]) -> Vec<Vec<C32>> {
-        let k = self.guard.carriers();
+        let k = self.count();
         let need = bits.len().div_ceil(self.qam.bits());
         let symbols = ofdm_symbols(need, k);
         let cells: usize = (0..symbols).map(|s| (0..k).filter(|&c| !is_pilot(s, c)).count()).sum();
@@ -628,13 +659,16 @@ impl Wave {
 
     /// Samples of an OFDM burst for `nbits` bits.
     pub fn ofdm_len(&self, nbits: usize) -> usize {
-        ofdm_symbols(nbits.div_ceil(self.qam.bits()), self.guard.carriers()) * (self.guard.n() + self.guard.cp())
+        ofdm_symbols(nbits.div_ceil(self.qam.bits()), self.count()) * (self.guard.n() + self.guard.cp())
     }
 
     /// The burst for `bits`. Filler points complete the last symbol or block.
     pub fn modulate(&self, bits: &[u8]) -> Vec<C32> {
         match self.kind {
-            Kind::Ofdm => band_filter(&synth(&self.ofdm_grids(bits), self.clip_db, self.guard.n(), self.guard.cp())),
+            Kind::Ofdm => {
+                let x = synth(&self.ofdm_grids(bits), self.clip_db, self.guard.n(), self.guard.cp());
+                if self.narrow { band_filter_narrow(&x) } else { band_filter(&x) }
+            }
             Kind::DftS => band_filter(&synth(&self.dfts_grids(bits), self.clip_db, N, CP)),
             Kind::Single => pulse::shape(Profile::P2400, &self.single_symbols(bits)),
         }

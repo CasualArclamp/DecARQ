@@ -1,10 +1,13 @@
 //! The settings of the station, kept in `%APPDATA%\DecARQ\settings.txt` as
 //! `name=value` lines.
 
+use decarq_core::Profile;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// The width for a call from this station: 500 or 2400 Hz.
+    pub width: Profile,
     /// True: sound card and PTT. False: two stations on the channel model.
     pub real: bool,
     pub call: String,
@@ -29,6 +32,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            width: Profile::P2400,
             real: false,
             call: "N0CALL".to_string(),
             to: String::new(),
@@ -61,6 +65,7 @@ impl Settings {
 
     pub fn set(&mut self, key: &str, v: &str) {
         match key {
+            "width" => self.width = if v == "500" { Profile::P500 } else { Profile::P2400 },
             "real" => self.real = v == "true",
             "call" => self.call = v.to_uppercase(),
             "to" => self.to = v.to_uppercase(),
@@ -84,8 +89,8 @@ impl Settings {
         std::fs::write(
             p,
             format!(
-                "real={}\ncall={}\nto={}\ninput={}\noutput={}\ndrive={}\nptt={}\nptt_target={}\ntx_delay_ms={}\ncat_baud={}\ndata_mode={}\n",
-                self.real, self.call, self.to, self.input, self.output, self.drive, self.ptt, self.ptt_target, self.tx_delay_ms, self.cat_baud, self.data_mode
+                "width={}\nreal={}\ncall={}\nto={}\ninput={}\noutput={}\ndrive={}\nptt={}\nptt_target={}\ntx_delay_ms={}\ncat_baud={}\ndata_mode={}\n",
+                self.width.name(), self.real, self.call, self.to, self.input, self.output, self.drive, self.ptt, self.ptt_target, self.tx_delay_ms, self.cat_baud, self.data_mode
             ),
         )
     }

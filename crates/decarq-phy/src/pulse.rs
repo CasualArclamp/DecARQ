@@ -50,14 +50,31 @@ pub fn shape(profile: Profile, chips: &[C32]) -> Vec<C32> {
 /// is removed. After [`shape`] and this filter, chip `k` has its peak at sample
 /// `k * sps + SPAN * sps`, with a gain of 1.
 pub fn matched(profile: Profile, x: &[C32]) -> Vec<C32> {
-    let h = pulse(profile);
+    fir(x, &pulse(profile))
+}
+
+/// A symmetric filter with an odd number of taps, its delay removed: the output
+/// has the length and the timing of the input. The sums go in 8 lanes, which
+/// the compiler can do with vector instructions: the 500 profile has 601 taps.
+pub fn fir(x: &[C32], h: &[f32]) -> Vec<C32> {
+    const LANES: usize = 8;
     let half = h.len() / 2;
+    let mut pad = vec![C32::ZERO; half];
+    pad.extend_from_slice(x);
+    pad.resize(x.len() + 2 * half, C32::ZERO);
+    let (taps, taps_end) = h.as_chunks::<LANES>();
     (0..x.len())
         .map(|n| {
-            // out[n] = sum_j h[j] * x[n + half - j]
-            let lo = (n + half + 1).saturating_sub(x.len());
-            let hi = (n + half).min(h.len() - 1);
-            (lo..=hi).map(|j| x[n + half - j] * h[j]).sum()
+            let (part, end) = pad[n..n + h.len()].as_chunks::<LANES>();
+            let (mut re, mut im) = ([0f32; LANES], [0f32; LANES]);
+            for (v, t) in part.iter().zip(taps) {
+                for i in 0..LANES {
+                    re[i] += v[i].re * t[i];
+                    im[i] += v[i].im * t[i];
+                }
+            }
+            let last: C32 = end.iter().zip(taps_end).map(|(v, t)| v * t).sum();
+            C32::new(re.iter().sum::<f32>(), im.iter().sum::<f32>()) + last
         })
         .collect()
 }

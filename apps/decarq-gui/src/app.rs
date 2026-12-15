@@ -6,7 +6,7 @@ use crate::engine::{BINS, Cmd, Handle, View};
 use crate::settings::Settings;
 use decarq_core::Profile;
 use decarq_link::station::State;
-use decarq_link::{LEVELS, Level, Wave};
+use decarq_link::{Level, Wave, levels};
 use decarq_phy::fast::Guard;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -90,16 +90,16 @@ fn parse_hz(text: &str) -> Option<u64> {
     }
 }
 
-fn level_name(i: usize) -> String {
-    if LEVELS.get(i).is_none() {
+fn level_name(width: Profile, i: usize) -> String {
+    if levels(width).get(i).is_none() {
         return "-".to_string();
     }
-    format!("{}, {}", i + 1, wave_name(i))
+    format!("{}, {}", i + 1, wave_name(width, i))
 }
 
 /// The waveform of level `i`, as "MFSK 16x2".
-fn wave_name(i: usize) -> String {
-    let Some(l) = LEVELS.get(i) else { return "-".to_string() };
+fn wave_name(width: Profile, i: usize) -> String {
+    let Some(l) = levels(width).get(i) else { return "-".to_string() };
     match l.wave {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
@@ -122,23 +122,26 @@ type Tag = (String, Color32);
 /// The received mode in a few words: the large name, the code rate, then
 /// tags of (text, colour) for the level, the interval, the guard, the frames
 /// and the rate.
-/// The net rate of a level, P2400. Worked out one time: a net rate finds the
+/// The net rate of a level of a width. Worked out one time: a net rate finds the
 /// burst length, about 1.4 ms on a Ryzen 7 9800X3D (measured). In each frame,
 /// a sort of the rate lists took the window from about 220 to 26 frames a
 /// second (v0.1.5), and the mode box and the rate bar took 2 ms.
-fn level_rate(level: usize) -> f64 {
-    static RATES: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
-    RATES.get_or_init(|| LEVELS.iter().map(|l| l.net_rate(decarq_core::Profile::P2400)).collect())[level]
+fn level_rate(width: Profile, level: usize) -> f64 {
+    static RATES: [std::sync::OnceLock<Vec<f64>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    RATES[usize::from(width == Profile::P500)].get_or_init(|| levels(width).iter().map(|l| l.net_rate(width)).collect())[level]
 }
 
-fn mode_tags(level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<Tag>)> {
-    let l = LEVELS.get(level)?;
+fn mode_tags(width: Profile, level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<Tag>)> {
+    let l = levels(width).get(level)?;
     let rate = l.frame.k() as f32 / l.bits as f32;
     let mut tags = vec![(format!("L{}", level + 1), GOOD)];
+    if width == Profile::P500 {
+        tags.push(("500 Hz".to_string(), WARN));
+    }
     let name = match l.wave {
         Wave::Dsss { sf, qpsk } => {
             tags.push((format!("SF {sf}"), BLUE));
-            tags.push(("2000 chip/s".to_string(), BLUE));
+            tags.push((format!("{:.0} chip/s", width.chip_rate()), BLUE));
             format!("DSSS {}", if qpsk { "QPSK" } else { "BPSK" })
         }
         Wave::Ofdm { qam, .. } => {
@@ -161,7 +164,7 @@ fn mode_tags(level: usize, guard: Option<Guard>) -> Option<(String, String, Vec<
         }
     };
     tags.push((format!("{} frame{}", l.frames, if l.frames == 1 { "" } else { "s" }), DIM));
-    tags.push((format!("{:.0} bit/s", level_rate(level)), DIM));
+    tags.push((format!("{:.0} bit/s", level_rate(width, level)), DIM));
     Some((name, rate_name(rate), tags))
 }
 
@@ -274,6 +277,32 @@ impl App {
         }
     }
 
+    /// Two buttons for the width of the next call (Arclamp picked this mockup:
+    /// "two buttons next to Connect"). With a link up, they show the width of
+    /// the link, and they do not work.
+    fn widths(&mut self, ui: &mut Ui) {
+        let idle = self.view.state == State::Idle;
+        let old = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for width in [Profile::P500, Profile::P2400] {
+            let on = self.view.width == width;
+            let (text, fill, edge) = match (on, idle) {
+                (true, true) => (GOOD, Color32::from_rgb(20, 70, 25), GOOD),
+                (true, false) => (TEXT, Color32::from_gray(45), DIM),
+                _ => (DIM, PANEL, EDGE),
+            };
+            let button = egui::Button::new(RichText::new(format!("{} Hz", width.name())).color(text)).fill(fill).stroke(Stroke::new(1.0, edge)).corner_radius(0.0);
+            let hint = if idle { "The width of a call from this station. A call from another station comes in at its width." } else { "The width of this link" };
+            let r = ui.add(button.sense(if idle { Sense::click() } else { Sense::hover() })).on_hover_text(hint);
+            if r.clicked() && idle && !on {
+                self.settings.width = width;
+                let _ = self.settings.save();
+                self.send(Cmd::Width(width));
+            }
+        }
+        ui.spacing_mut().item_spacing.x = old;
+    }
+
     fn controls(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("DecARQ").strong().color(TEXT));
@@ -293,6 +322,7 @@ impl App {
             } else if ui.button(format!("Connect to {}", self.view.far)).clicked() {
                 self.send(Cmd::Connect(self.view.far.clone()));
             }
+            self.widths(ui);
             ui.separator();
             if ui.button("Setup").clicked() {
                 self.draft = self.settings.clone();
@@ -427,19 +457,19 @@ impl App {
         let live = v.state != State::Idle && v.state != State::Calling;
         // No incoming data burst yet: no level in and no margin.
         let got = live && v.report.is_some();
-        let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|m| got && m.is_finite());
-        let top = LEVELS.len() as f32;
+        let margin = levels(v.width).get(inn).map(|l| snr - l.snr_db).filter(|m| got && m.is_finite());
+        let top = levels(v.width).len() as f32;
         let dash = || "-".to_string();
 
         // ---- Link
         title(0, "Link");
-        let t = line(0, 0, "Level out", if live { level_name(out) } else { dash() }, TEXT);
+        let t = line(0, 0, "Level out", if live { level_name(v.width, out) } else { dash() }, TEXT);
         if live {
             bar(t, 0.0, (out + 1) as f32 / top, WARN);
         } else {
             none(t);
         }
-        let t = line(0, 1, "Level in", if got { level_name(inn) } else { dash() }, TEXT);
+        let t = line(0, 1, "Level in", if got { level_name(v.width, inn) } else { dash() }, TEXT);
         if got {
             bar(t, 0.0, (inn + 1) as f32 / top, GOOD);
         } else {
@@ -460,7 +490,7 @@ impl App {
         // Rate against the rate of the fastest level (15). Before, this was
         // the last level, which is level 24 (1677 bit/s) since the flutter
         // levels came: the bar was full at 1677 bit/s.
-        let full = level_rate(decarq_link::NO_LIMIT) as f32;
+        let full = level_rate(v.width, decarq_link::NO_LIMIT) as f32;
         let t = line(0, 3, "Rate", format!("{:.0} bit/s", v.rate), TEXT);
         bar(t, 0.0, v.rate / full, GOOD);
         // Queue on a log scale: 10 B to 100 kB.
@@ -484,7 +514,7 @@ impl App {
 
         // ---- FEC
         title(1, "FEC, last data burst in");
-        match v.report.as_ref().and_then(|r| LEVELS.get(r.level).map(|l| (r, l))) {
+        match v.report.as_ref().and_then(|r| levels(r.profile).get(r.level).map(|l| (r, l))) {
             Some((r, l)) => {
                 // The code rate as the bar: information bits of the code bits.
                 let t = line(1, 0, "Code", code_name(l), TEXT);
@@ -601,10 +631,10 @@ impl App {
         let other = self.view.heard.as_ref().filter(|h| h.what != "DATA" && !h.points.is_empty() && live.is_none());
         let r = self.view.report.as_ref().filter(|_| other.is_none() && live.is_none());
         let title = match (live, other, r) {
-            (Some(l), _, _) => format!("{} symbols in, {:.0} %, level {}", l.points.len(), 100.0 * l.bits.0 as f32 / l.bits.1.max(1) as f32, level_name(l.level)),
+            (Some(l), _, _) => format!("{} symbols in, {:.0} %, level {}", l.points.len(), 100.0 * l.bits.0 as f32 / l.bits.1.max(1) as f32, level_name(l.profile, l.level)),
             (_, Some(h), _) => format!("{} symbols, {}", h.points.len(), h.what),
-            (_, None, Some(r)) if r.block_chips > 0 => format!("{} blocks of {} chips, data removed, level {}", r.points.len(), r.block_chips, level_name(r.level)),
-            (_, None, Some(r)) => format!("{} symbols, level {}", r.points.len(), level_name(r.level)),
+            (_, None, Some(r)) if r.block_chips > 0 => format!("{} blocks of {} chips, data removed, level {}", r.points.len(), r.block_chips, level_name(r.profile, r.level)),
+            (_, None, Some(r)) => format!("{} symbols, level {}", r.points.len(), level_name(r.profile, r.level)),
             _ => "Symbols".to_string(),
         };
         p.text(rect.left_top() + vec2(10.0, 8.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), BLUE);
@@ -620,14 +650,14 @@ impl App {
         let scale = side / 2.0 / 1.45;
         let (points, mut colour, level) = match (live, other, r) {
             // Not decoded yet: the colour of the text.
-            (Some(l), _, _) => (&l.points, TEXT, Some(l.level)),
+            (Some(l), _, _) => (&l.points, TEXT, levels(l.profile).get(l.level)),
             (_, Some(h), _) => (&h.points, GOOD, None),
-            (_, None, Some(r)) => (&r.points, if r.frames_ok == r.frames { GOOD } else { WARN }, Some(r.level)),
+            (_, None, Some(r)) => (&r.points, if r.frames_ok == r.frames { GOOD } else { WARN }, levels(r.profile).get(r.level)),
             _ => return,
         };
         // An MFSK burst shows two bands of bit decisions, at +0.8 and -0.8.
         // The colour is from the mean distance of the points to their band.
-        let mfsk = level.is_some_and(|l| matches!(LEVELS.get(l).map(|l| l.wave), Some(Wave::Mfsk { .. })));
+        let mfsk = level.is_some_and(|l| matches!(l.wave, Wave::Mfsk { .. }));
         let scale = if mfsk { side / 2.0 / 1.0 } else { scale };
         if mfsk && !points.is_empty() && live.is_none() {
             let far = points.iter().map(|z| (0.8 - z.im.abs()).abs() / 0.8).sum::<f32>() / points.len() as f32;
@@ -685,8 +715,8 @@ impl App {
     /// the last one: the large name and code rate, then two rows of tags.
     fn mode(&self, p: &egui::Painter, rect: Rect) {
         let found = match &self.view.live {
-            Some(l) => mode_tags(l.level, Some(l.guard)),
-            None => self.view.report.as_ref().and_then(|r| mode_tags(r.level, r.guard)),
+            Some(l) => mode_tags(l.profile, l.level, Some(l.guard)),
+            None => self.view.report.as_ref().and_then(|r| mode_tags(r.profile, r.level, r.guard)),
         };
         let Some((name, rate, tags)) = found else {
             p.text(rect.left_top(), Align2::LEFT_TOP, "No data burst yet", FontId::proportional(12.0), DIM);
@@ -829,7 +859,7 @@ impl App {
             p.image(texture.id(), Rect::from_min_max(pos2(rect.left(), split), rect.max), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, v)), Color32::WHITE);
         }
         // The limits of the profile: 1500 Hz centre, on a 0 to 3000 Hz axis.
-        let half = Profile::P2400.width_hz() as f32 / 2.0;
+        let half = self.view.width.width_hz() as f32 / 2.0;
         for hz in [1500.0 - half, 1500.0 + half] {
             let x = rect.left() + hz / 3000.0 * rect.width();
             p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, Color32::WHITE));
@@ -892,10 +922,13 @@ impl App {
         // their highest level at or below it.
         // Level order (Arclamp: the list sorted by rate was "all messed up";
         // "sort them in level order"): 1 to 15, then the flutter levels.
-        let order = 0..LEVELS.len();
+        // The 500 Hz width has the levels 1 to 15 only.
+        let width = self.view.width;
+        let order = 0..levels(width).len();
         let top = decarq_link::NO_LIMIT;
         let name = |i: usize| {
-            let text = format!("Level {}: {}, {:.0} bit/s", i + 1, wave_name(i), level_rate(i));
+            let i = if order.contains(&i) { i } else { top };
+            let text = format!("Level {}: {}, {:.0} bit/s", i + 1, wave_name(width, i), level_rate(width, i));
             if i == top { format!("No limit ({text})") } else { text }
         };
         let mut changed = false;
@@ -914,7 +947,6 @@ impl App {
                 });
                 ui.add_space(12.0);
             }
-            ui.label(RichText::new("A limit applies from the next new data.").color(DIM));
         });
         if changed {
             self.send(Cmd::Limit(self.max_out, self.max_in));
@@ -948,7 +980,7 @@ impl App {
                 } else {
                     lamp(ui, "Simulated link", WARN);
                 }
-                ui.label(RichText::new("2400").color(DIM));
+                ui.label(RichText::new(format!("{} Hz", v.width.name())).color(DIM));
                 ui.label(RichText::new(format!("in {} B", v.received_bytes)).color(DIM));
                 ui.label(RichText::new(format!("out {} B", v.sent_bytes)).color(DIM));
                 ui.label(RichText::new(format!("({}) {:.0} bit/s", v.levels.0 + 1, v.rate)).color(TEXT));
@@ -1014,6 +1046,7 @@ impl App {
         } else {
             let h = crate::engine::start(&self.sim.0, self.sim.1, self.monitor.clone());
             let _ = h.cmd.send(Cmd::Speed(self.speed));
+            let _ = h.cmd.send(Cmd::Width(self.settings.width));
             h
         };
         self.send(Cmd::Limit(self.max_out, self.max_in));
@@ -1179,7 +1212,7 @@ impl eframe::App for App {
             let v = &self.view;
             let (_, inn, snr) = v.levels;
             let live = v.state != State::Idle && v.state != State::Calling && snr.is_finite();
-            let margin = LEVELS.get(inn).map(|l| snr - l.snr_db).filter(|_| live && v.report.is_some());
+            let margin = levels(v.width).get(inn).map(|l| snr - l.snr_db).filter(|_| live && v.report.is_some());
             let heard = v.heard.as_ref().filter(|_| live);
             Self::meter(
                 ui,

@@ -182,8 +182,11 @@ pub fn tone(pre: &Preamble, code: u32, chips: usize) -> Vec<C32> {
     pulse::shape(pre.profile, &out)
 }
 
-/// Chips that are added in phase. The channel must hold still this long.
-const BLOCK: usize = 256;
+/// Chips that are added in phase: 128 ms in the 2400 profile, 160 ms in the 500
+/// profile. The channel must hold still this long.
+fn block(profile: decarq_core::Profile) -> usize {
+    if profile == decarq_core::Profile::P500 { 64 } else { 256 }
+}
 
 /// The block for a channel that changes fast (8 ms): for the flutter levels.
 /// It costs sensitivity, because more block powers add their noise.
@@ -194,7 +197,7 @@ pub const BLOCK_FAST: usize = 16;
 /// The terms add as powers, so the result needs no channel estimate and no
 /// phase tracking.
 pub fn scores(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize) -> Option<(Vec<(f32, u32)>, usize)> {
-    scores_block(pre, mf, s, codes, chips, BLOCK)
+    scores_block(pre, mf, s, codes, chips, block(pre.profile))
 }
 
 /// The pilot of an ACK or a turn burst with sequence `code`, despread in
@@ -299,7 +302,7 @@ pub fn identify(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: 
 /// alone gives its energy with a probability below `p_false` (derived: with
 /// noise only, a sum of n block powers has a gamma distribution of order n).
 pub fn detect(pre: &Preamble, mf: &[C32], s: &Sounding, codes: &[u32], chips: usize, p_false: f64) -> Option<u32> {
-    detect_block(pre, mf, s, codes, chips, p_false, BLOCK)
+    detect_block(pre, mf, s, codes, chips, p_false, block(pre.profile))
 }
 
 /// As [`detect`], with `block` chips added in phase.

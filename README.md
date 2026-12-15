@@ -21,6 +21,7 @@ arrive.
   | 7 to 15 | OFDM, QPSK to 256QAM | good channels, up to 10 594 bit/s |
   | 16 to 24 | MFSK and short-symbol OFDM (OFDM-S) | flutter paths, up to 1677 bit/s |
 
+- It has two widths: 2400 Hz and 500 Hz. The calling station selects the width. The 500 Hz width has 15 levels, from 19 to 2168 bit/s, and no flutter levels.
 - A sounding at the start of each burst measures the SNR, the paths and the Doppler spread. The receiver uses these to select the next level.
 - Each repeat adds new code bits. The receiver adds them to the bits that it already has (incremental redundancy with soft combining).
 - The window shows the link, the FEC, the sounding, the received symbols and a waterfall.

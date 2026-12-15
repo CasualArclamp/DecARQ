@@ -8,6 +8,7 @@
 //!   --monitor       start with the monitor (speakers) on
 //!   --volume V      monitor volume, 0 to 1
 //!   --max-out N     the highest level out (also --max-in N)
+//!   --width 500|2400  the width of a call from this station, Hz
 //!   --tcp PORT      command port for applications (data port is PORT + 1); default 8515
 //!   --real          the saved settings and these (the station always has them):
 //!   --call C --to C --in NAME --out NAME --ptt none|rigctld|rts|dtr
@@ -70,6 +71,9 @@ pub fn run(test: bool) -> Result<(), Box<dyn std::error::Error>> {
     // The test window starts on the simulated link, the station window on the
     // sound card.
     settings.real = !test;
+    if let Some(v) = value("--width") {
+        settings.set("width", &v);
+    }
     let flagged = args.iter().any(|a| a == "--real");
     if flagged || !test {
         settings.real = true;
@@ -84,6 +88,7 @@ pub fn run(test: bool) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let h = engine::start(&channel, snr, shared.clone());
         let _ = h.cmd.send(engine::Cmd::Speed(speed));
+        let _ = h.cmd.send(engine::Cmd::Width(settings.width));
         h
     };
 

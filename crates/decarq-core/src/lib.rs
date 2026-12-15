@@ -10,9 +10,10 @@ pub const FS: f64 = 12_000.0;
 pub const SNR_BW_HZ: f64 = 2400.0;
 
 /// A signal profile: one occupied bandwidth. DESIGN.md section 2.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Profile {
     P500,
+    #[default]
     P2400,
     P2750,
 }

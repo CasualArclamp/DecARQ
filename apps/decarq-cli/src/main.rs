@@ -13,12 +13,12 @@ mod wav;
 const USAGE: &str = "usage:
   decarq channels
   decarq sound --channel KEY --snr DB [--profile 500|2400|2750] [--offset HZ] [--runs N] [--short]
-  decarq levels
+  decarq levels [--profile P]
   decarq arq   --channel KEY --snr DB [--to DB --step DB] [--seconds N] [--level N] [--seed N]
                [--ramp DB] [--wav FILE]   (FILE: the link as a listener hears it, 48 kHz)
   decarq fast  --channel KEY [--frames N] [--clip DB] [--only ofdm|dft|single] [--top] [--bridge]
   decarq session --channel KEY --snr DB [--script a:2000,b:4000] [--together] [--runs N] [--seed N] [--wav FILE]
-  decarq stream --channel KEY --snr DB [--runs N] [--max S] [--log]
+  decarq stream --channel KEY --snr DB [--profile 500|2400] [--runs N] [--max S] [--log]
   decarq mfsk  --channel KEY [--frames N]
   decarq fec   [--max-k N] [--rate 2|4]
   decarq ldpc-search [--punct N] [--tries N] [--seed N] [--rows N]
@@ -134,7 +134,7 @@ fn main() {
             let max: f64 = args.num("--max", 600.0);
             for seed in 1..=runs {
                 let first: usize = args.num("--bytes", 600);
-                let r = decarq_link::stream::run(&model, snr, &[(0, first), (1, 1500), (0, 200)], seed, max);
+                let r = decarq_link::stream::run_width(profile, &model, snr, &[(0, first), (1, 1500), (0, 200)], seed, max, [0.0; 2]);
                 if args.flag("--log") {
                     r.log.iter().for_each(|l| println!("{l}"));
                 }
@@ -154,7 +154,7 @@ fn main() {
         }
         Some("levels") => {
             println!("level  waveform    frame        frames  code bits  payload bit/s  select at dB");
-            for (i, l) in decarq_link::LEVELS.iter().enumerate() {
+            for (i, l) in decarq_link::levels(profile).iter().enumerate() {
                 let wave = match l.wave {
                     decarq_link::Wave::Dsss { sf, qpsk } => format!("{} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
                     decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),

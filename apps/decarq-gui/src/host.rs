@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PORT: u16 = 8515;
 
 pub enum HostCmd {
+    /// The width of the next call.
+    Width(decarq_core::Profile),
     Connect(String),
     Disconnect,
 }
@@ -89,6 +91,8 @@ fn read_control(stream: TcpStream, host: &Host) {
         let cmd = match (words.next().map(str::to_ascii_uppercase).as_deref(), words.next()) {
             (Some("CONNECT"), Some(call)) => HostCmd::Connect(call.to_ascii_uppercase()),
             (Some("DISCONNECT"), None) => HostCmd::Disconnect,
+            (Some("WIDTH"), Some("500")) => HostCmd::Width(decarq_core::Profile::P500),
+            (Some("WIDTH"), Some("2400")) => HostCmd::Width(decarq_core::Profile::P2400),
             (None, _) => continue,
             _ => {
                 let _ = answer.write_all(format!("ERROR not a command: {line}\n").as_bytes());

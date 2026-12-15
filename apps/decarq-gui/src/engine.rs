@@ -43,6 +43,8 @@ pub enum Cmd {
     FarSend(usize),
     /// The highest level out and in of the local station (0 is level 1).
     Limit(usize, usize),
+    /// The width for the next call.
+    Width(Profile),
     Channel(String),
     Snr(f32),
     Speed(f32),
@@ -66,6 +68,8 @@ pub struct RadioView {
 pub struct View {
     pub time: f64,
     pub state: State,
+    /// The width of the link, or of the next call.
+    pub width: Profile,
     pub channel: String,
     pub snr_db: f32,
     /// Level of the local data, level of the far data, smoothed SNR.
@@ -105,6 +109,7 @@ pub fn blank_view(channel: &str, snr_db: f32) -> View {
     View {
         time: 0.0,
         state: State::Idle,
+        width: Profile::P2400,
         channel: channel.to_string(),
         snr_db,
         levels: (0, 0, f32::NAN),
@@ -325,6 +330,8 @@ impl Engine {
                     }
                 }
                 Cmd::Limit(out, inn) => self.st[0].limit(out, inn),
+                // The far station finds the width of the call by itself.
+                Cmd::Width(width) => self.st[0].set_width(width),
                 Cmd::Snr(db) => self.snr_db = db,
                 Cmd::Speed(x) => self.speed = x.clamp(0.25, 50.0),
                 // The simulated link has no radio.
@@ -346,6 +353,7 @@ impl Engine {
                         }
                     }
                     crate::host::HostCmd::Disconnect => self.st[0].disconnect(self.now),
+                    crate::host::HostCmd::Width(width) => self.st[0].set_width(width),
                 }
             }
             if self.st[0].connected() {
@@ -446,6 +454,7 @@ impl Engine {
         let mut v = self.view.lock().unwrap();
         v.time = self.now;
         v.state = self.st[0].state;
+        v.width = self.st[0].link_width();
         v.snr_db = self.snr_db;
         v.levels = self.st[0].levels();
         v.heard = self.st[0].heard.clone();
@@ -481,10 +490,14 @@ impl Engine {
             let j = 1 - i;
             let t = self.st[i].deadline().unwrap().max(self.now);
             self.now = t;
-            let Some((label, burst)) = self.st[i].transmit(t) else {
+            let Some((label, mut burst)) = self.st[i].transmit(t) else {
                 self.log(format!("{} stops: no answer", [LOCAL, FAR][i]));
                 continue;
             };
+            // A burst of the 500 profile has less power for each sample. All
+            // bursts go out at one level, as a radio does it.
+            let scale = (self.ref_power / power(&burst).max(1e-12)).sqrt();
+            burst.iter_mut().for_each(|v| *v *= scale);
             self.n += 1;
             let at = (t * FS) as usize;
             self.chan[i].skip(at.saturating_sub(self.pos[i]));

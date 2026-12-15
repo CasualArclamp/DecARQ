@@ -15,6 +15,7 @@ Set the command port with `--tcp PORT`. The data port is the command port plus 1
 |---|---|
 | `CONNECT call` | Call a station. The simulated link has one far station only. |
 | `DISCONNECT` | End the link. |
+| `WIDTH 500`, `WIDTH 2400` | The width in Hz of the next call from this station. A link that is up keeps its width. |
 
 The modem answers a line that it does not know with `ERROR text`.
 
