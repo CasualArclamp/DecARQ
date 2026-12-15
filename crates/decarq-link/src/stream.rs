@@ -296,6 +296,17 @@ mod tests {
         assert!(!r.log.iter().any(|l| l.contains("DATA level 2") || l.contains("DATA level 16")), "{:#?}", r.log);
     }
 
+    /// Noise is not a burst: a busy listener holds the own transmission back.
+    #[test]
+    fn white_noise_does_not_make_the_listener_busy() {
+        let mut st = Station::new(decarq_core::Profile::P2400, "AB1CDE").unwrap();
+        let mut ear = Listener::new();
+        let noise = decarq_chan::Noise::new(5, 1.0, 0.0).only(60 * FS as usize);
+        let busy = noise.chunks(1200).enumerate().filter(|(i, c)| !ear.push(&mut st, c, (i + 1) as f64 * 0.1) && ear.busy()).count();
+        // 600 parts of 0.1 s. One false preamble holds about 1.6 s.
+        assert!(busy <= 20, "busy for {busy} of 600 parts");
+    }
+
     /// A call in the 500 Hz width. The other station has the 2400 Hz width
     /// selected: it finds the width of the call.
     #[test]

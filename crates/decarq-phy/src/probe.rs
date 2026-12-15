@@ -293,20 +293,24 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     }
     // (peak of the windowed sum, bin, first block, delay, mean of the sum over delays)
     let mut best = (0f32, 0i32, 0usize, 0usize, 1f32);
+    // The 500 profile has 30 samples for each chip. Each 5th one is enough to
+    // find the peak: 6 for each chip, as in the 2400 profile.
+    let thin = if pre.profile == Profile::P500 { 5 } else { 1 };
     for bin in -nbins..=nbins {
         let f = f64::from(bin) * step;
         let rc: Vec<C32> =
             code.iter().enumerate().map(|(k, &c)| rot(-TAU * f * (k * sps) as f64 / FS) * c).collect();
         let power: Vec<Vec<f32>> = (0..blocks)
             .map(|b| {
-                despread(mf, (b * n) as isize, sps, &rc, 0..n as isize)
-                    .expect("block inside the signal")
-                    .iter()
-                    .map(|h| h.norm_sqr())
+                (0..n / thin)
+                    .map(|d| {
+                        let at = b * n + d * thin;
+                        rc.iter().enumerate().map(|(k, &c)| mf[at + k * sps] * c).sum::<C32>().norm_sqr() / (l * l) as f32
+                    })
                     .collect()
             })
             .collect();
-        let mut sum = vec![0f32; n];
+        let mut sum = vec![0f32; n / thin];
         for b in 0..blocks {
             for (s, p) in sum.iter_mut().zip(&power[b]) {
                 *s += p;
@@ -319,7 +323,7 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
             if b + 1 >= w {
                 let (tau, &peak) = sum.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
                 if peak > best.0 {
-                    best = (peak, bin, b + 1 - w, tau, sum.iter().sum::<f32>() / n as f32);
+                    best = (peak, bin, b + 1 - w, tau * thin, sum.iter().sum::<f32>() / sum.len() as f32);
                 }
             }
         }
@@ -328,7 +332,12 @@ pub fn analyse(pre: &Preamble, mf: &[C32], max_offset_hz: f64) -> Option<Soundin
     let quality = peak / mean.max(1e-30);
     // Noise alone gives a sum of `w` exponential values. The limit keeps the false
     // alarms of a search over about 10^6 cells low (derived from the gamma tail).
-    if quality < 1.0 + 6.4 / (w as f32).sqrt() {
+    // The long preamble of the 500 profile has 8 such periods only. There the
+    // general limit (3.3) gave a false preamble in white noise 9 % of the time
+    // (measured), and 4.2 gave none in 120 s. At -12 dB on `mq`, 4.2 finds 84
+    // of 100 calls, 4.7 finds 79 and 3.3 finds 92 (measured).
+    let least = if pre.profile == Profile::P500 && w == 8 { 4.2 } else { 1.0 + 6.4 / (w as f32).sqrt() };
+    if quality < least {
         return None;
     }
     let coarse = f64::from(bin) * step;

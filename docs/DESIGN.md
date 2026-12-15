@@ -1714,5 +1714,15 @@ same sign. The span is now 0 ms on `awgn` and 7 ms on `nvis` (measured).
 
 The receiver looks for the two preambles while it waits. The matched filter of
 this width has 601 taps, so the filters now use sums of 8 lanes for the vector
-instructions of the processor. A 500 Hz session at 20 dB takes about 0.18 of
+instructions of the processor. The search uses each 5th sample. On white noise
+the idle load is the same as with one width: 0.18 of one processor core.
+
+On microphone sound, v0.1.9 and v0.1.10 ran at the same time: 19 and 26 %, then
+35 and 45 % (measured).
+
+The first detection limit gave a false preamble in white noise 9 % of the
+time. A limit of 4.2 in place of 3.3 gives none in 120 s. It finds 84 of 100
+calls at -12 dB on `mq`, where the old limit found 92 (measured).
+
+A 500 Hz session at 20 dB takes about 0.18 of
 one processor core (measured on a Ryzen 7 9800X3D), and 2400 Hz takes 0.08.
