@@ -10,6 +10,18 @@ arrive.
 > on a radio link yet. The air interface can change in each version, so all
 > stations must use the same version.
 
+## Screenshots
+
+The station window with a link at 2400 Hz:
+
+![The station window, 2400 Hz link](docs/img/station-2400.png)
+
+The same window with a link at 500 Hz:
+
+![The station window, 500 Hz link](docs/img/station-500.png)
+
+The two pictures show version 0.1.12 on virtual audio cables, not on a radio.
+
 ## What it does
 
 - It changes its level to the channel. There are 24 levels, from 31 bit/s to 10 594 bit/s (net rates in the simulator).
