@@ -437,7 +437,9 @@ impl Station {
 
     /// The width of the link, or of the next call when there is none.
     pub fn link_width(&self) -> Profile {
-        self.profile
+        // After a link at the width of the other station, `profile` still has
+        // that width. An idle station shows the selected one.
+        if self.state == State::Idle && self.reply.is_none() { self.width } else { self.profile }
     }
 
     pub fn connected(&self) -> bool {
@@ -714,7 +716,14 @@ impl Station {
         for width in [Profile::P2400, Profile::P500] {
             self.profile = width;
             match self.hear_width(rx, end, last) {
-                Seen::Read => return Seen::Read,
+                Seen::Read => {
+                    // A burst for another station starts no link: the width
+                    // of the next call stays the selected one.
+                    if self.state == State::Idle && self.reply.is_none() {
+                        self.profile = self.width;
+                    }
+                    return Seen::Read;
+                }
                 Seen::Preamble => seen = Seen::Preamble,
                 Seen::Nothing => {}
             }
@@ -1061,6 +1070,19 @@ mod tests {
             let rx = pass(&c.burst(profile), &model, -12.0, 30.0, 60 + seed);
             assert_eq!(Control::receive(profile, &rx, &[Kind::Accept, Kind::Disconnect]).map(|x| x.0), Some(c.clone()));
         }
+    }
+
+    /// An idle station with the 500 Hz width hears a 2400 Hz call for another
+    /// station. Its next call must stay at 500 Hz.
+    #[test]
+    fn a_call_for_another_station_does_not_change_the_width() {
+        let mut st = Station::new(Profile::P500, "AB1CDE").unwrap();
+        let mut rx = vec![C32::new(0.0, 0.0); 2400];
+        rx.extend(Control { kind: Kind::Connect, level: 0, to: "XY9ZZZ".into(), from: "KL7MNO".into() }.burst(Profile::P2400));
+        rx.extend(vec![C32::new(0.0, 0.0); 2400]);
+        assert!(matches!(st.hear_stream(&rx, 1.0, true), Seen::Read));
+        assert_eq!(st.state, State::Idle);
+        assert_eq!(st.link_width(), Profile::P500);
     }
 
     #[test]
