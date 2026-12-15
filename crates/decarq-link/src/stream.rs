@@ -5,7 +5,8 @@
 //! seconds of samples and lets the station look at them again each time more
 //! samples come in, until the station can read a burst.
 
-use crate::station::{MAX_BURST_S, Seen, Station};
+use crate::station::{Control, Kind, MAX_BURST_S, Seen, State, Station};
+use decarq_core::Profile;
 use decarq_core::{C32, FS};
 
 /// Samples between two looks: 0.2 s. With no burst in the buffer, the
@@ -28,6 +29,26 @@ const KEEP_S: f64 = 1.6;
 /// The sender of a call that had no answer calls again 5 to 6 s after its
 /// burst of 4.2 s (derived), so the next call is at most 4 s old here.
 const NEXT_S: f64 = 4.0;
+
+/// The longest burst that an idle station can read: a call, s. Each control
+/// burst has the same length for a width and a kind of burst.
+fn call_s() -> f64 {
+    static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let c = Control { kind: Kind::Connect, level: 0, to: "AB1CDE".into(), from: "AB1CDE".into() };
+        let longest = [c.burst(Profile::P2400).len(), c.burst(Profile::P500).len(), c.burst_flutter(Profile::P2400).len()].into_iter().max().unwrap_or(0);
+        longest as f64 / FS
+    })
+}
+
+/// An idle station that sees a preamble: samples between two looks, 0.5 s. A
+/// sound that is not a call can pass the preamble search. Then the looks at
+/// each 0.2 s used up to 90 % of a processor core for 9.5 s (Arclamp: "the
+/// longer the reciving goes on with no signal the higher the RX load"). The
+/// answer to a call is at most 0.3 s later.
+const LOOK_CALL: usize = 6000;
+/// The part of the processor time for these looks.
+const CALL_LOAD: f64 = 0.5;
 
 pub struct Listener {
     buf: Vec<C32>,
@@ -110,14 +131,18 @@ impl Listener {
                 self.wait_for = st.need().min(self.buf.len() + (MAX_BURST_S * FS) as usize);
                 // A burst of unknown length makes each look longer. The looks
                 // must not take more time than the audio, or the audio waits.
-                self.gap = ((took / BURST_LOAD * FS) as usize).clamp(LOOK, LOOK_MAX);
+                let idle = st.state == State::Idle;
+                self.gap = if idle { ((took / CALL_LOAD * FS) as usize).clamp(LOOK_CALL, LOOK_MAX) } else { ((took / BURST_LOAD * FS) as usize).clamp(LOOK, LOOK_MAX) };
+                // An idle station can read a call only, and a call is shorter
+                // than the longest data burst.
+                let longest = if idle { call_s() + 1.0 } else { MAX_BURST_S + 0.5 };
                 let since = *self.since.get_or_insert(now);
                 // The longest burst is over: the station cannot read this one.
                 // The next one can be in the buffer already, so its samples stay.
                 // Without them, a second call that came at this time was lost:
                 // 4 of 12 connects on the flutter channel took 10 to 30 s more
                 // (measured, `decarq stream`).
-                if now - since > MAX_BURST_S + 0.5 {
+                if now - since > longest {
                     if st.hear_stream(&self.buf, now, true) == Seen::Read {
                         self.clear();
                         return true;
@@ -305,6 +330,34 @@ mod tests {
         let busy = noise.chunks(1200).enumerate().filter(|(i, c)| !ear.push(&mut st, c, (i + 1) as f64 * 0.1) && ear.busy()).count();
         // 600 parts of 0.1 s. One false preamble holds about 1.6 s.
         assert!(busy <= 20, "busy for {busy} of 600 parts");
+    }
+
+    /// A preamble with no call after it: an idle listener lets it go after
+    /// the length of a call, and it looks at it each 0.5 s only.
+    #[test]
+    fn an_idle_listener_lets_a_false_preamble_go() {
+        let mut st = Station::new(Profile::P2400, "AB1CDE").unwrap();
+        let mut ear = Listener::new();
+        let call = Control { kind: Kind::Connect, level: 0, to: "XY9ZZZ".into(), from: "AB1CDE".into() }.burst(Profile::P2400);
+        let mut x = decarq_chan::Noise::new(5, decarq_core::power(&call), 10.0).only(12 * FS as usize);
+        // The first 1.4 s of a call: the preamble and a little more.
+        for (o, v) in x[12000..].iter_mut().zip(&call[..16800]) {
+            *o += v;
+        }
+        let (mut first, mut last, mut looks) = (None, 0.0, 0);
+        for (i, c) in x.chunks(1200).enumerate() {
+            let now = (i + 1) as f64 * 0.1;
+            let before = ear.looks;
+            ear.push(&mut st, c, now);
+            if ear.busy() {
+                first.get_or_insert(now);
+                last = now;
+                looks += ear.looks - before;
+            }
+        }
+        let first = first.expect("the listener saw the preamble");
+        println!("busy from {first:.1} to {last:.1} s, {looks} looks, call {:.2} s", call_s());
+        assert!(last - first < call_s() + 1.5 && looks <= 14, "{first} {last} {looks}");
     }
 
     /// A call in the 500 Hz width. The other station has the 2400 Hz width

@@ -1720,6 +1720,12 @@ the idle load is the same as with one width: 0.18 of one processor core.
 On microphone sound, v0.1.9 and v0.1.10 ran at the same time: 19 and 26 %, then
 35 and 45 % (measured).
 
+A sound that is not a call can pass the preamble search (speech in a
+microphone did). An idle station then looked at the samples each 0.2 s for
+9.5 s, with up to 90 % of a processor core. Now it looks each 0.5 s, and it
+lets the samples go after the length of a call plus 1 s. The "RX load" figure
+is now the load of the last 30 s. Before, it was the mean since the start.
+
 The first detection limit gave a false preamble in white noise 9 % of the
 time. A limit of 4.2 in place of 3.3 gives none in 120 s. It finds 84 of 100
 calls at -12 dB on `mq`, where the old limit found 92 (measured).

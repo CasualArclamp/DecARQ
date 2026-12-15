@@ -114,6 +114,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
     let mut inbox: Vec<u8> = Vec::new();
     let mut history: VecDeque<(f64, usize)> = VecDeque::new();
     let (mut total, mut local_rx) = (0usize, 0usize);
+    let mut work: VecDeque<(f64, f64)> = VecDeque::new();
     let mut audio_db = -90.0f32;
     let (mut stat_at, mut got_samples) = (0.0f64, 0usize);
     loop {
@@ -253,7 +254,7 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         if now - stat_at >= 5.0 {
             if let Some(mut f) = file.as_ref() {
                 use std::io::Write;
-                let _ = writeln!(f, "{now:7.1} s  {}  input: {got_samples} samples in {:.1} s, level {audio_db:.0} dBFS, state {:?}", cfg.call, now - stat_at, st.state);
+                let _ = writeln!(f, "{now:7.1} s  {}  input: {got_samples} samples in {:.1} s, level {audio_db:.0} dBFS, state {:?}, {} looks, {:.2} s of work", cfg.call, now - stat_at, st.state, ear.looks, ear.busy_s);
             }
             stat_at = now;
             got_samples = 0;
@@ -336,7 +337,14 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
                 (None, Some((what, _))) => Some((what.clone(), false)),
                 _ => None,
             };
-            v.load = if ear.looks > 0 { (ear.busy_s / now.max(1.0)) as f32 } else { 0.0 };
+            // The load of the last 30 s. Before, it was the mean since the
+            // start, which hid a change.
+            while work.len() > 1 && work[1].0 < now - 30.0 {
+                work.pop_front();
+            }
+            work.push_back((now, ear.busy_s));
+            let (t, w) = work[0];
+            v.load = if now - t > 1.0 { ((ear.busy_s - w) / (now - t)) as f32 } else { 0.0 };
             if st.state != State::Idle && !st.peer.is_empty() {
                 v.far = st.peer.clone();
             }
