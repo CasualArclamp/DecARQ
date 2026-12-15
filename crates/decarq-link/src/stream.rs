@@ -18,9 +18,16 @@ const LOOK_MAX: usize = 12000;
 /// (hop::find 10 ms, acquire 13 ms), 15 % of one core at 0.2 s gaps. An
 /// older processor can need three times as long.
 const IDLE_LOAD: f64 = 0.3;
+/// The same, while a burst comes in. A longer gap makes the answer late: with
+/// 0.5 the turn took 0.1 to 0.3 s more (measured on a simulated link).
+const BURST_LOAD: f64 = 0.9;
 /// With no preamble in the samples, the listener keeps this much: more than
 /// the long preamble (1.3 s with its tail).
 const KEEP_S: f64 = 1.6;
+/// After a burst that the station cannot read, the listener keeps this much.
+/// The sender of a call that had no answer calls again 5 to 6 s after its
+/// burst of 4.2 s (derived), so the next call is at most 4 s old here.
+const NEXT_S: f64 = 4.0;
 
 pub struct Listener {
     buf: Vec<C32>,
@@ -67,6 +74,7 @@ impl Listener {
         self.fresh = 0;
         self.since = None;
         self.wait_for = 0;
+        self.gap = LOOK;
     }
 
     /// New samples; `now` is the time of the last one. True when the station
@@ -74,12 +82,16 @@ impl Listener {
     pub fn push(&mut self, st: &mut Station, x: &[C32], now: f64) -> bool {
         self.buf.extend_from_slice(x);
         self.fresh += x.len();
-        let gap = if self.since.is_some() { LOOK } else { self.gap };
+        // With a known length, the look comes when the burst is complete.
+        let gap = if self.wait_for > 0 { 1 } else { self.gap };
         if self.fresh < gap || self.buf.len() < self.wait_for {
             return false;
         }
         self.fresh = 0;
         let t0 = std::time::Instant::now();
+        if self.since.is_none() {
+            st.new_samples();
+        }
         let seen = st.hear_stream(&self.buf, now, false);
         self.looks += 1;
         let mut took = t0.elapsed().as_secs_f64();
@@ -96,11 +108,23 @@ impl Listener {
             Seen::Preamble => {
                 // Not more than the longest burst, if the header was read wrong.
                 self.wait_for = st.need().min(self.buf.len() + (MAX_BURST_S * FS) as usize);
+                // A burst of unknown length makes each look longer. The looks
+                // must not take more time than the audio, or the audio waits.
+                self.gap = ((took / BURST_LOAD * FS) as usize).clamp(LOOK, LOOK_MAX);
                 let since = *self.since.get_or_insert(now);
                 // The longest burst is over: the station cannot read this one.
+                // The next one can be in the buffer already, so its samples stay.
+                // Without them, a second call that came at this time was lost:
+                // 4 of 12 connects on the flutter channel took 10 to 30 s more
+                // (measured, `decarq stream`).
                 if now - since > MAX_BURST_S + 0.5 {
-                    st.hear_stream(&self.buf, now, true);
+                    if st.hear_stream(&self.buf, now, true) == Seen::Read {
+                        self.clear();
+                        return true;
+                    }
+                    let tail = self.buf.split_off(self.buf.len().saturating_sub((NEXT_S * FS) as usize));
                     self.clear();
+                    self.buf = tail;
                 }
             }
             Seen::Nothing => {
@@ -139,6 +163,12 @@ pub struct StreamRun {
 /// `messages`: (station, bytes), queued at the connect. The run ends after
 /// the disconnect or at `max_s`.
 pub fn run(model: &decarq_chan::Model, snr_db: f32, messages: &[(usize, usize)], seed: u64, max_s: f64) -> StreamRun {
+    run_late(model, snr_db, messages, seed, max_s, [0.0; 2])
+}
+
+/// As `run`, with stations on slow processors: each burst of station `i` goes
+/// out `late[i]` seconds after its time.
+pub fn run_late(model: &decarq_chan::Model, snr_db: f32, messages: &[(usize, usize)], seed: u64, max_s: f64, late: [f64; 2]) -> StreamRun {
     use crate::station::{Control, Kind};
     use decarq_chan::{Channel, Noise};
     use decarq_core::{Profile, power};
@@ -192,7 +222,7 @@ pub fn run(model: &decarq_chan::Model, snr_db: f32, messages: &[(usize, usize)],
         }
         // Transmit.
         for i in 0..2 {
-            if now < busy_until[i] || st[i].deadline().is_none_or(|d| d > now) {
+            if now < busy_until[i] || !st[i].due(now - late[i], ear[i].busy()) {
                 continue;
             }
             let Some((label, burst)) = st[i].transmit(now) else { continue };
@@ -247,6 +277,33 @@ mod tests {
         assert!(r.connected && r.closed, "{:#?}", r.log);
         assert!(r.right && r.delivered == [1500, 600], "{:?} {:#?}", r.delivered, r.log);
         assert_eq!(r.overlaps, 0, "{:#?}", r.log);
+    }
+
+    /// On a clean link the station stays at the OFDM levels. A long-preamble
+    /// look at a burst with the short preamble gave a false Doppler spread,
+    /// and the link went to level 24 for each second burst.
+    #[test]
+    fn a_clean_link_stays_at_ofdm() {
+        let model = decarq_chan::model("awgn").unwrap();
+        let r = run(&model, 45.0, &[(0, 12000)], 5, 240.0);
+        println!("{:.0} s, {:#?}", r.seconds, r.log);
+        assert!(r.right, "{:?}", r.delivered);
+        assert!(!r.log.iter().any(|l| l.contains("DATA level 2") || l.contains("DATA level 16")), "{:#?}", r.log);
+    }
+
+    /// The other station answers late, as on a slow processor (Arclamp: "the
+    /// faster machine on the other end doesnt wait long enough for the ack").
+    /// The data gets through, and the caller learns to wait: after the first
+    /// answers no burst goes out on top of another one.
+    #[test]
+    fn a_fast_station_waits_for_a_slow_one() {
+        let model = decarq_chan::model("awgn").unwrap();
+        for late in [0.5, 1.0, 2.0] {
+            let r = run_late(&model, 15.0, &[(0, 4000)], 3, 400.0, [0.0, late]);
+            println!("late {late}: {:.0} s, {} overlaps, delivered {:?}", r.seconds, r.overlaps, r.delivered);
+            assert!(r.right && r.delivered[1] == 4000, "late {late}: {:?} {:#?}", r.delivered, r.log);
+            assert!(r.overlaps <= if late < 1.2 { 0 } else { 4 }, "late {late}: {} {:#?}", r.overlaps, r.log);
+        }
     }
 }
 

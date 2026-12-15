@@ -1566,3 +1566,68 @@ The causes and the fixes:
 
 Check of the ring: a film of the waterfall at 10 frames a second. Each frame
 is the frame before, moved down by 5 to 7 rows, with no pixel difference.
+
+### A slow station answers late
+
+Arclamp: "looks like on slower machines the faster machine on the other end
+doesnt wait long enough for the ack from the slow end". The sender waited
+0.8 s above the length of the ACK. A slow station answered later, and the
+sender sent again on top of the ACK. Both bursts were lost.
+
+The rules now:
+
+- The wait starts at 1.5 s. It then follows the time of the answers: the latest answer (with a slow decay) plus 0.5 s, from 0.8 s to 5 s.
+- Two answers in sequence that do not come add 1 s. One lost answer adds nothing, because that is usual on a fading channel.
+- When a burst comes in at the time of the repeat, the station lets that burst end first.
+
+The receiver had three related faults:
+
+- A look at an incomplete burst searched for the start again each time. It now keeps the place. While a burst comes in, the gap between looks grows with the time of one look.
+- A look with the long preamble at a burst with the short one gave a false Doppler spread. A clean link then went to level 24 for each second burst. The spread now counts one time, when the burst is read.
+- A station that could not read a burst discarded all samples 9.5 s later. A second call that came then was lost with them. The station now keeps the last 4 s.
+
+Measured between two station windows on virtual audio cables, 12 000 bytes.
+The slow receiver makes each look take N times as long (`DECARQ_SLOW`):
+
+| Receiver | v0.1.8 | v0.1.9 |
+|---|---|---|
+| 1x | 51.6 s, 0 repeats | 18.3 s, 0 repeats |
+| 4x | 3892 bytes in 90 s, 4 repeats | 19.3 s, 0 repeats |
+| 8x | 3892 bytes in 90 s, 5 repeats | 20.3 s, 0 repeats |
+
+Session time in simulation (`decarq stream`, 1500 and 800 bytes, mean of 24
+runs with its standard error):
+
+| Channel | v0.1.8 | v0.1.9 |
+|---|---|---|
+| `mq` 14 dB | 56.8 ± 3.0 s | 54.4 ± 2.8 s |
+| `mm` 14 dB | 48.8 ± 4.6 s | 49.3 ± 4.5 s |
+| `flutter` 14 dB | 65.7 ± 1.2 s | 68.2 ± 1.8 s |
+| `flutter` 8 dB | 91.6 ± 2.3 s | 93.5 ± 2.6 s |
+
+### Arcs in the OFDM-S diagram
+
+The symbols of levels 23 and 24 made short arcs. The outer carriers have no
+pilot on their outer side, so a small delay turned them. A clock difference
+between two sound cards makes the delay larger during the burst. The receiver
+now finds the delay from the pilots (17 symbols at a time) and removes it
+before the channel estimate.
+
+| Delay | Largest phase error before | After |
+|---|---|---|
+| 0.5 sample | 5.9° | 2.6° |
+| 1 sample | 9.2° | 3.9° |
+
+Two paths far apart have no one delay, and the correction then made the
+estimate worse. The receiver thus tries each burst start with and without the
+correction. Level 24 on `mq` at 8 dB: 451 bit/s before, 595 bit/s after (mean
+of 4 seeds). On `mm` and `flutter`: equal or better, but for two `mm` runs of
+eight with 9 to 10 % less.
+
+### The waterfall of the own transmission
+
+The picture came up to 0.9 s after the sound (measured from a screenshot). The
+station calculated the power of the full burst again for each part, after the
+sound started, and the thread lost parts of a sample at each step. Both are
+now done one time, before the sound starts. The picture is now about 0.13 s
+from the sound.

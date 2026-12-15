@@ -282,18 +282,25 @@ fn run(cfg: &Settings, view: &Arc<Mutex<View>>, cmd: &Receiver<Cmd>, monitor: Ar
         }
 
         // ---- Transmit.
-        if tx.is_none() && st.deadline().is_some_and(|d| d <= now) {
+        if tx.is_none() && st.due(now, ear.busy()) {
             let lead = f64::from(cfg.tx_delay_ms) / 1e3;
             match st.transmit(now + lead) {
                 Some((label, burst)) => {
                     if let Err(why) = ptt.set(true) {
                         log(now, format!("PTT: {why}"));
                     }
-                    std::thread::sleep(Duration::from_secs_f64(lead));
-                    feed.push(&burst, 0.25 / power(&burst).sqrt().max(1e-9));
+                    // The gain and the picture first: the waterfall starts
+                    // with the sound (Arclamp: "the tx waterfall laggs"). The
+                    // power was found again for each sample, after the sound
+                    // started.
+                    let keyed = Instant::now();
+                    let gain = 0.25 / power(&burst).sqrt().max(1e-9);
+                    let picture: VecDeque<C32> = burst.iter().map(|v| v * gain).collect();
+                    std::thread::sleep(Duration::from_secs_f64(lead).saturating_sub(keyed.elapsed()));
+                    show.own(Some(picture));
+                    feed.push(&burst, gain);
                     log(now, format!("{}  {label}", cfg.call));
                     let t = t0.elapsed().as_secs_f64();
-                    show.own(Some(burst.iter().map(|v| v * (0.25 / power(&burst).sqrt().max(1e-9))).collect()));
                     tx = Some((label, t + burst.len() as f64 / FS));
                 }
                 None => log(now, "no answer: the station stops".to_string()),
@@ -354,6 +361,8 @@ impl Show {
         std::thread::spawn(move || {
             let mut fall = Fall::new();
             let mut last = Instant::now();
+            // Samples of the burst that are due, with the part of a sample.
+            let mut due = 0.0f64;
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
                 let x = tap.take();
                 let now = Instant::now();
@@ -361,11 +370,17 @@ impl Show {
                 last = now;
                 let rows = match own2.lock().unwrap().as_mut() {
                     Some(burst) => {
-                        let n = ((dt * FS) as usize).min(burst.len());
+                        due += dt * FS;
+                        let n = (due as usize).min(burst.len());
+                        due -= n as f64;
+                        if burst.is_empty() {
+                            due = 0.0;
+                        }
                         let part: Vec<C32> = burst.drain(..n).collect();
                         fall.push(&part, false)
                     }
                     None => {
+                        due = 0.0;
                         speaker.push(&x, 1.0);
                         fall.push(&x, true)
                     }

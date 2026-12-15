@@ -20,7 +20,7 @@ use decarq_phy::mfsk::Mfsk;
 use decarq_core::{C32, FS, Profile};
 use decarq_fec::frame::{Frame, FrameType};
 use decarq_phy::dsss::{Dsss, identify, tone};
-use decarq_phy::probe::{Preamble, Sounding, acquire, longer};
+use decarq_phy::probe::{Preamble, Sounding, acquire, acquire_within, longer};
 
 /// Time for a radio to go from transmit to receive or back (DESIGN.md: the
 /// default before the stations measure it).
@@ -44,6 +44,20 @@ const OFFER_WAIT_S: f64 = MAX_BURST_S + 0.4;
 const IDLE_WAIT_S: f64 = 2.0;
 /// A station that only answers goes back to idle after this time with no burst.
 const WATCHDOG_S: f64 = 90.0;
+/// Time for the answer of the other station, on top of the length of the
+/// answer: both radios switch, the path, and the decode. It was 0.8 s, and a
+/// station on an 8th gen Core answered later than that, so the sender sent
+/// again on top of the ACK (Arclamp: "the faster machine on the other end
+/// doesnt wait long enough for the ack from the slow end").
+const SLACK_FIRST_S: f64 = 1.5;
+/// The shortest wait, after answers that came at once.
+const SLACK_MIN_S: f64 = 0.8;
+/// After two answers in sequence that did not come, the sender waits this much
+/// longer.
+const SLACK_STEP_S: f64 = 1.0;
+const SLACK_MAX_S: f64 = 5.0;
+/// The wait above the latest answers.
+const SLACK_OVER_S: f64 = 0.5;
 const CONNECT_TRIES: u32 = 8;
 const CLOSE_TRIES: u32 = 3;
 const OFFER_TRIES: u32 = 8;
@@ -292,6 +306,17 @@ pub struct Station {
     /// The operator's limits for the level out and the level in.
     limits: (usize, usize),
     deadline: Option<f64>,
+    /// How long it waits for an answer, above the length of the answer.
+    slack: f64,
+    /// How late the answers came, with a slow decay.
+    late: f64,
+    /// End of its last burst that needs an answer, plus the answer's length.
+    answer_at: Option<f64>,
+    /// Answers in sequence that did not come.
+    missed: u32,
+    /// The last look found a burst of a known length: the number of samples it
+    /// looked at, and if the burst has the tone pattern.
+    found: Option<(usize, bool)>,
     reply: Option<Reply>,
     awaiting_ack: bool,
     /// It has the turn, and the other station did not answer since.
@@ -330,6 +355,11 @@ impl Station {
             rx: Receiver::new(profile),
             limits: (crate::NO_LIMIT, crate::NO_LIMIT),
             deadline: None,
+            slack: SLACK_FIRST_S,
+            late: 0.0,
+            answer_at: None,
+            missed: 0,
+            found: None,
             reply: None,
             awaiting_ack: false,
             fresh: false,
@@ -356,6 +386,7 @@ impl Station {
         self.flutter_ctrl = false;
         self.limit(self.limits.0, self.limits.1);
         self.reply = None;
+        (self.slack, self.late, self.answer_at, self.missed) = (SLACK_FIRST_S, 0.0, None, 0);
         self.awaiting_ack = false;
         self.fresh = false;
         self.tries = 0;
@@ -452,6 +483,53 @@ impl Station {
         self.deadline
     }
 
+    /// The station sends now. `busy`: a burst that it cannot read yet comes
+    /// in. A station that waits for an answer lets that burst end first; its
+    /// own burst on top of the answer loses both.
+    pub fn due(&self, now: f64, busy: bool) -> bool {
+        let Some(d) = self.deadline else { return false };
+        let hold = match self.state {
+            _ if !busy || self.reply.is_some() => 0.0,
+            State::Offering => MAX_BURST_S,
+            State::Calling | State::Closing => Control::seconds(self.profile),
+            State::Sending if self.awaiting_ack => self.ack_seconds(false),
+            _ => 0.0,
+        };
+        now >= d + hold
+    }
+
+    /// How long this station waits for an answer, above its length, s.
+    pub fn slack(&self) -> f64 {
+        self.slack
+    }
+
+    /// An answer did not come. One lost answer is usual on a fading channel,
+    /// and a longer wait then costs time: the links on the flutter channel
+    /// took 10 % longer (measured). Two in sequence can be a slow station.
+    fn no_answer(&mut self) {
+        if self.answer_at.take().is_none() {
+            return;
+        }
+        self.missed += 1;
+        if self.missed >= 2 {
+            self.slack = (self.slack + SLACK_STEP_S).min(SLACK_MAX_S);
+        }
+    }
+
+    /// An answer came, and it ended at `end`.
+    fn answered(&mut self, end: f64) {
+        self.missed = 0;
+        if let Some(at) = self.answer_at.take() {
+            self.late = (end - at).clamp(0.0, SLACK_MAX_S).max(0.9 * self.late);
+            self.slack = (self.late + SLACK_OVER_S).clamp(SLACK_MIN_S, SLACK_MAX_S);
+        }
+    }
+
+    /// The samples of the next look are not those of the last one.
+    pub fn new_samples(&mut self) {
+        self.found = None;
+    }
+
     fn control(&self, kind: Kind, level: u8) -> Vec<C32> {
         let c = Control { kind, level, to: self.peer.clone(), from: self.call.clone() };
         if self.flutter_ctrl || self.tx.flutter() || self.rx.flutter() { c.burst_flutter(self.profile) } else { c.burst(self.profile) }
@@ -465,7 +543,11 @@ impl Station {
     /// station gave up and is idle, or it has nothing to send.
     pub fn transmit(&mut self, now: f64) -> Option<(String, Vec<C32>)> {
         self.deadline = None;
-        let answer = 2.0 * SWITCH_S + AIR_S + 0.3;
+        if self.reply.is_none() && matches!(self.state, State::Calling | State::Closing | State::Sending) {
+            self.no_answer();
+        }
+        self.answer_at = None;
+        let answer = self.slack;
         let (label, burst, wait) = if let Some(reply) = self.reply.take() {
             match reply {
                 Reply::Ack(ack, fast) => {
@@ -537,8 +619,20 @@ impl Station {
         let end = now + burst.len() as f64 / FS + AIR_S;
         self.deadline = match wait {
             Wait::Never => None,
-            Wait::After(w) => Some(end + w),
-            Wait::Fresh(w) => Some((end + w).max(now + OFFER_WAIT_S + self.ack_seconds(false) + 0.6)),
+            Wait::After(w) => {
+                // Not for a burst that only answers, and not for the turn
+                // burst: the other station can keep the turn for a time.
+                if w < OFFER_WAIT_S && self.state != State::Offering {
+                    self.answer_at = Some(end - AIR_S + w - answer);
+                }
+                Some(end + w)
+            }
+            // The other station can send its turn burst again until it hears
+            // this one.
+            Wait::Fresh(w) => {
+                self.answer_at = Some(end - AIR_S + w - answer);
+                Some((end + w).max(now + OFFER_WAIT_S + answer - SLACK_MIN_S + self.ack_seconds(false) + 0.6))
+            }
         };
         Some((label, burst))
     }
@@ -550,7 +644,7 @@ impl Station {
         }
         self.tries += 1;
         let burst = self.control(Kind::Disconnect, 0);
-        let wait = 2.0 * SWITCH_S + AIR_S + 0.3 + Control::seconds(self.profile).max(burst.len() as f64 / FS);
+        let wait = self.slack + Control::seconds(self.profile).max(burst.len() as f64 / FS);
         Some(("DISCONNECT".to_string(), burst, Wait::After(wait)))
     }
 
@@ -559,7 +653,7 @@ impl Station {
     fn offer(&mut self) -> (String, Vec<C32>, Wait) {
         let fast = self.last_snr >= FAST_ACK_SNR_DB;
         let code = TURN_CODE + (u32::from(fast) << 5 | u32::from(self.rx.reply().level));
-        ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(fast)), Wait::After(OFFER_WAIT_S))
+        ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(fast)), Wait::After(OFFER_WAIT_S + self.slack - SLACK_MIN_S))
     }
 
     /// What the radio heard, and the time at which it ended.
@@ -601,8 +695,17 @@ impl Station {
             _ => &[false, true],
         };
         let mut heard = false;
+        // The last look read the start of this burst: look for the start in
+        // the same samples only. On the full burst the search took more time
+        // than the decode, and the answer went out late on a slow processor.
+        let found = self.found.take().filter(|f| !last && f.0 <= rx.len());
         // A burst with the tone pattern: MFSK data or an MFSK control burst.
-        match hop::find(rx) {
+        let pattern = match found {
+            Some((_, false)) => Err(0),
+            Some((n, true)) => hop::find(&rx[..n]),
+            None => hop::find(rx),
+        };
+        match pattern {
             Ok(f) => {
                 heard = true;
                 self.control_points.clear();
@@ -630,6 +733,7 @@ impl Station {
                     return Seen::Read;
                 }
                 if !last && self.rx.need > 0 {
+                    self.found = Some((found.map_or(rx.len(), |f| f.0), true));
                     return Seen::Preamble;
                 }
             }
@@ -644,7 +748,12 @@ impl Station {
         }
         for &short in classes {
             let pre = ack_preamble(self.profile, short);
-            let Some((mf, s)) = acquire(&pre, rx) else { continue };
+            let Some((mf, s)) = (match found {
+                Some((n, _)) => acquire_within(&pre, rx, n),
+                None => acquire(&pre, rx),
+            }) else {
+                continue;
+            };
             heard = true;
             // The short preamble is the end of the long one.
             if short && longer(&pre, &mf, &s) {
@@ -688,6 +797,14 @@ impl Station {
                 }
                 self.tx.note_channel(&sounding, short);
                 return Seen::Read;
+            }
+            // The header is read and the burst is not complete. The other
+            // preamble class must not look at it: the long preamble on a burst
+            // with the short one gave a false Doppler spread, and a link with
+            // 56 dB SNR went to the flutter levels (measured).
+            if !last && self.rx.need > 0 {
+                self.found = Some((found.map_or(rx.len(), |f| f.0), false));
+                return Seen::Preamble;
             }
         }
         if !last {
@@ -789,6 +906,9 @@ impl Station {
     fn handle(&mut self, event: Event, snr: f32, end: f64) {
         self.last_snr = snr;
         self.earliest = end + SWITCH_S;
+        if matches!((self.state, &event), (State::Sending, Event::Ack(_)) | (State::Calling | State::Closing, Event::Control(_))) {
+            self.answered(end);
+        }
         match (self.state, event) {
             (State::Sending, Event::Ack(ack)) => {
                 self.awaiting_ack = false;

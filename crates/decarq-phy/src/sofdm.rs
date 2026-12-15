@@ -36,6 +36,9 @@ pub struct Received {
 /// about 8 samples (its search step is 16 samples).
 pub const SEARCH: usize = 16;
 const STEP: usize = 2;
+/// Symbols on each side for the delay from the pilots: 8 (17 symbols, 113 ms,
+/// about 60 pairs of pilots).
+const DELAY_SPAN: usize = 8;
 
 impl Default for Sofdm {
     fn default() -> Self {
@@ -114,19 +117,43 @@ impl Sofdm {
     /// count as zero. The receiver keeps the timing that gives the smallest
     /// error of the data cells.
     pub fn receive(&self, rx: &[C32], nbits: usize) -> Received {
+        // With and without the delay correction: two paths far apart have no
+        // one delay, and the correction then makes the estimate worse
+        // (measured on the channel `mm`).
         (0..=2 * SEARCH / STEP)
-            .map(|i| self.receive_at(rx, i * STEP, nbits))
+            .flat_map(|i| [(i, true), (i, false)])
+            .map(|(i, one_delay)| self.receive_at(rx, i * STEP, nbits, one_delay))
             .min_by(|a, b| b.snr_db.total_cmp(&a.snr_db))
             .unwrap()
     }
 
-    fn receive_at(&self, rx: &[C32], at: usize, nbits: usize) -> Received {
+    /// Takes the delay out of the cells: the phase from one pilot to the next
+    /// (three carriers), from the pilots of `2 * DELAY_SPAN + 1` symbols.
+    /// The carriers at the edges have no pilot on their outer side and take
+    /// the nearest one, so a delay turns them. The delay moves in a burst
+    /// when the two sound cards do not have the same clock.
+    fn remove_delay(&self, grids: &mut [Vec<C32>]) {
+        let turn: Vec<C32> = grids
+            .iter()
+            .enumerate()
+            .map(|(s, g)| (3..self.carriers()).filter(|&j| self.is_pilot(s, j)).map(|j| g[j] * g[j - 3].conj()).sum())
+            .collect();
+        for (s, g) in grids.iter_mut().enumerate() {
+            let near = &turn[s.saturating_sub(DELAY_SPAN)..(s + DELAY_SPAN + 1).min(turn.len())];
+            let slope = near.iter().sum::<C32>().arg() / 3.0;
+            for (j, v) in g.iter_mut().enumerate() {
+                *v *= C32::from_polar(1.0, -slope * (j as f32 - self.half as f32));
+            }
+        }
+    }
+
+    fn receive_at(&self, rx: &[C32], at: usize, nbits: usize, one_delay: bool) -> Received {
         let symbols = self.symbols(nbits);
         let len = self.symbol_len();
         // The FFT window starts a quarter of the guard early: a little
         // timing error then stays inside the guard.
         let adv = self.cp / 4;
-        let grids: Vec<Vec<C32>> = (0..symbols)
+        let mut grids: Vec<Vec<C32>> = (0..symbols)
             .map(|s| {
                 let start = at + s * len + self.cp - adv;
                 let mut x: Vec<C32> = (0..self.n).map(|i| rx.get(start + i).copied().unwrap_or(C32::ZERO)).collect();
@@ -139,6 +166,9 @@ impl Sofdm {
                     .collect()
             })
             .collect();
+        if one_delay {
+            self.remove_delay(&mut grids);
+        }
         // Pilots, interpolated in frequency.
         let raw: Vec<Vec<C32>> = grids
             .iter()
@@ -241,6 +271,38 @@ mod tests {
             let r = m.receive(&rx, b.len());
             assert!(b.iter().zip(&r.llr).all(|(x, l)| (*x == 0) == (*l > 0.0)), "{shift}");
             assert!(r.doppler_hz < 1.0, "{}", r.doppler_hz);
+        }
+    }
+
+    /// The equalised symbols sit at the four QPSK points on each carrier, also
+    /// at the edges of the band and with a timing error of a part of a
+    /// sample. Before the delay came out of the pilots, the edge carriers (no
+    /// pilot on their outer side) made arcs in the symbol diagram.
+    #[test]
+    fn the_symbols_make_points_and_not_arcs() {
+        let m = Sofdm::default();
+        let b = bits(2048, 4);
+        let tx = crate::fast::band_filter(&m.modulate(&b));
+        let skip = (tx.len() - m.burst_len(b.len())) / 2;
+        for (tau, ppm) in [(0.0f64, 0.0f64), (0.5, 0.0), (1.0, 0.0), (0.5, 100.0)] {
+            // The delay and the clock error, with a windowed sinc.
+            let mut rx = vec![C32::ZERO; SEARCH];
+            rx.extend((0..tx.len() - skip).map(|i| {
+                let t = (i + skip) as f64 * (1.0 + ppm * 1e-6) - tau;
+                let k0 = t.floor() as isize;
+                (k0 - 15..=k0 + 16)
+                    .filter_map(|k| {
+                        let d = t - k as f64;
+                        let x = std::f64::consts::PI * d;
+                        let w = if d == 0.0 { 1.0 } else { x.sin() / x * (0.5 + 0.5 * (x / 17.0).cos()) };
+                        tx.get(usize::try_from(k).ok()?).map(|v| v * w as f32)
+                    })
+                    .sum::<C32>()
+            }));
+            let r = m.receive(&rx, b.len());
+            let worst = r.points.iter().map(|z| (z * C32::new(z.re.signum(), z.im.signum()).conj()).arg().abs().to_degrees()).fold(0f32, f32::max);
+            println!("delay {tau}, clock {ppm} ppm: SNR {:.1} dB, largest phase error {worst:.1} degrees", r.snr_db);
+            assert!(worst < 6.0, "delay {tau}, clock {ppm} ppm: {worst}");
         }
     }
 

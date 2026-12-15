@@ -1155,7 +1155,11 @@ impl Receiver {
     /// Looks for a data burst after a preamble of one class, and takes it in.
     /// `extra` holds other sequence numbers that a DSSS burst can have here.
     pub fn try_data(&mut self, rx: &[C32], short: bool, pre: &Preamble, mf: &[C32], s: &Sounding, extra: &[u32]) -> Tried {
-        if !short {
+        // On a stream, the look can be at a burst whose class is not known
+        // yet. The long preamble on a burst with the short one gives a false
+        // spread, and a clean link went to the flutter levels (measured on
+        // 56 dB SNR). The spread counts when the burst is read, one time.
+        if !short && !self.stream {
             self.note_doppler(s.doppler_hz);
         }
         let codes_of = |kind: u8| data_codes(short, kind);
@@ -1172,6 +1176,9 @@ impl Receiver {
         }
         let Some(code) = code else { return Tried::No };
         if extra.contains(&code) {
+            if !short && self.stream {
+                self.note_doppler(s.doppler_hz);
+            }
             return Tried::Other(code);
         }
         // An OFDM burst gives a better SNR figure than its short preamble.
@@ -1180,6 +1187,9 @@ impl Receiver {
         let snr = self.take(rx, pre, mf, s, code, None);
         if self.cut_short && self.stream {
             return Tried::Wait;
+        }
+        if !short && self.stream {
+            self.note_doppler(s.doppler_hz);
         }
         let snr = snr.unwrap_or(s.snr_db);
         self.note_snr(snr);

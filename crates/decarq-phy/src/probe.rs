@@ -255,11 +255,18 @@ pub fn longer(pre: &Preamble, mf: &[C32], s: &Sounding) -> bool {
 /// which bends the pulse. So this works in two passes: find the offset, remove
 /// it from the received samples, then filter and measure again.
 pub fn acquire(pre: &Preamble, rx: &[C32]) -> Option<(Vec<C32>, Sounding)> {
-    let first = analyse(pre, &pulse::matched(pre.profile, rx), MAX_OFFSET_HZ)?;
+    acquire_within(pre, rx, rx.len())
+}
+
+/// As `acquire`, but the preamble is in the first `within` samples. The
+/// search takes most of the time, and a data burst is up to 9 s long.
+pub fn acquire_within(pre: &Preamble, rx: &[C32], within: usize) -> Option<(Vec<C32>, Sounding)> {
+    let within = within.min(rx.len());
+    let first = analyse(pre, &pulse::matched(pre.profile, &rx[..within]), MAX_OFFSET_HZ)?;
     let step = -TAU * f64::from(first.offset_hz) / FS;
     let fixed: Vec<C32> = rx.iter().enumerate().map(|(i, v)| v * rot(step * i as f64)).collect();
     let mf = pulse::matched(pre.profile, &fixed);
-    let mut s = analyse(pre, &mf, 0.0)?;
+    let mut s = analyse(pre, &mf[..within.min(mf.len())], 0.0)?;
     s.carrier_hz = first.offset_hz + s.offset_hz;
     Some((mf, s))
 }
