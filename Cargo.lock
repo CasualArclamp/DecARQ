@@ -572,14 +572,14 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "decarq-chan"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "decarq-core",
 ]
 
 [[package]]
 name = "decarq-chat"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "eframe",
  "rfd",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "decarq-cli"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "decarq-chan",
  "decarq-core",
@@ -598,21 +598,21 @@ dependencies = [
 
 [[package]]
 name = "decarq-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "num-complex",
 ]
 
 [[package]]
 name = "decarq-fec"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "decarq-core",
 ]
 
 [[package]]
 name = "decarq-gui"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "cpal",
  "decarq-chan",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "decarq-link"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "decarq-chan",
  "decarq-core",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "decarq-mail"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "decarq-chat",
  "ed25519-dalek",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "decarq-phy"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "decarq-chan",
  "decarq-core",
