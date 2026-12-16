@@ -322,6 +322,22 @@ mod tests {
         assert!(o.throughput() > 80.0, "{o:?}");
     }
 
+    /// 10 Hz with a delay span of 6 ms (`ld`): the coherent levels have
+    /// repeats in half of their bursts there, and the link goes to
+    /// differential OFDM. Measured at 18 dB: 695 to 703 bit/s; with the
+    /// coherent levels only (v0.1.13): 209 to 244 bit/s. The 500 profile:
+    /// 101 to 105 bit/s; before: 45 to 47 bit/s.
+    #[test]
+    fn a_10_hz_link_goes_to_differential_ofdm() {
+        let model = decarq_chan::model("ld").unwrap();
+        for (profile, least) in [(Profile::P2400, 500.0), (Profile::P500, 75.0)] {
+            let o = run(&Setup { profile, model: &model, snr_db: 18.0, seconds: 300.0, level: None, seed: 1, ramp_db: 0.0, record: false, guard: None });
+            assert_eq!(o.wrong_bytes, 0);
+            assert!(o.at_level[crate::first_dofdm(profile)..].iter().sum::<usize>() > 15, "{o:?}");
+            assert!(o.throughput() > least, "{o:?}");
+        }
+    }
+
     #[test]
     fn a_strong_steady_link_delivers_right_data_at_the_top_level() {
         let model = decarq_chan::model("awgn").unwrap();

@@ -9,6 +9,7 @@ pub mod mfsk;
 pub mod probe;
 pub mod pulse;
 pub mod select;
+pub mod dofdm;
 pub mod sofdm;
 
 #[cfg(test)]

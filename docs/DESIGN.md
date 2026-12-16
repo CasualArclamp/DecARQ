@@ -1453,7 +1453,7 @@ works below 0 dB per symbol.
 
 Arclamp: "can you add the other modes to the mode selection drop downs". The
 "Max rate out" and "Max rate in" lists held levels 1 to 15 only. They now hold
-all 24 levels, the fastest first. A level in the list stands for its net rate:
+all levels, the fastest first. A level in the list stands for its net rate:
 
 - The coherent levels (DSSS, OFDM) go up to their highest level at or below that rate. Their rates go up with the level, so a coherent limit works as before.
 - The flutter levels (MFSK, OFDM-S) do the same. This was already the rule for them.
@@ -1640,7 +1640,7 @@ Each burst of the link then has that width.
 
 ### Levels
 
-The table has 15 coherent levels and 5 flutter levels (see "Flutter levels
+The table has 15 coherent levels and 7 flutter levels (see "Flutter levels
 in the 500 Hz width"). The rates are net rates from the simulator
 (`decarq levels --profile 500`). The SNR is in 2400 Hz, as for all figures.
 
@@ -1895,7 +1895,7 @@ Open: no level uses 32 tones in groups. The crest factor with 8 tones at a
 time is not measured, and the tone Doppler limits of the link are for 16
 tones. At 500 Hz, 16 tones (31 Hz apart) fail on `flutter` and `hd`.
 
-### Differential OFDM (measurement only)
+### Differential OFDM: the measurement
 
 Arclamp: "measure D-OFDM". Each carrier carries the phase step from the same
 carrier in the symbol before (QPSK). There are no pilots and no channel
@@ -1923,9 +1923,143 @@ short against the fade time.
 - **5 Hz (`fast`):** about the same as OFDM-S with pilots.
 - At 500 Hz, the shapes with 5.3 ms symbols have three wide carriers and do not stay in the band. `ld` then has only the rate 1/4 at 9.3 dB.
 
-Open: no level uses it. A link needs the levels, a rule that tells a 10 Hz
-channel from a 30 Hz one (the tone Doppler reading), and the timing from
-the tone pattern.
+The levels of the next section use it.
+
+### Differential OFDM levels
+
+Arclamp: "Yes, build D-OFDM". Each width has two more flutter levels, after
+the OFDM-S levels. The burst has the tone pattern and the header word of the
+flutter family, then one reference symbol, then the data symbols.
+
+| Width | Level | Symbol + guard | Carriers | Code rate | Frames | Net bit/s |
+|---|---|---|---|---|---|---|
+| 2400 Hz | 25 | 5.3 ms + 4 ms (or 8 ms) | 13 x 187.5 Hz | 1/4 | 3 | 671 |
+| 2400 Hz | 26 | 5.3 ms + 4 ms (or 8 ms) | 13 x 187.5 Hz | 1/2 | 7 | 1341 |
+| 500 Hz | 21 | 10.7 ms + 4 ms | 5 x 93.75 Hz | 1/4 | 1 | 165 |
+| 500 Hz | 22 | 10.7 ms + 4 ms | 5 x 93.75 Hz | 1/2 | 2 | 329 |
+
+The net rates are from `decarq levels`. The 8 ms guard is the long guard of
+the link: the sender uses it when its soundings show a long delay span.
+
+**Header word.** The word of a flutter data burst has 13 bits now. Bit 12
+tells differential OFDM; then the level code is 0 or 1 and bit 10 is the long
+guard. A word with bit 12 at 0 has the same tones as before. Versions up to
+0.1.13 do not read a burst with bit 12, so the two stations need this version
+for these levels. All other bursts are the same.
+
+**Timing.** The tone pattern gives the start to some samples. The receiver
+tries the starts from -24 to +24 samples in steps of 4 and keeps the one with
+the best SNR. It removes a common turn of the phase steps (fourth power), so
+a frequency error of some hertz does no harm.
+
+**Level from its own SNR.** The SNR from the tone pattern stays at 7.9 dB on
+the 6 ms channel, at each channel SNR. The receiver thus measures the SNR on
+the phase steps. It asks for the second level from a reading of 8.2 dB and
+goes back to the first level below 7.6 dB. At a reading of 8.5 to 8.8 dB the
+second level had 4 % repeats and 1.6 to 1.8 times the rate of the first one;
+at 7.6 dB it had 11 % repeats and a lower rate (measured, `decarq arq
+--level 26` on `hm` and `ld`).
+
+**Which channel gets these levels.** A burst gets through at 10 Hz and fails
+at 25 to 30 Hz. No reading tells the two apart with certainty, so the link
+tries, and a failed try makes the next one come later.
+
+- **500 Hz.** The link is in the flutter family on these channels. The sender
+  takes the fastest flutter level for the SNR that the receiver asks for.
+  After 2 lost differential OFDM bursts it stays off these levels for 40
+  bursts, then 80, up to 640. A burst that gets through sets this back to 40.
+- **2400 Hz.** The 10 Hz channels are below the limit of the flutter family
+  (12 Hz), and the coherent levels work there, but they lose 23 to 60 % of
+  their bursts. The receiver keeps a slow mean of the lost part and of the
+  rate of the coherent bursts, from level 5 up. A try of differential OFDM
+  starts when all of these are true:
+  - The Doppler reading from the connect is 3 Hz or more.
+  - The coherent levels lose 20 % of their bursts or more.
+  - Their rate is below the rate of level 26.
+
+  The levels stay while their mean delivered rate is not below the coherent
+  figure by a ratio of 1.15. That figure grows 1 % with each burst, so the
+  coherent levels get a new try. A try with no burst through makes the wait
+  to the next try two times as long (40 to 640 bursts). The sender uses these
+  levels only on this request, and only when its own soundings read 13 Hz or
+  less. After 2 lost bursts it goes back to its last coherent level.
+
+**Measured: throughput.** `decarq arq`, 900 s for each figure, bit/s at -6,
+2, 10, 18 and 26 dB. The 2400 Hz lines for `hm`, `ld` and `fast` are the mean
+of the seeds 1, 9, 21 and 22; the other lines are seed 9.
+
+| Width | Channel | v0.1.13 | Now |
+|---|---|---|---|
+| 2400 | `hm` (10 Hz, 3 ms) | 34, 278, 592, 676, 684 | 34, 288, 753, 829, 879 |
+| 2400 | `ld` (10 Hz, 6 ms) | 33, 282, 327, 245, 258 | 33, 276, 326, 655, 687 |
+| 2400 | `fast` (5 Hz, 0.5 ms) | 26, 251, 1634, 2591, 4090 | 26, 236, 1634, 2591, 4090 |
+| 2400 | `flutter` (25 Hz) | 26, 131, 702, 752, 711 | 26, 131, 674, 752, 711 |
+| 2400 | `hd` (30 Hz, 7 ms) | 25, 90, 214, 217, 227 | the same |
+| 2400 | `mm` (0.5 Hz) | 47, 367, 1539, 2831, 5197 | 47, 331, 1539, 2831, 5197 |
+| 2400 | `md` (1 Hz) | 62, 344, 1252, 2664, 4280 | 59, 344, 1252, 2664, 4280 |
+| 2400 | `lm` (1.5 Hz) | 41, 405, 1528, 2769, 4377 | 41, 408, 1528, 2769, 4377 |
+| 500 | `hm` | 22, 43, 42, 44, 44 | 22, 98, 170, 178, 176 |
+| 500 | `ld` | 23, 47, 47, 46, 46 | 23, 90, 105, 101, 101 |
+| 500 | `flutter` | 23, 99, 184, 200, 200 | 23, 99, 207, 219, 219 |
+| 500 | `hd` | 23, 45, 47, 47, 47 | 23, 44, 49, 49, 49 |
+| 500 | `fast` | 29, 97, 95, 117, 112 | 29, 97, 105, 109, 118 |
+| 500 | `lm` (1.5 Hz) | 22, 87, 376, 573, 617 | 22, 87, 396, 556, 652 |
+
+(The 500 Hz gain on `flutter` and `hd` is the short tone ACK, which came
+after v0.1.13.)
+
+- **10 Hz, 6 ms, from 18 dB:** 2.7 times at 2400 Hz. At 500 Hz: 2 times from
+  2 dB.
+- **10 Hz, 3 ms:** 1.2 to 1.3 times at 2400 Hz from 10 dB. One seed of four
+  is lower at 10 dB (512 against 588 bit/s). At 500 Hz: 2.3 times at 2 dB and
+  4 times from 10 dB.
+
+Costs, measured:
+
+- At 2 dB the tries fail. `fast` loses 6 % there, and `mm` lost 10 % at the
+  one seed (a Doppler reading at a low SNR can be above 3 Hz).
+- A session of 2300 bytes ends before the gain pays for the first try: see
+  `ld` at 14 dB in the next table against its throughput figure.
+
+**Measured: sessions.** `decarq stream`, 6 sessions of 2300 bytes for each
+line. All 48 delivered the right bytes.
+
+| Width | Channel, SNR | Mean time before | Mean time now |
+|---|---|---|---|
+| 2400 | `hm`, 10 dB | 58 s | 58 s |
+| 2400 | `ld`, 14 dB | 145 s | 122 s |
+| 2400 | `flutter`, 10 dB | 83 s | 80 s |
+| 2400 | `mm`, 12 dB | - | 50 s |
+| 500 | `hm`, 10 dB | 470 s | 275 s |
+| 500 | `ld`, 10 dB | 410 s | 224 s |
+| 500 | `flutter`, 10 dB | 182 s | 185 s |
+| 500 | `hd`, 6 dB | 392 s | 428 s |
+
+"Before" is v0.1.13 at 2400 Hz and the build with the short tone ACK at
+500 Hz.
+
+**A fault found on the way: bytes delivered two times.** In sessions on `hd`
+at 2400 Hz and 8 dB, 4 of 30 delivered 124 or 248 bytes more than the sender
+gave, and then did not end. The cause: a decode error in an ACK gave a level
+at which the sender did not send. The sender then went to the next sequence
+number with no bytes taken from its queue, and sent them again as new data.
+The sender now takes such an ACK as no ACK. After the change: 30 of 30
+sessions right. The same code was in v0.1.13 (18 sessions there showed no
+such fault, but nothing prevented it).
+
+**Measured: audio cables.** Two station windows through two VB-Audio cables,
+with the limit at the differential OFDM level: level 26, 12 000 bytes in
+110 s, no repeat; level 22 at 500 Hz, 4000 bytes in 164 s, no repeat. No byte
+was wrong.
+
+Open:
+
+- No test on a radio.
+- On `hd` at 2400 Hz and 8 dB, about one session in three takes two times
+  as long (about 310 s against 155 s): the sender does not read some ACKs
+  in sequence. v0.1.13 does the same in 4 of 18 sessions. The 2400 Hz width
+  has no tone ACK.
+- The 2400 Hz rule has draft figures (3 Hz, the ratio 1.15, the waits).
 
 ### False paths in the short preamble
 

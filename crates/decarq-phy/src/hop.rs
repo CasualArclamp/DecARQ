@@ -8,11 +8,13 @@
 //! pattern needs no phase: each symbol is one tone, and the receiver counts in
 //! how many symbols the tone of the pattern is the strongest one.
 //!
-//! After the pattern comes a header word of 12 bits, and then the body of the
+//! After the pattern comes a header word of 13 bits, and then the body of the
 //! burst. The word is three symbols of 4 bits in a Reed-Solomon code of 16
 //! symbols over GF(16), sent two times with the symbols in a different order:
 //! 32 tones, of which two words have 4 or fewer in common. The receiver adds
-//! the tone powers of each of the 4096 words and takes the best one.
+//! the tone powers of each of the 8192 words and takes the best one. (Bit 12
+//! came with the differential OFDM levels: a word with that bit at 0 has the
+//! same tones as before, with a fourth coefficient of 0.)
 
 use crate::fast::fft;
 use decarq_core::{C32, FS, Rng, SNR_BW_HZ};
@@ -55,7 +57,7 @@ fn shape(narrow: bool) -> Shape {
 }
 
 /// Bits of the header word, and its symbols.
-pub const WORD_BITS: usize = 12;
+pub const WORD_BITS: usize = 13;
 /// Bits of the word of an ACK or a turn burst.
 pub const ACK_WORD_BITS: usize = 14;
 
@@ -210,7 +212,7 @@ fn gf_mul(a: usize, b: usize) -> usize {
 /// The pattern and the header word, at unit amplitude. The body of the burst
 /// comes directly after it.
 pub fn head(narrow: bool, word: u16) -> Vec<C32> {
-    head_of(narrow, word & 0xFFF, None)
+    head_of(narrow, word & ((1 << WORD_BITS) - 1), None)
 }
 
 /// The burst of an ACK or a turn offer on a channel that changes fast, in the

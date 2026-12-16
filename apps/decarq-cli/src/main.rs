@@ -161,6 +161,7 @@ fn main() {
                     decarq_link::Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
                     decarq_link::Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
                     decarq_link::Wave::Sofdm { .. } => "OFDM-S QPSK".to_string(),
+                    decarq_link::Wave::Dofdm { .. } => "D-OFDM DQPSK".to_string(),
                 };
                 println!("{:5}  {wave:10}  {:11}  {:6}  {:9}  {:13.0}  {:12.1}", i + 1, l.frame.name(), l.frames, l.bits, l.net_rate(profile), l.snr_db);
             }

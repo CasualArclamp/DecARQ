@@ -929,7 +929,7 @@ impl Station {
     /// A burst with the tone pattern. Gives the event, points for a display
     /// and the Doppler spread from the tones.
     fn read_hop(&mut self, rx: &[C32], f: &hop::Found) -> Option<(Event, Vec<C32>, f32)> {
-        if f.word >> 11 == 0 {
+        if f.word >> 11 & 1 == 0 {
             if !matches!(self.state, State::Offering | State::Receiving) {
                 return None;
             }

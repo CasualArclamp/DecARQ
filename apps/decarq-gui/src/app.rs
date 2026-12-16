@@ -105,6 +105,7 @@ fn wave_name(width: Profile, i: usize) -> String {
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
         Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
         Wave::Sofdm { .. } => "OFDM-S QPSK".to_string(),
+        Wave::Dofdm { .. } => "D-OFDM DQPSK".to_string(),
     }
 }
 
@@ -161,6 +162,12 @@ fn mode_tags(width: Profile, level: usize, guard: Option<Guard>) -> Option<(Stri
             tags.push((format!("{:.0} Hz", m.interval_hz()), BLUE));
             tags.push((format!("guard {:.1} ms", m.guard_ms()), BLUE));
             "OFDM-S QPSK".to_string()
+        }
+        Wave::Dofdm { .. } => {
+            let m = l.dofdm_guard(guard.unwrap_or(Guard::Medium))?;
+            tags.push((format!("{:.0} Hz", m.interval_hz()), BLUE));
+            tags.push((format!("guard {:.0} ms", m.guard_ms()), BLUE));
+            "D-OFDM DQPSK".to_string()
         }
     };
     tags.push((format!("{} frame{}", l.frames, if l.frames == 1 { "" } else { "s" }), DIM));
@@ -918,11 +925,11 @@ impl App {
     /// Two lists for the highest level that the operator permits, out and in.
     fn limits(&mut self, ui: &mut Ui) {
         // All levels, the fastest first. A level stands for its rate: the
-        // coherent levels and the flutter levels (MFSK, OFDM-S) each go up to
+        // coherent levels and the flutter levels (MFSK, OFDM-S, D-OFDM) each go up to
         // their highest level at or below it.
         // Level order (Arclamp: the list sorted by rate was "all messed up";
         // "sort them in level order"): 1 to 15, then the flutter levels.
-        // The 500 Hz width has 15 coherent levels and 5 flutter levels.
+        // The 500 Hz width has 15 coherent levels and 7 flutter levels.
         let width = self.view.width;
         let order = 0..levels(width).len();
         let top = decarq_link::NO_LIMIT;
@@ -940,7 +947,7 @@ impl App {
                     for i in order.clone() {
                         if i == decarq_link::FIRST_MFSK {
                             ui.separator();
-                            ui.label(RichText::new("OFDM-S and MFSK only (flutter)").color(DIM));
+                            ui.label(RichText::new("MFSK, OFDM-S and D-OFDM only (flutter)").color(DIM));
                         }
                         changed |= ui.selectable_value(value, i, name(i)).changed();
                     }

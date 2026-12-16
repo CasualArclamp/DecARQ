@@ -24,16 +24,17 @@ The two pictures show version 0.1.12 on virtual audio cables, not on a radio.
 
 ## What it does
 
-- It changes its level to the channel. There are 24 levels, from 31 bit/s to 10 594 bit/s (net rates in the simulator).
-- It has three families of waveforms:
+- It changes its level to the channel. There are 26 levels, from 31 bit/s to 10 594 bit/s (net rates in the simulator).
+- It has four families of waveforms:
 
   | Levels | Waveform | For |
   |---|---|---|
   | 1 to 6 | DSSS | weak signals, down to about -14 dB SNR in 2400 Hz |
   | 7 to 15 | OFDM, QPSK to 256QAM | good channels, up to 10 594 bit/s |
   | 16 to 24 | MFSK and short-symbol OFDM (OFDM-S) | flutter paths, up to 1677 bit/s |
+  | 25 to 26 | differential OFDM (D-OFDM) | paths of about 10 Hz with a long delay span, up to 1341 bit/s |
 
-- It has two widths: 2400 Hz and 500 Hz. The calling station selects the width. The 500 Hz width has 15 levels, from 19 to 2168 bit/s, and 5 flutter levels, from 42 to 359 bit/s.
+- It has two widths: 2400 Hz and 500 Hz. The calling station selects the width. The 500 Hz width has 15 levels, from 19 to 2168 bit/s, and 7 flutter levels, from 42 to 359 bit/s.
 - A sounding at the start of each burst measures the SNR, the paths and the Doppler spread. The receiver uses these to select the next level.
 - Each repeat adds new code bits. The receiver adds them to the bits that it already has (incremental redundancy with soft combining).
 - The window shows the link, the FEC, the sounding, the received symbols and a waterfall.
