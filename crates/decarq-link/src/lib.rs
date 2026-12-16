@@ -1825,7 +1825,12 @@ impl Receiver {
             let sps = pre.profile.sps();
             let head = (pre.chip_count() + header_chips(self.profile) + decarq_phy::pulse::SPAN) * sps;
             let end = s.origin
-                + match (l.fast_wave_guard(guard_of(code)), l.mfsk()) {
+                // The MFSK modem with the guard of this burst. With the 4 ms
+                // guard for a burst with the 8 ms one, the end was 23 % early
+                // (measured: 6.7 s of 8.7 s), and the ACK went out
+                // while the sender still sent. The sender then lost each ACK
+                // of that sequence number (measured: 10 in sequence on `hd`).
+                + match (l.fast_wave_guard(guard_of(code)), l.mfsk_guard(guard_of(code))) {
                     (Some(wave), _) => head + wave.ofdm_len(nbits),
                     // The sounding of a tone-pattern burst has its origin at the body.
                     (_, Some(m)) => m.burst_len(nbits),
@@ -2219,6 +2224,33 @@ mod tests {
         let right = Ack { expect: 1, level: 4, got_level: 4, turn: false };
         assert!(tx.on_ack(Some((right, 20.0)), false));
         assert!(tx.delivered_bytes > 0 && tx.seq == 1);
+    }
+
+    /// A repeat of an MFSK burst that the receiver has: on a stream, the
+    /// receiver waits for the end of the burst with the guard of the burst.
+    #[test]
+    fn the_answer_to_a_repeat_waits_for_the_end_of_a_long_guard_burst() {
+        for (profile, level) in [(Profile::P2400, FIRST_MFSK + 4), (Profile::P500, FIRST_MFSK + 1)] {
+            let mut tx = Sender::new(profile, level);
+            tx.fixed_guard = Some(Guard::Long);
+            tx.push(&[0x5Au8; 4000]);
+            let mut rx = Receiver::new(profile);
+            let pad = |b: Vec<C32>| [vec![C32::ZERO; 1200], b, vec![C32::ZERO; 1200]].concat();
+            assert!(rx.on_burst(&pad(tx.burst())).is_some());
+            assert_eq!(rx.reply().expect, 1);
+            // The ACK did not get through: the sender sends the burst again.
+            tx.on_ack(None, true);
+            let again = tx.burst();
+            let end = 1200 + again.len();
+            let again = pad(again);
+            rx.stream = true;
+            // All but the last 5 % of the burst: no answer yet, and the
+            // receiver tells where the burst ends (within 20 ms).
+            let part = end - again.len() / 20;
+            let f = hop::find(profile == Profile::P500, &again[..part]).unwrap();
+            assert!(matches!(rx.try_flutter(&again[..part], &f), Tried::Wait), "{profile:?}");
+            assert!(rx.need > part && rx.need.abs_diff(end) < 240, "{profile:?}: need {} end {end}", rx.need);
+        }
     }
 
     /// A limit at any level is a rate limit for the two families.

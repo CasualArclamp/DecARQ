@@ -2055,11 +2055,35 @@ was wrong.
 Open:
 
 - No test on a radio.
-- On `hd` at 2400 Hz and 8 dB, about one session in three takes two times
-  as long (about 310 s against 155 s): the sender does not read some ACKs
-  in sequence. v0.1.13 does the same in 4 of 18 sessions. The 2400 Hz width
-  has no tone ACK.
 - The 2400 Hz rule has draft figures (3 Hz, the ratio 1.15, the waits).
+
+### An ACK that went out before the end of the burst
+
+On `hd` at 2400 Hz and 8 dB, 7 of 18 sessions took 251 to 434 s, against 148
+to 165 s for the others (measured, v0.1.14). v0.1.13 did the same in 4 of 18
+sessions. In each slow session the sender lost about 10 ACKs in sequence.
+
+The cause was not the channel. The receiver got a repeat of data that it had,
+because its ACK did not get through. On a stream it then waits for the end of
+the burst, and it calculated that end with the 4 ms guard of the MFSK level.
+A delay span above 3 ms makes the sender use the 8 ms guard, so the end was
+23 % early (measured: 6.7 s of 8.7 s). The ACK went out while the sender
+still sent, and the sender did not hear it. The sender sent again, and the
+same occurred each time.
+
+The receiver now uses the guard of the burst (the test
+`the_answer_to_a_repeat_waits_for_the_end_of_a_long_guard_burst`).
+
+Measured after the change, `decarq stream`, 1500 and 800 bytes, all right:
+
+| Width | Channel | Sessions | Time | Bursts on top of others |
+|---|---|---|---|---|
+| 2400 Hz | `hd`, 8 dB | 18 | 145 to 182 s, mean 157 s | 0 |
+| 2400 Hz | `flutter`, 10 dB | 6 | 72 to 92 s | 0 |
+| 500 Hz | `hd`, 6 dB | 6 | 408 to 442 s | 0 |
+
+Before the change, the mean of the 18 sessions on `hd` at 2400 Hz was 224 s.
+The 500 Hz sessions did not show the fault, but the same code was there.
 
 ### False paths in the short preamble
 
