@@ -1719,7 +1719,7 @@ The parts, each with its own figures for this width:
 - **Tone preamble.** 4 tones, 125 Hz apart, with a tone period of 8 ms. 64 symbols give the timing and the offset; the receiver needs 39 hits (false alarm 1.3e-9 for each try, derived from the binomial tail). The header word follows as 32 symbols of GF(16). The head is 1.71 s long.
 - **MFSK.** 8 tones, 62.5 Hz apart, with a tone period of 16 ms and a guard of 4 ms (level 16: 5.3 ms; 6 ms with the long guard). Two tones go out at a time.
 - **OFDM-S.** Symbols of 10.7 ms with a guard of 1.3 ms, and 5 carriers that are 93.75 Hz apart. Each symbol has a pilot.
-- **Tone ACK.** The coherent ACK has code periods of 77.5 ms, and it fails on a fast channel. In the flutter family the ACK and the turn burst are a tone pattern of their own with a word of 14 bits (1.7 s).
+- **Tone ACK.** The coherent ACK has code periods of 77.5 ms, and it fails on a fast channel. In the flutter family the ACK and the turn burst are a tone pattern of their own with a word of 14 bits (1.7 s). See "Short tone ACK" for the short form.
 - **Band.** The power more than 330 Hz from the centre is -102 dB or less for these levels (measured, the test `the_narrow_bursts_stay_in_500_hz`).
 
 Candidates that are not levels (measured):
@@ -1781,6 +1781,71 @@ v0.1.12 at each SNR (measured).
 A station with v0.1.12 or older does not read the new bursts. On a steady
 path the two versions work together, because the link stays on the coherent
 levels there. Not tested on a radio.
+
+### Short tone ACK
+
+Arclamp: "Shorter tone ACK". The tone ACK was 1.71 s for each data burst of 5
+to 7 s. It now has two forms, each with its own pattern:
+
+| Form | Pattern | Word | Length |
+|---|---|---|---|
+| Long | 64 symbols, 39 hits | 32 symbols of GF(16), 11 hits | 1.71 s |
+| Short | 32 symbols, 25 hits | the first 16 of those symbols, 9 hits | 0.85 s |
+
+In noise, the short pattern has 25 hits or more with the probability 5e-10,
+and one of the 16384 words has 9 hits or more with 0.003 (derived, binomial
+tail).
+
+The receiver of the data selects the form:
+
+- It sends the short form when 93 % or more of the pattern symbols of the last data bursts were hits.
+- When it gets a repeat of data that it has, its ACK was lost. Then it sends the long form for 8 good bursts.
+- The turn burst always has the long form.
+
+Found of 40 tries, long and short form (the test `the_short_ack_is_found`):
+
+| Channel, SNR | Hits of the data pattern | Long | Short |
+|---|---|---|---|
+| `awgn`, -8 dB | 0.81 | 40 | 27 |
+| `awgn`, -6 dB | 0.91 | 40 | 40 |
+| `flutter`, 0 dB | 0.90 | 40 | 40 |
+| `hd`, 0 dB | 0.88 | 40 | 38 |
+| `hd`, 4 dB | 0.93 | 40 | 40 |
+| `flutter`, `hm`, `mm`, 4 dB | 0.95 to 0.96 | 40 | 40 |
+
+The SNR reading is not the measure. On `hd` it stays at 2.9 dB when the SNR
+is 10 dB, because the second path is later than the guard.
+
+Other lengths (found of 40 on `hd` at -4, 0, 4 and 10 dB; the short form has
+29, 38, 40, 40):
+
+- A pattern of 24 symbols (0.75 s): 12, 34, 39, 40.
+- A pattern of 48 symbols (1.07 s): 27, 40, 40, 40.
+- The full word after a pattern of 32 symbols (1.28 s): 34, 39, 40, 40.
+
+`decarq arq --profile 500`, 900 s, seed 9, bit/s at -6, 2, 10, 18 and 26 dB:
+
+| Channel | v0.1.13 | With the short ACK |
+|---|---|---|
+| `flutter` | 23, 99, 184, 200, 200 | 23, 111, 207, 219, 219 |
+| `hd` | 23, 45, 47, 47, 47 | 23, 46, 51, 51, 51 |
+| `hm` | 22, 43, 42, 44, 44 | 22, 45, 45, 45, 46 |
+| `ld` | 23, 47, 47, 46, 46 | 23, 48, 51, 49, 49 |
+
+`mm` and `lm` did not change: the mean of four seeds at 10, 18 and 26 dB is
+within 4 % of v0.1.13.
+
+Full sessions (`decarq stream --profile 500`, 6 runs each) were all complete
+and right. Mean times, v0.1.13 and now: `flutter` at 10 dB 200 and 182 s, `hd`
+at 6 dB 424 and 392 s, `hm` at 10 dB 501 and 470 s, `ld` at 10 dB 434 and
+410 s. Two station windows on audio cables with the limit at level 20 sent
+3000 bytes in 120 s (v0.1.13: 130 s), with 0 wrong and no repeat.
+
+A station with v0.1.13 does not read the short form. It sends its burst
+again, and the newer station then answers with the long form for 8 bursts.
+
+Open: on `hm` the link tries level 19 (OFDM-S), which needs repeats there,
+and 6 sessions had 8 bursts on top of another one (v0.1.13: 4).
 
 ### False paths in the short preamble
 

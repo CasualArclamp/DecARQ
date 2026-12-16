@@ -109,9 +109,10 @@ pub fn run(setup: &Setup) -> Outcome {
         // 500 profile: a receiver on a channel that changes fast answers with
         // the tone form. The sender listens for the two forms.
         let tones = setup.profile == Profile::P500 && receiver.flutter();
-        let slot = if tones { (crate::tone_ack_seconds() * FS) as usize + 2400 } else { slot };
+        let short = tones && receiver.short_ack();
+        let slot = if tones { (crate::tone_ack_seconds(short) * FS) as usize + 2400 } else { slot };
         let ack = reply.and_then(|(a, fast)| {
-            let tx = if tones { a.tone_burst() } else { a.burst(setup.profile, fast) };
+            let tx = if tones { a.tone_burst(short) } else { a.burst(setup.profile, fast) };
             let rxa = pass(&mut back, &tx, snr_db, setup.seed.wrapping_add(n * 2 + 1));
             if setup.record {
                 heard = Some(rxa.clone());

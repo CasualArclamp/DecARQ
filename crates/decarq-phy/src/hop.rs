@@ -58,10 +58,38 @@ fn shape(narrow: bool) -> Shape {
 pub const WORD_BITS: usize = 12;
 /// Bits of the word of an ACK or a turn burst.
 pub const ACK_WORD_BITS: usize = 14;
-/// As `WORD_HITS`, for the 16384 words of an ACK or a turn burst. In noise a
-/// word has 11 or more of 32 with the probability 1.9e-6 (derived, binomial
-/// tail): 0.03 for all words, after a pattern that noise does not give.
-const ACK_WORD_HITS: usize = 11;
+
+/// A form of the ACK or turn burst of the 500 profile: its pattern and how
+/// much of the word it sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AckForm {
+    seed: u64,
+    /// Symbols of the pattern, and how many of them must have the tone of the
+    /// pattern as the strongest one.
+    sync: usize,
+    min_hits: usize,
+    /// Symbols of the word that go out (of the 32), and how many of them must
+    /// be the strongest value of their symbol.
+    word: usize,
+    word_hits: usize,
+}
+
+/// The long form, 1.71 s. In noise a word has 11 or more of 32 symbols with
+/// the probability 1.9e-6 (derived, binomial tail): 0.03 for all 16384 words,
+/// after a pattern that noise does not give.
+pub const ACK_LONG: AckForm = AckForm { seed: 0xACC_7031, sync: 64, min_hits: 39, word: 32, word_hits: 11 };
+/// The short form, 0.85 s: half the pattern and the first half of the word
+/// (two words have 3 or fewer of its 16 symbols in common). In noise the
+/// pattern has 25 or more of 32 with the probability 5e-10, and a word has 9
+/// or more of 16 with 1.7e-7: 0.003 for all words (derived, binomial tail).
+pub const ACK_SHORT: AckForm = AckForm { seed: 0x5A0_27AC, sync: 32, min_hits: 25, word: 16, word_hits: 9 };
+
+impl AckForm {
+    /// Samples of the burst.
+    pub fn samples(&self) -> usize {
+        (self.sync + self.word * NARROW.parts) * NARROW.symbol
+    }
+}
 const WORD_SYMBOLS: usize = 32;
 /// The word counts as right when its symbol is the strongest of the 16 in this
 /// many of its 32 symbols (draft).
@@ -79,6 +107,11 @@ const NFFT: usize = 512;
 const SPAN_STEP: usize = 4;
 const SPAN_LEVEL: f32 = 0.85;
 const SPAN_EDGES: usize = 15;
+
+/// Symbols of the pattern of a data or control burst.
+pub fn sync_symbols(narrow: bool) -> usize {
+    shape(narrow).sync_symbols
+}
 
 /// Samples of the pattern and of the header word.
 pub fn head_len(narrow: bool) -> usize {
@@ -102,15 +135,14 @@ impl Shape {
         self.pattern_of(0x5C0_57A5)
     }
 
-    /// The pattern of an ACK or a turn burst (500 profile only).
-    fn ack_pattern(&self) -> Vec<usize> {
-        self.pattern_of(0xACC_7031)
+    fn pattern_of(&self, seed: u64) -> Vec<usize> {
+        self.pattern_len(seed, self.sync_symbols)
     }
 
-    fn pattern_of(&self, seed: u64) -> Vec<usize> {
+    fn pattern_len(&self, seed: u64, len: usize) -> Vec<usize> {
         let mut rng = Rng::new(seed);
         let apart = if self.tones >= 16 { 3 } else { 1 };
-        let mut out = vec![0usize; self.sync_symbols];
+        let mut out = vec![0usize; len];
         let mut last = usize::MAX;
         for v in out.iter_mut() {
             loop {
@@ -178,23 +210,27 @@ fn gf_mul(a: usize, b: usize) -> usize {
 /// The pattern and the header word, at unit amplitude. The body of the burst
 /// comes directly after it.
 pub fn head(narrow: bool, word: u16) -> Vec<C32> {
-    head_of(narrow, word & 0xFFF, false)
+    head_of(narrow, word & 0xFFF, None)
 }
 
 /// The burst of an ACK or a turn offer on a channel that changes fast, in the
 /// 500 profile: a pattern of its own and a word of [`ACK_WORD_BITS`] bits.
 /// There the coherent ACK has code periods of 77 ms, and a Doppler spread of
 /// 25 Hz does not hold its phase that long.
-pub fn ack_head(word: u16) -> Vec<C32> {
-    head_of(true, word & ((1 << ACK_WORD_BITS) - 1), true)
+///
+/// The receiver of the data selects the form. The short form is for an SNR
+/// at which it is as sure as the long one (see the test
+/// `the_short_ack_is_found`).
+pub fn ack_head(form: AckForm, word: u16) -> Vec<C32> {
+    head_of(true, word & ((1 << ACK_WORD_BITS) - 1), Some(form))
 }
 
-fn head_of(narrow: bool, word: u16, ack: bool) -> Vec<C32> {
+fn head_of(narrow: bool, word: u16, ack: Option<AckForm>) -> Vec<C32> {
     let sh = shape(narrow);
     let mut out = Vec::with_capacity(head_len(narrow));
     let mut phase = 0f64;
-    let word_tones = sh.word_symbols(word, &sh.mask()).into_iter().flat_map(|v| sh.tones_of(v).into_iter().take(sh.parts));
-    let pattern = if ack { sh.ack_pattern() } else { sh.pattern() };
+    let word_tones = sh.word_symbols(word, &sh.mask()).into_iter().take(ack.map_or(WORD_SYMBOLS, |f| f.word)).flat_map(|v| sh.tones_of(v).into_iter().take(sh.parts));
+    let pattern = ack.map_or_else(|| sh.pattern(), |f| sh.pattern_len(f.seed, f.sync));
     for k in pattern.into_iter().chain(word_tones) {
         let step = TAU * sh.tone_hz(k) / FS;
         for _ in 0..sh.symbol {
@@ -221,6 +257,8 @@ pub struct Found {
     /// The burst has the pattern of an ACK or a turn burst: the word has
     /// [`ACK_WORD_BITS`] bits and there is no body.
     pub ack: bool,
+    /// The ACK or turn burst has the short form.
+    pub short: bool,
     /// 500 profile: the delay span, ms, from the width of the range of start
     /// positions at which the tones of the pattern keep their power. 0 in the
     /// 2400 profile, where the coherent ACK gives the delay span.
@@ -250,11 +288,19 @@ fn tone_power(rx: &[C32], at: usize, period: usize, hz: f64) -> Option<f32> {
 /// header word needs `n` samples; `Err(0)`: no pattern, or the header word
 /// does not decode.
 pub fn find(narrow: bool, rx: &[C32]) -> Result<Found, usize> {
+    find_forms(narrow, rx, if narrow { &[ACK_LONG, ACK_SHORT] } else { &[] })
+}
+
+/// As `find`, with the ACK forms to look for.
+fn find_forms(narrow: bool, rx: &[C32], forms: &[AckForm]) -> Result<Found, usize> {
     let sh = shape(narrow);
-    let (period, symbol, guard, tones, sync) = (sh.period, sh.symbol, sh.guard(), sh.tones, sh.sync_symbols);
+    let (period, symbol, guard, tones) = (sh.period, sh.symbol, sh.guard(), sh.tones);
     let positions = if rx.len() < period { 0 } else { (rx.len() - period) / STEP + 1 };
     let per_symbol = symbol / STEP;
-    if positions < sync * per_symbol {
+    // Each pattern: its tones, its least hits and its ACK form.
+    let mut patterns = vec![(sh.pattern(), sh.min_hits, None)];
+    patterns.extend(forms.iter().map(|&f| (sh.pattern_len(f.seed, f.sync), f.min_hits, Some(f))));
+    if positions < patterns.iter().map(|p| p.0.len()).min().unwrap_or(0) * per_symbol {
         return Err(0);
     }
     // Bin of each tone at shift 0, and the bins of the band for the noise.
@@ -286,11 +332,7 @@ pub fn find(narrow: bool, rx: &[C32]) -> Result<Found, usize> {
         }
     }
     // Each start position and shift: hits, and the power of the pattern tones.
-    let starts = positions - (sync - 1) * per_symbol - guard / STEP;
-    let mut patterns = vec![(sh.pattern(), false)];
-    if narrow {
-        patterns.push((sh.ack_pattern(), true));
-    }
+    let starts_of = |len: usize| (positions + per_symbol).saturating_sub(len * per_symbol + guard / STEP);
     let score_of = |pat: &[usize], t: usize, d: usize| -> (usize, f32) {
         let (mut hits, mut sum) = (0, 0f32);
         for (m, &k) in pat.iter().enumerate() {
@@ -302,22 +344,21 @@ pub fn find(narrow: bool, rx: &[C32]) -> Result<Found, usize> {
         }
         (hits, sum)
     };
-    let mut top = (0usize, 0f32, 0usize, 0usize, 0usize);
-    for (which, (pat, _)) in patterns.iter().enumerate() {
-        for t in 0..starts {
+    let mut top: Option<(usize, f32, usize, usize, usize)> = None;
+    for (which, (pat, min_hits, _)) in patterns.iter().enumerate() {
+        for t in 0..starts_of(pat.len()) {
             for d in 0..shifts {
                 let (hits, sum) = score_of(pat, t, d);
-                if hits >= sh.min_hits && sum > top.1 {
-                    top = (hits, sum, t, d, which);
+                if hits >= *min_hits && top.is_none_or(|top| sum > top.1) {
+                    top = Some((hits, sum, t, d, which));
                 }
             }
         }
     }
-    let (hits, sum, t, d, which) = top;
-    if hits < sh.min_hits {
-        return Err(0);
-    }
-    let (pat, ack) = (&patterns[which].0, patterns[which].1);
+    let Some((hits, sum, t, d, which)) = top else { return Err(0) };
+    let (pat, form) = (&patterns[which].0, patterns[which].2);
+    let (ack, sync, starts) = (form.is_some(), pat.len(), starts_of(pat.len()));
+    let word_symbols = form.map_or(WORD_SYMBOLS, |f| f.word);
     let score = |t: usize, d: usize| score_of(pat, t, d);
     // With a guard, some positions in sequence are good. The last one is the
     // start on the first path; one step before it is safe.
@@ -382,13 +423,13 @@ pub fn find(narrow: bool, rx: &[C32]) -> Result<Found, usize> {
     };
     // The header word.
     let word_at = start + sync * symbol;
-    let body = start + head_len(narrow);
+    let body = start + (sync + word_symbols * sh.parts) * symbol;
     if body > rx.len() {
         return Err(body);
     }
     let part = derotate(rx, word_at, body - word_at, offset_hz);
     // The power of each of the 16 values in each symbol of the word.
-    let power: Vec<[f32; 16]> = (0..WORD_SYMBOLS)
+    let power: Vec<[f32; 16]> = (0..word_symbols)
         .map(|m| {
             let tones_at = |part_no: usize| -> Vec<f32> { (0..tones).map(|k| tone_power(&part, (m * sh.parts + part_no) * symbol + guard, period, sh.tone_hz(k)).unwrap_or(0.0)).collect() };
             let first = tones_at(0);
@@ -414,10 +455,10 @@ pub fn find(narrow: bool, rx: &[C32]) -> Result<Found, usize> {
             sum(&a.1).total_cmp(&sum(&b.1))
         })
         .unwrap();
-    if symbols.iter().zip(&strongest).filter(|(a, b)| a == b).count() < if ack { ACK_WORD_HITS } else { WORD_HITS } {
+    if symbols.iter().zip(&strongest).filter(|(a, b)| a == b).count() < form.map_or(WORD_HITS, |f| f.word_hits) {
         return Err(0);
     }
-    Ok(Found { word, body, offset_hz, snr_db, hits, ack, span_ms })
+    Ok(Found { word, body, offset_hz, snr_db, hits, ack, short: form == Some(ACK_SHORT), span_ms })
 }
 
 #[cfg(test)]
@@ -503,7 +544,7 @@ mod tests {
             }
         }
         // The ACK burst: its own pattern and a word of 14 bits.
-        let ack = band_filter_narrow(&ack_head(0x2B6D));
+        let ack = band_filter_narrow(&ack_head(ACK_LONG, 0x2B6D));
         for (key, snr, least) in [("awgn", -8.0, 9), ("flutter", -6.0, 8), ("hd", -4.0, 7), ("flutter", 10.0, 10)] {
             let model = decarq_chan::model(key).unwrap();
             let mut good = 0;
@@ -550,6 +591,40 @@ mod tests {
         let crest = 10.0 * (tx.iter().map(|v| v.norm_sqr()).fold(0.0, f32::max) / decarq_core::power(&tx)).log10();
         println!("outside {db:.1} dB, crest {crest:.1} dB");
         assert!(db < -50.0, "{db}");
+    }
+
+    /// The short ACK form against the long one, and what the pattern of a
+    /// data burst reads at the same SNR.
+    ///
+    /// Candidates that are not forms (measured, found of 40 at -4, 0, 4 and
+    /// 10 dB on `hd`; the short form has 29, 38, 40, 40):
+    ///
+    /// - A pattern of 24 symbols (0.75 s): 12, 34, 39, 40.
+    /// - A pattern of 48 symbols (1.07 s): 27, 40, 40, 40.
+    /// - The full word after a pattern of 32 symbols (1.28 s): 34, 39, 40, 40.
+    #[test]
+    fn the_short_ack_is_found() {
+        use crate::fast::band_filter_narrow;
+        let cases = [("awgn", -8.0), ("awgn", -6.0), ("flutter", 0.0), ("flutter", 4.0), ("hd", 0.0), ("hd", 4.0), ("hd", 10.0), ("hm", 4.0), ("mm", 4.0)];
+        let data = band_filter_narrow(&head(true, 0xA53));
+        let long = band_filter_narrow(&ack_head(ACK_LONG, 0x2B6D));
+        let short = band_filter_narrow(&ack_head(ACK_SHORT, 0x2B6D));
+        assert_eq!(ACK_SHORT.samples() * 2, ACK_LONG.samples());
+        for (key, snr) in cases {
+            let model = decarq_chan::model(key).unwrap();
+            let found: Vec<Found> = (0..40).filter_map(|seed| find(true, &pass(&data, &model, snr, -20.0, 900 + seed)).ok()).collect();
+            let n = found.len().max(1) as f32;
+            let hits = found.iter().map(|f| f.hits as f32 / 64.0).sum::<f32>() / n;
+            let reads = found.iter().map(|f| f.snr_db).sum::<f32>() / n;
+            let count = |tx: &[C32], is_short: bool| (0..40).filter(|seed| find(true, &pass(tx, &model, snr, -20.0, 500 + seed)).is_ok_and(|f| f.ack && f.short == is_short && f.word == 0x2B6D)).count();
+            let (l, s) = (count(&long, false), count(&short, true));
+            println!("{key} {snr} dB: data pattern hits {hits:.2}, reads {reads:.1} dB; long ACK {l} of 40, short ACK {s} of 40");
+            // The link sends the short form from hits of 0.93.
+            if hits >= 0.93 {
+                assert!(s >= 39, "{key} {snr}: {s}");
+            }
+            assert!(l >= 39, "{key} {snr}: {l}");
+        }
     }
 
     /// The Doppler reading from the tones: low on a steady path, high on the

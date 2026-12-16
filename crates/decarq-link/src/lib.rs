@@ -421,10 +421,28 @@ pub(crate) fn flutter_burst(profile: Profile, word: u16, body: &[C32]) -> Vec<C3
 
 /// An ACK or a turn burst in the tone form (500 profile), through the band
 /// filter, at the mean power of the other bursts.
-pub(crate) fn tone_ack_burst(word: u16) -> Vec<C32> {
+///
+/// `short`: the short form (0.85 s in place of 1.71 s).
+pub(crate) fn tone_ack_burst(word: u16, short: bool) -> Vec<C32> {
     let scale = 1.0 / (Profile::P500.sps() as f32).sqrt();
-    fast::band_filter_narrow(&hop::ack_head(word)).iter().map(|v| v * scale).collect()
+    let form = if short { hop::ACK_SHORT } else { hop::ACK_LONG };
+    fast::band_filter_narrow(&hop::ack_head(form, word)).iter().map(|v| v * scale).collect()
 }
+
+/// The short tone ACK needs this part of the 64 pattern symbols of the data
+/// bursts as hits (the mean of the last bursts). Measured in 40 tries each
+/// (the test `the_short_ack_is_found`):
+///
+/// - Hits of 0.93 to 0.96 (4 dB on the fading channels): the short form was found 40 times, as the long one.
+/// - Hits of 0.88 to 0.92 (0 dB): 34 to 40 times.
+///
+/// The SNR reading is not the measure: on a path with a delay of 7 ms it
+/// stays at 2.9 dB when the SNR is 10 dB (measured).
+const SHORT_ACK_HITS: f32 = 0.93;
+
+/// The receiver saw a repeat of data that it has: its ACK did not get
+/// through. It sends the long form for this many good bursts.
+const LONG_ACK_BURSTS: u8 = 8;
 
 /// The word of a turn burst in the tone form: bit 13 and the level.
 pub(crate) fn turn_word(level: u8) -> u16 {
@@ -432,8 +450,8 @@ pub(crate) fn turn_word(level: u8) -> u16 {
 }
 
 /// Seconds of an ACK or a turn burst in the tone form.
-pub(crate) fn tone_ack_seconds() -> f64 {
-    hop::head_len(true) as f64 / decarq_core::FS
+pub(crate) fn tone_ack_seconds(short: bool) -> f64 {
+    if short { hop::ACK_SHORT } else { hop::ACK_LONG }.samples() as f64 / decarq_core::FS
 }
 
 /// The header word of a flutter data burst: bit 11 is 0, bit 10 is the long
@@ -638,8 +656,8 @@ impl Ack {
     /// The ACK for a channel that changes fast, in the 500 profile: a tone
     /// pattern and a word (`hop::ack_head`). The word is the low 13 bits of
     /// the sequence number of the coherent ACK; bit 13 is 0.
-    pub fn tone_burst(&self) -> Vec<C32> {
-        tone_ack_burst((self.code(false) & 0x1FFF) as u16)
+    pub fn tone_burst(&self, short: bool) -> Vec<C32> {
+        tone_ack_burst((self.code(false) & 0x1FFF) as u16, short)
     }
 
     /// The ACK of a word that `hop::find` gave with `ack` set.
@@ -1171,6 +1189,10 @@ pub struct Receiver {
     /// Data bursts for which the MFSK family stays, whatever the Doppler
     /// reading is.
     hold: u8,
+    /// Good bursts to go before the tone ACK can have the short form again.
+    long_acks: u8,
+    /// The part of the pattern symbols of the last flutter bursts that were hits.
+    tone_hits: f32,
     /// Doppler spread from the tones of the last MFSK burst, Hz.
     fade_hz: f32,
     held_level: usize,
@@ -1211,6 +1233,8 @@ impl Receiver {
             doppler_hz: f32::NAN,
             misses: 0,
             hold: 0,
+            long_acks: 0,
+            tone_hits: 0.0,
             fade_hz: 0.0,
             held_level: usize::MAX,
             soft: Vec::new(),
@@ -1340,6 +1364,11 @@ impl Receiver {
         self.flutter
     }
 
+    /// 500 profile: the tone ACK for the last burst can have the short form.
+    pub fn short_ack(&self) -> bool {
+        self.long_acks == 0 && self.tone_hits >= SHORT_ACK_HITS
+    }
+
     /// The SNR of a burst from the other station.
     pub fn note_snr(&mut self, snr_db: f32) {
         self.snr_db = if self.snr_db.is_nan() { snr_db } else { 0.7 * self.snr_db + 0.3 * snr_db };
@@ -1415,6 +1444,8 @@ impl Receiver {
             self.force_flutter();
         }
         self.note_snr(f.snr_db);
+        let hits = f.hits as f32 / hop::sync_symbols(self.profile == Profile::P500) as f32;
+        self.tone_hits = if self.tone_hits == 0.0 { hits } else { 0.7 * self.tone_hits + 0.3 * hits };
         // 500 profile: the first reading from the tones takes the place of
         // the readings from the soundings, which have a different scale.
         let mfsk = level < first_sofdm(self.profile);
@@ -1486,6 +1517,7 @@ impl Receiver {
         let frames = frames_of(l, class);
         let nbits = frames * l.frame_bits();
         if seq != self.expect {
+            self.long_acks = LONG_ACK_BURSTS;
             // A repeat of data that is already through: the ACK says so. On a
             // stream, the answer must wait for the end of the burst, or it
             // goes out while the other station still sends.
@@ -1658,6 +1690,7 @@ impl Receiver {
             self.expect = (self.expect + 1) & 3;
             self.misses = 0;
             self.hold = self.hold.saturating_sub(1);
+            self.long_acks = self.long_acks.saturating_sub(1);
         }
         snr
     }

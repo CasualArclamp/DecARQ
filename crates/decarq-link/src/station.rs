@@ -578,7 +578,7 @@ impl Station {
         // the tone form is the longer one (1.7 s). A station that sent again
         // after the length of the coherent form sent on top of a tone ACK
         // (measured: 1 to 2 such bursts in a session on the 10 Hz channel).
-        if self.profile == Profile::P500 { coherent.max(crate::tone_ack_seconds()) } else { coherent }
+        if self.profile == Profile::P500 { coherent.max(crate::tone_ack_seconds(false)) } else { coherent }
     }
 
     /// The burst for the present deadline, with a name for a log. `None`: the
@@ -592,7 +592,10 @@ impl Station {
         let answer = self.slack;
         let (label, burst, wait) = if let Some(reply) = self.reply.take() {
             match reply {
-                Reply::Ack(ack, _) if self.tone_form() => (format!("ACK MFSK{}", if ack.turn { ", wants the turn" } else { "" }), ack.tone_burst(), Wait::After(WATCHDOG_S)),
+                Reply::Ack(ack, _) if self.tone_form() => {
+                    let short = self.rx.short_ack();
+                    (format!("ACK MFSK{}{}", if short { " short" } else { "" }, if ack.turn { ", wants the turn" } else { "" }), ack.tone_burst(short), Wait::After(WATCHDOG_S))
+                }
                 Reply::Ack(ack, fast) => {
                     (format!("ACK{}{}", if fast { " fast" } else { "" }, if ack.turn { ", wants the turn" } else { "" }), ack.burst(self.profile, fast), Wait::After(WATCHDOG_S))
                 }
@@ -696,7 +699,7 @@ impl Station {
     fn offer(&mut self) -> (String, Vec<C32>, Wait) {
         let wait = Wait::After(OFFER_WAIT_S + self.slack - SLACK_MIN_S);
         if self.tone_form() {
-            return ("TURN MFSK".to_string(), crate::tone_ack_burst(crate::turn_word(self.rx.reply().level)), wait);
+            return ("TURN MFSK".to_string(), crate::tone_ack_burst(crate::turn_word(self.rx.reply().level), false), wait);
         }
         let fast = self.last_snr >= FAST_ACK_SNR_DB;
         let code = TURN_CODE + (u32::from(fast) << 5 | u32::from(self.rx.reply().level));
