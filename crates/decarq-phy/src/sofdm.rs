@@ -47,6 +47,17 @@ impl Default for Sofdm {
 }
 
 impl Sofdm {
+    /// The 500 profile: 128-point symbols (10.7 ms, 93.75 Hz carrier
+    /// interval) with the same guard, five carriers (0 to +-187.5 Hz).
+    ///
+    /// Three carriers of 64-point symbols carry 9 % more and work 0.8 dB
+    /// lower on the flutter channel (measured, `decarq ffofdm --profile
+    /// 500`). But their spectrum is 300 Hz wide for each carrier, and the
+    /// burst had -14 dB of its power outside 500 Hz (measured).
+    pub fn narrow() -> Sofdm {
+        Sofdm { n: 128, cp: 16, half: 2 }
+    }
+
     fn carriers(&self) -> usize {
         (2 * self.half + 1) as usize
     }

@@ -14,7 +14,7 @@
 //! The station has no clock of its own: the caller gives it the time, asks
 //! it for a burst at its deadline, and gives it what the radio heard.
 
-use crate::{Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, flutter_burst, has_flutter, hop_sounding, levels, name_chips, shuffle};
+use crate::{Ack, DataReport, FAST_ACK_SNR_DB, Receiver, Sender, Tried, ack_chips, ack_preamble, flutter_burst, hop_sounding, levels, name_chips, shuffle};
 use decarq_phy::hop;
 use decarq_phy::mfsk::Mfsk;
 use decarq_core::{C32, FS, Profile};
@@ -78,6 +78,11 @@ const CTRL_SF_NARROW: usize = 2;
 const CTRL_BITS: usize = 256;
 /// The MFSK body of a control frame: the tones of level 16.
 const CTRL_MFSK: Mfsk = Mfsk::new(32, 64);
+const CTRL_MFSK_NARROW: Mfsk = Mfsk::narrow(8, 64);
+
+fn ctrl_mfsk(profile: Profile) -> Mfsk {
+    if profile == Profile::P500 { CTRL_MFSK_NARROW } else { CTRL_MFSK }
+}
 /// The form of each connect try. Odd tries have the coherent form, which
 /// connects down to the lowest SNR on a steady path. Even tries have the tone
 /// pattern and the MFSK body, which a flutter path can read. Thus a flutter
@@ -174,23 +179,24 @@ impl Control {
         let order = shuffle(bits.len());
         let mixed: Vec<u8> = order.iter().map(|&i| bits[i]).collect();
         let word = 1 << 11 | (self.kind as u16) << 5 | u16::from(self.level & 31);
-        flutter_burst(profile, word, &CTRL_MFSK.modulate(&mixed))
+        flutter_burst(profile, word, &ctrl_mfsk(profile).modulate(&mixed))
     }
 
     /// The frames of a burst with the tone pattern. `Err` gives the samples
     /// that the burst needs (0: the burst is all there, but it is not a
     /// control burst or it does not decode).
-    fn read_flutter(f: &hop::Found, rx: &[C32]) -> Result<(Control, Vec<C32>), usize> {
+    fn read_flutter(profile: Profile, f: &hop::Found, rx: &[C32]) -> Result<(Control, Vec<C32>), usize> {
+        let mfsk = ctrl_mfsk(profile);
         if f.word >> 11 != 1 {
             return Err(0);
         }
         let nbits = 2 * CTRL_BITS;
-        let len = CTRL_MFSK.burst_len(nbits);
+        let len = mfsk.burst_len(nbits);
         if f.body + len > rx.len() {
             return Err(f.body + len);
         }
         let part = hop::derotate(rx, f.body, len, f.offset_hz);
-        let llr = CTRL_MFSK.demodulate(&part, nbits);
+        let llr = mfsk.demodulate(&part, nbits);
         let order = shuffle(llr.len());
         let mut plain = vec![0f32; llr.len()];
         order.iter().zip(&llr).for_each(|(&i, &v)| plain[i] = v);
@@ -560,8 +566,19 @@ impl Station {
         if self.flutter_ctrl || self.tx.flutter() || self.rx.flutter() { c.burst_flutter(self.profile) } else { c.burst(self.profile) }
     }
 
+    /// 500 profile, on a channel that changes fast: the ACK and the turn burst
+    /// have the tone form. A station listens for the two forms at all times.
+    fn tone_form(&self) -> bool {
+        self.profile == Profile::P500 && (self.flutter_ctrl || self.heard_flutter || self.tx.flutter() || self.rx.flutter())
+    }
+
     fn ack_seconds(&self, fast: bool) -> f64 {
-        (ack_preamble(self.profile, fast).chip_count() + ack_chips(self.profile, fast)) as f64 / self.profile.chip_rate()
+        let coherent = (ack_preamble(self.profile, fast).chip_count() + ack_chips(self.profile, fast)) as f64 / self.profile.chip_rate();
+        // 500 profile: the other station selects the form of its ACK, and
+        // the tone form is the longer one (1.7 s). A station that sent again
+        // after the length of the coherent form sent on top of a tone ACK
+        // (measured: 1 to 2 such bursts in a session on the 10 Hz channel).
+        if self.profile == Profile::P500 { coherent.max(crate::tone_ack_seconds()) } else { coherent }
     }
 
     /// The burst for the present deadline, with a name for a log. `None`: the
@@ -575,6 +592,7 @@ impl Station {
         let answer = self.slack;
         let (label, burst, wait) = if let Some(reply) = self.reply.take() {
             match reply {
+                Reply::Ack(ack, _) if self.tone_form() => (format!("ACK MFSK{}", if ack.turn { ", wants the turn" } else { "" }), ack.tone_burst(), Wait::After(WATCHDOG_S)),
                 Reply::Ack(ack, fast) => {
                     (format!("ACK{}{}", if fast { " fast" } else { "" }, if ack.turn { ", wants the turn" } else { "" }), ack.burst(self.profile, fast), Wait::After(WATCHDOG_S))
                 }
@@ -599,7 +617,7 @@ impl Station {
                     }
                     self.tries += 1;
                     self.connect_tries += 1;
-                    self.flutter_ctrl = has_flutter(self.profile) && mfsk_try(self.tries);
+                    self.flutter_ctrl = mfsk_try(self.tries);
                     let burst = self.control(Kind::Connect, 0);
                     let wait = answer + Control::seconds(self.profile).max(burst.len() as f64 / FS);
                     (if self.flutter_ctrl { "CONNECT MFSK" } else { "CONNECT" }.to_string(), burst, Wait::After(wait))
@@ -676,6 +694,10 @@ impl Station {
     /// The turn burst: a preamble and a pilot, as the ACK. Its sequence number
     /// gives the level that this station wants for the data of the other one.
     fn offer(&mut self) -> (String, Vec<C32>, Wait) {
+        let wait = Wait::After(OFFER_WAIT_S + self.slack - SLACK_MIN_S);
+        if self.tone_form() {
+            return ("TURN MFSK".to_string(), crate::tone_ack_burst(crate::turn_word(self.rx.reply().level)), wait);
+        }
         let fast = self.last_snr >= FAST_ACK_SNR_DB;
         let code = TURN_CODE + (u32::from(fast) << 5 | u32::from(self.rx.reply().level));
         ("TURN".to_string(), tone(&ack_preamble(self.profile, fast), code, ack_chips(self.profile, fast)), Wait::After(OFFER_WAIT_S + self.slack - SLACK_MIN_S))
@@ -755,12 +777,38 @@ impl Station {
         let found = self.found.take().filter(|f| !last && f.0 <= rx.len());
         // A burst with the tone pattern: MFSK data or an MFSK control burst.
         let pattern = match found {
-            _ if !has_flutter(self.profile) => Err(0),
             Some((_, false)) => Err(0),
-            Some((n, true)) => hop::find(&rx[..n]),
-            None => hop::find(rx),
+            Some((n, true)) => hop::find(self.profile == Profile::P500, &rx[..n]),
+            None => hop::find(self.profile == Profile::P500, rx),
         };
         match pattern {
+            // An ACK or a turn burst in the tone form.
+            Ok(f) if f.ack => {
+                heard = true;
+                let event = match (Ack::from_tone_word(f.word), f.word >> 13 == 1) {
+                    (Some(ack), _) if self.state == State::Sending && self.awaiting_ack => Some(Event::Ack(ack)),
+                    (_, true) if self.connected() && usize::from(f.word & 31) < levels(self.profile).len() => Some(Event::Turn((f.word & 31) as u8)),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    self.control_points.clear();
+                    self.tx.note_tone_span(f.span_ms);
+                    let s = hop_sounding(&f, 0.0);
+                    self.heard = Some(Heard {
+                        points: Vec::new(),
+                        time: end,
+                        what: if matches!(event, Event::Ack(_)) { "ACK MFSK" } else { "TURN MFSK" },
+                        snr_db: s.snr_db,
+                        offset_hz: s.carrier_hz,
+                        span_ms: 0.0,
+                        doppler_hz: 0.0,
+                        taps: Vec::new(),
+                        profile: (0.0, Vec::new()),
+                    });
+                    self.handle(event, s.snr_db, end);
+                    return Seen::Read;
+                }
+            }
             Ok(f) => {
                 heard = true;
                 self.control_points.clear();
@@ -892,7 +940,7 @@ impl Station {
             State::Calling => &[Kind::Accept],
             _ => &[Kind::Disconnect],
         };
-        match Control::read_flutter(f, rx) {
+        match Control::read_flutter(self.profile, f, rx) {
             Ok((control, points)) if kinds.contains(&control.kind) => {
                 self.heard_flutter = true;
                 Some((Event::Control(control), points, 0.0))

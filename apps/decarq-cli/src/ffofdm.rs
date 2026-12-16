@@ -231,8 +231,8 @@ fn shuffle(n: usize) -> Vec<usize> {
     p
 }
 
-pub fn run(model: &Model, frames: usize) {
-    let shapes = [
+pub fn run(model: &Model, frames: usize, narrow: bool) {
+    let wide = [
         (Shape { n: 64, cp: 16, half: 6, differential: true }, 2048),
         (Shape { n: 64, cp: 16, half: 6, differential: true }, 1536),
         (Shape { n: 64, cp: 16, half: 6, differential: false }, 2048),
@@ -240,6 +240,17 @@ pub fn run(model: &Model, frames: usize) {
         (Shape { n: 128, cp: 24, half: 12, differential: true }, 2048),
         (Shape { n: 128, cp: 24, half: 12, differential: false }, 2048),
     ];
+    // Candidates for the 500 profile.
+    let thin = [
+        (Shape { n: 64, cp: 16, half: 1, differential: false }, 2048),
+        (Shape { n: 64, cp: 16, half: 1, differential: true }, 2048),
+        (Shape { n: 128, cp: 16, half: 2, differential: false }, 2048),
+        (Shape { n: 128, cp: 32, half: 2, differential: false }, 2048),
+        (Shape { n: 128, cp: 16, half: 2, differential: true }, 2048),
+        (Shape { n: 128, cp: 16, half: 2, differential: false }, 1536),
+    ];
+    let shapes = if narrow { thin } else { wide };
+    let band_filter = if narrow { decarq_phy::fast::band_filter_narrow } else { band_filter };
     let ty = FrameType::Long;
     println!("{}, {frames} frames for each point", model.name);
     println!("receiver                       rate  bit/s  SNR for 10 % dB  points (SNR:FER)");

@@ -106,13 +106,27 @@ pub fn run(setup: &Setup) -> Outcome {
         }
         let mut heard = None;
         let flutter = sender.flutter();
+        // 500 profile: a receiver on a channel that changes fast answers with
+        // the tone form. The sender listens for the two forms.
+        let tones = setup.profile == Profile::P500 && receiver.flutter();
+        let slot = if tones { (crate::tone_ack_seconds() * FS) as usize + 2400 } else { slot };
         let ack = reply.and_then(|(a, fast)| {
-            let rxa = pass(&mut back, &a.burst(setup.profile, fast), snr_db, setup.seed.wrapping_add(n * 2 + 1));
+            let tx = if tones { a.tone_burst() } else { a.burst(setup.profile, fast) };
+            let rxa = pass(&mut back, &tx, snr_db, setup.seed.wrapping_add(n * 2 + 1));
             if setup.record {
                 heard = Some(rxa.clone());
             }
             let mut found = None;
-            let got = if fast == asked { Ack::receive(setup.profile, &rxa, fast, flutter, &mut found) } else { None };
+            let got = if tones {
+                Ack::receive_tone(&rxa).map(|(a, f)| {
+                    sender.note_tone_span(f.span_ms);
+                    (a, f.snr_db)
+                })
+            } else if fast == asked {
+                Ack::receive(setup.profile, &rxa, fast, flutter, &mut found)
+            } else {
+                None
+            };
             if got.is_none() {
                 if found.is_some() { out.ack_not_decoded += 1 } else { out.no_ack_preamble += 1 }
             }

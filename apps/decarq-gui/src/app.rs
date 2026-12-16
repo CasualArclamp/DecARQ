@@ -104,7 +104,7 @@ fn wave_name(width: Profile, i: usize) -> String {
         Wave::Dsss { sf, qpsk } => format!("DSSS {} SF{sf}", if qpsk { "QPSK" } else { "BPSK" }),
         Wave::Ofdm { qam, .. } => format!("OFDM {}", qam.name()),
         Wave::Mfsk { tones, groups, .. } => if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") },
-        Wave::Sofdm => "OFDM-S QPSK".to_string(),
+        Wave::Sofdm { .. } => "OFDM-S QPSK".to_string(),
     }
 }
 
@@ -156,7 +156,7 @@ fn mode_tags(width: Profile, level: usize, guard: Option<Guard>) -> Option<(Stri
             tags.push((format!("guard {:.0} ms", m.guard as f64 / decarq_core::FS * 1e3), BLUE));
             if groups > 1 { format!("MFSK {tones}x{groups}") } else { format!("MFSK {tones}") }
         }
-        Wave::Sofdm => {
+        Wave::Sofdm { .. } => {
             let m = l.sofdm()?;
             tags.push((format!("{:.0} Hz", m.interval_hz()), BLUE));
             tags.push((format!("guard {:.1} ms", m.guard_ms()), BLUE));
@@ -922,7 +922,7 @@ impl App {
         // their highest level at or below it.
         // Level order (Arclamp: the list sorted by rate was "all messed up";
         // "sort them in level order"): 1 to 15, then the flutter levels.
-        // The 500 Hz width has the levels 1 to 15 only.
+        // The 500 Hz width has 15 coherent levels and 5 flutter levels.
         let width = self.view.width;
         let order = 0..levels(width).len();
         let top = decarq_link::NO_LIMIT;

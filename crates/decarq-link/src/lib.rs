@@ -33,10 +33,12 @@ pub enum Wave {
     Ofdm { qam: Qam, clip_db: f32, narrow: bool },
     /// Noncoherent MFSK (`decarq_phy::mfsk`), for a channel that changes too
     /// fast for the coherent levels. The guard is in samples.
-    Mfsk { tones: usize, guard: usize, groups: usize },
+    /// `narrow`: the tones fill 500 Hz.
+    Mfsk { tones: usize, guard: usize, groups: usize, narrow: bool },
     /// Short-symbol OFDM with pilots (`decarq_phy::sofdm`), QPSK, for a
-    /// channel that changes fast and has a short delay span.
-    Sofdm,
+    /// channel that changes fast and has a short delay span. `narrow`: three
+    /// carriers, for the 500 profile.
+    Sofdm { narrow: bool },
 }
 
 /// One step of the ladder.
@@ -66,11 +68,19 @@ const fn narrow(qam: Qam, clip_db: f32, frame: FrameType, frames: usize, bits: u
 }
 
 const fn mfsk(tones: usize, guard: usize, groups: usize, frame: FrameType, frames: usize, bits: usize, snr_db: f32) -> Level {
-    Level { wave: Wave::Mfsk { tones, guard, groups }, frame, frames, bits, snr_db }
+    Level { wave: Wave::Mfsk { tones, guard, groups, narrow: false }, frame, frames, bits, snr_db }
+}
+
+const fn narrow_mfsk(guard: usize, groups: usize, frame: FrameType, frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Mfsk { tones: 8, guard, groups, narrow: true }, frame, frames, bits, snr_db }
 }
 
 const fn sofdm(frames: usize, bits: usize, snr_db: f32) -> Level {
-    Level { wave: Wave::Sofdm, frame: FrameType::Long, frames, bits, snr_db }
+    Level { wave: Wave::Sofdm { narrow: false }, frame: FrameType::Long, frames, bits, snr_db }
+}
+
+const fn narrow_sofdm(frames: usize, bits: usize, snr_db: f32) -> Level {
+    Level { wave: Wave::Sofdm { narrow: true }, frame: FrameType::Long, frames, bits, snr_db }
 }
 
 /// The levels of the 2400 profile (draft): six DSSS levels, nine OFDM levels
@@ -124,7 +134,7 @@ pub const LEVELS: [Level; 24] = [
 /// `MAX_BURST_S`. The figures are the SNR (noise in 2400 Hz) at which a level
 /// reaches 90 % of its top rate on white noise (measured, `decarq arq
 /// --profile 500 --level N`).
-pub const NARROW_LEVELS: [Level; 15] = [
+pub const NARROW_LEVELS: [Level; 20] = [
     dsss(4, false, FrameType::Tiny, 2, 256, -14.0),
     dsss(2, false, FrameType::Short, 1, 1024, -13.0),
     dsss(2, false, FrameType::Short, 2, 512, -11.0),
@@ -140,6 +150,26 @@ pub const NARROW_LEVELS: [Level; 15] = [
     narrow(Qam::Qam64, 6.0, FrameType::ExtraLong, 2, 5120, 11.5),
     narrow(Qam::Qam256, 7.0, FrameType::ExtraLong, 2, 6144, 13.5),
     narrow(Qam::Qam256, 8.0, FrameType::ExtraLong, 3, 5120, 16.5),
+    // The flutter family (Arclamp: "looks like we do need a flutter mode for
+    // 500HZ"): 8 tones, 62.5 Hz apart, with a tone period of 16 ms, two tones
+    // at a time. A burst must stay below `MAX_BURST_S`, so the frames are
+    // short ones. The figures are 0.5 dB under the SNR at which a level has
+    // no repeats on the 25 Hz flutter channel (measured, `decarq arq
+    // --profile 500 --channel flutter --level N`).
+    //
+    // Measured and not a level:
+    // - One tone at a time (29 bit/s from -6 dB): its tones read 3 to 7 Hz
+    //   on a steady path, so they do not tell if the channel is fast.
+    // - One long frame at the rate 0.8: no more than level 18 gives.
+    narrow_mfsk(64, 2, FrameType::Short, 1, 1024, -99.0),
+    narrow_mfsk(48, 2, FrameType::Short, 1, 512, -3.0),
+    narrow_mfsk(48, 2, FrameType::Short, 2, 512, -2.5),
+    // Short-symbol OFDM with five carriers, at the rates 1/2 and 2/3. No
+    // repeats from 2 dB, and 1 repeat in 44 bursts at 8 dB, on the flutter
+    // channel (measured). Two frames at the rate 1/2 are longer than
+    // `MAX_BURST_S`.
+    narrow_sofdm(1, 2048, 1.5),
+    narrow_sofdm(2, 1536, 6.5),
 ];
 
 /// The levels of a profile.
@@ -147,22 +177,33 @@ pub fn levels(profile: Profile) -> &'static [Level] {
     if profile == Profile::P500 { &NARROW_LEVELS } else { &LEVELS }
 }
 
-/// The flutter levels (MFSK and OFDM-S) need the 2400 Hz band.
-pub fn has_flutter(profile: Profile) -> bool {
-    profile != Profile::P500
-}
-
 /// The first short-symbol OFDM level. It is in the flutter family.
 pub const FIRST_SOFDM: usize = 22;
+
+/// The first short-symbol OFDM level of a profile: the last two levels.
+pub fn first_sofdm(profile: Profile) -> usize {
+    levels(profile).len() - 2
+}
 
 /// The sender uses the short-symbol OFDM levels only below this delay span
 /// (ms). Its guard is 1.3 ms; each candidate failed on the ITU channels with
 /// 3 to 7 ms delay span (measured). Draft figure.
 const SOFDM_SPAN_MS: f32 = 1.0;
+/// The same for the 500 profile, on the delay span from the tones. That
+/// reads 0 ms on one path and 2.6 to 3.9 ms on the 7 ms, 30 Hz channel
+/// (measured, `the_narrow_pattern_is_found_on_flutter_channels`).
+const NARROW_SOFDM_SPAN_MS: f32 = 1.5;
+/// Draft figures.
+const SOFDM_MISSES: u8 = 3;
+const SOFDM_OFF_BURSTS: u16 = 40;
 
 /// The long MFSK guard, samples: 8 ms. On the 7 ms, 30 Hz channel the 4 ms
 /// guard fails at each level with more than one tone group (measured).
 const MFSK_LONG_GUARD: usize = 96;
+/// The same in the 500 profile: 6 ms. With 8 ms, a burst of one long frame is
+/// longer than `MAX_BURST_S`. The tone period is 16 ms, so the 7 ms path of
+/// the 30 Hz channel puts 1 ms of the last tone in it (derived).
+const NARROW_MFSK_LONG_GUARD: usize = 72;
 
 /// The first MFSK level. The levels below it are the coherent ladder.
 pub const FIRST_MFSK: usize = 15;
@@ -174,6 +215,25 @@ pub const FIRST_MFSK: usize = 15;
 const FLUTTER_ON_HZ: f32 = 12.0;
 const FLUTTER_OFF_HZ: f32 = 10.0;
 const FLUTTER_MISS_HZ: f32 = 10.0;
+
+/// The same limits for the 500 profile: on, off and after misses.
+///
+/// - Its code periods are 77 ms, so the coherent levels fail at a lower
+///   spread: about 10 bit/s on the 10 Hz channels and about 110 bit/s on
+///   two paths with 5 Hz (measured, `decarq arq --profile 500`).
+/// - Its sounding reads low. Medians of 12 readings at 8 dB: 0.4 Hz for
+///   0.5 Hz, 1.4 Hz for 1.5 Hz, 3.5 Hz for 5 Hz, 2.3 to 3.7 Hz for 10 Hz
+///   and 2.2 to 3.3 Hz for 25 to 30 Hz (measured, `decarq sound --profile
+///   500`).
+/// - At an MFSK level the figure comes from the tones, with two tones at a
+///   time and a symbol of 20 ms. In 12 bursts at 10 dB they read 0 to 5.4 Hz
+///   for the channels up to 1.5 Hz, 4.0 to 6.6 Hz for 5 Hz and 6.3 Hz or more
+///   for 10 Hz; on the 25 and 30 Hz channels, 9 of 12 are above 5.5 Hz
+///   (measured, `the_narrow_tones_tell_a_fast_channel`). The off limit is
+///   for these readings, so it is above the on limit.
+fn flutter_limits(profile: Profile) -> (f32, f32, f32) {
+    if profile == Profile::P500 { (3.5, 5.5, 3.0) } else { (FLUTTER_ON_HZ, FLUTTER_OFF_HZ.min(FLUTTER_MISS_HZ), FLUTTER_MISS_HZ) }
+}
 /// Data bursts for which a forced MFSK family stays (draft).
 const FLUTTER_HOLD: u8 = 4;
 /// The sender goes to MFSK after three bursts with no answer when its level is
@@ -215,8 +275,8 @@ fn cap(level: usize, max: usize, profile: Profile) -> usize {
 }
 
 /// The operator's limit selects the flutter family.
-fn flutter_limit(max: usize) -> bool {
-    (FIRST_MFSK..LEVELS.len()).contains(&max)
+fn flutter_limit(max: usize, profile: Profile) -> bool {
+    (FIRST_MFSK..levels(profile).len()).contains(&max)
 }
 
 /// The preamble class of a level: true = short.
@@ -282,12 +342,15 @@ impl Level {
     }
 
     pub fn sofdm(&self) -> Option<Sofdm> {
-        matches!(self.wave, Wave::Sofdm).then(Sofdm::default)
+        match self.wave {
+            Wave::Sofdm { narrow } => Some(if narrow { Sofdm::narrow() } else { Sofdm::default() }),
+            _ => None,
+        }
     }
 
     pub fn mfsk(&self) -> Option<Mfsk> {
         match self.wave {
-            Wave::Mfsk { tones, guard, groups } => Some(Mfsk { tones, guard, groups }),
+            Wave::Mfsk { tones, guard, groups, narrow } => Some(Mfsk { tones, guard, groups, narrow }),
             _ => None,
         }
     }
@@ -295,7 +358,7 @@ impl Level {
     /// The MFSK modem of this level with a guard option: the long guard is
     /// 8 ms, the others are the guard of the level (4 ms).
     pub fn mfsk_guard(&self, guard: Guard) -> Option<Mfsk> {
-        self.mfsk().map(|m| if guard == Guard::Long { Mfsk { guard: MFSK_LONG_GUARD, ..m } } else { m })
+        self.mfsk().map(|m| if guard == Guard::Long { Mfsk { guard: if m.narrow { NARROW_MFSK_LONG_GUARD } else { MFSK_LONG_GUARD }, ..m } } else { m })
     }
 
     /// The OFDM modem of this level with the guard that the sender uses first.
@@ -307,7 +370,7 @@ impl Level {
     pub fn fast_wave_guard(&self, guard: Guard) -> Option<fast::Wave> {
         match self.wave {
             Wave::Ofdm { qam, clip_db, narrow } => Some(fast::Wave::ofdm_grid(qam, Some(clip_db), guard, narrow)),
-            Wave::Dsss { .. } | Wave::Mfsk { .. } | Wave::Sofdm => None,
+            Wave::Dsss { .. } | Wave::Mfsk { .. } | Wave::Sofdm { .. } => None,
         }
     }
 
@@ -318,7 +381,7 @@ impl Level {
             Wave::Dsss { sf, qpsk } => (self.burst_bits() * sf) as f64 / (profile.chip_rate() * if qpsk { 2.0 } else { 1.0 }),
             Wave::Ofdm { .. } => self.fast_wave().unwrap().ofdm_len(self.burst_bits()) as f64 / decarq_core::FS,
             Wave::Mfsk { .. } => self.mfsk().unwrap().burst_len(self.burst_bits()) as f64 / decarq_core::FS,
-            Wave::Sofdm => self.sofdm().unwrap().burst_len(self.burst_bits()) as f64 / decarq_core::FS,
+            Wave::Sofdm { .. } => self.sofdm().unwrap().burst_len(self.burst_bits()) as f64 / decarq_core::FS,
         };
         (self.frames * self.frame.payload_bytes() * 8) as f64 / seconds
     }
@@ -331,7 +394,7 @@ fn preamble(profile: Profile, level: usize) -> Preamble {
 fn modem(profile: Profile, level: usize, code: u32) -> Dsss {
     let (sf, qpsk) = match levels(profile)[level].wave {
         Wave::Dsss { sf, qpsk } => (sf, qpsk),
-        Wave::Ofdm { .. } | Wave::Mfsk { .. } | Wave::Sofdm => (1, false),
+        Wave::Ofdm { .. } | Wave::Mfsk { .. } | Wave::Sofdm { .. } => (1, false),
     };
     Dsss { pre: preamble(profile, level), sf, qpsk, code }
 }
@@ -348,10 +411,29 @@ fn code_of(guard: Guard, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u
 /// A flutter burst: the tone pattern, the header word and a body of MFSK
 /// tones, through the band filter, at the mean power of the other bursts.
 pub(crate) fn flutter_burst(profile: Profile, word: u16, body: &[C32]) -> Vec<C32> {
-    let mut tx = hop::head(word);
+    let narrow = profile == Profile::P500;
+    let mut tx = hop::head(narrow, word);
     tx.extend_from_slice(body);
     let scale = 1.0 / (profile.sps() as f32).sqrt();
-    fast::band_filter(&tx).iter().map(|v| v * scale).collect()
+    let filtered = if narrow { fast::band_filter_narrow(&tx) } else { fast::band_filter(&tx) };
+    filtered.iter().map(|v| v * scale).collect()
+}
+
+/// An ACK or a turn burst in the tone form (500 profile), through the band
+/// filter, at the mean power of the other bursts.
+pub(crate) fn tone_ack_burst(word: u16) -> Vec<C32> {
+    let scale = 1.0 / (Profile::P500.sps() as f32).sqrt();
+    fast::band_filter_narrow(&hop::ack_head(word)).iter().map(|v| v * scale).collect()
+}
+
+/// The word of a turn burst in the tone form: bit 13 and the level.
+pub(crate) fn turn_word(level: u8) -> u16 {
+    1 << 13 | u16::from(level & 31)
+}
+
+/// Seconds of an ACK or a turn burst in the tone form.
+pub(crate) fn tone_ack_seconds() -> f64 {
+    hop::head_len(true) as f64 / decarq_core::FS
 }
 
 /// The header word of a flutter data burst: bit 11 is 0, bit 10 is the long
@@ -359,8 +441,9 @@ pub(crate) fn flutter_burst(profile: Profile, word: u16, body: &[C32]) -> Vec<C3
 /// 1 bit for the ACK that the sender asks for, 2 bits sequence number and 2
 /// bits repeat number. Level code 7 is short-symbol OFDM, which has no long
 /// guard: there bit 10 tells which of its two levels.
-fn flutter_word(long: bool, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u16 {
-    let (long, code) = if level >= FIRST_SOFDM { (level > FIRST_SOFDM, 7) } else { (long, level - FIRST_MFSK) };
+fn flutter_word(profile: Profile, long: bool, class: u8, fast_ack: bool, level: usize, seq: u8, rv: u8) -> u16 {
+    let first = first_sofdm(profile);
+    let (long, code) = if level >= first { (level > first, 7) } else { (long, level - FIRST_MFSK) };
     u16::from(long) << 10 | (code as u16 & 7) << 7 | u16::from(class & 3) << 5 | u16::from(fast_ack) << 4 | u16::from(seq & 3) << 2 | u16::from(rv & 3)
 }
 
@@ -552,6 +635,26 @@ impl Ack {
         tone(&ack_preamble(profile, fast), self.code(fast), ack_chips(profile, fast))
     }
 
+    /// The ACK for a channel that changes fast, in the 500 profile: a tone
+    /// pattern and a word (`hop::ack_head`). The word is the low 13 bits of
+    /// the sequence number of the coherent ACK; bit 13 is 0.
+    pub fn tone_burst(&self) -> Vec<C32> {
+        tone_ack_burst((self.code(false) & 0x1FFF) as u16)
+    }
+
+    /// The ACK of a word that `hop::find` gave with `ack` set.
+    pub fn from_tone_word(word: u16) -> Option<Ack> {
+        let a = Ack::from_code(u32::from(word));
+        let n = NARROW_LEVELS.len() as u8;
+        (word >> 13 == 0 && a.level < n && a.got_level < n).then_some(a)
+    }
+
+    /// As [`Ack::receive`], for the tone form.
+    pub fn receive_tone(rx: &[C32]) -> Option<(Ack, hop::Found)> {
+        let f = hop::find(true, rx).ok().filter(|f| f.ack)?;
+        Some((Ack::from_tone_word(f.word)?, f))
+    }
+
     /// The ACK and the SNR at which it came in. `found` tells if the preamble
     /// was there.
     pub fn receive(profile: Profile, rx: &[C32], fast: bool, flutter: bool, found: &mut Option<Sounding>) -> Option<(Ack, f32)> {
@@ -607,6 +710,12 @@ pub struct Sender {
     span_ms: f32,
     doppler_hz: f32,
     heard_snr_db: f32,
+    /// 500 profile: the delay span from the tone ACKs, ms.
+    tone_span_ms: f32,
+    /// 500 profile: bursts in sequence at a short-symbol OFDM level that did
+    /// not get through, and the bursts for which those levels stay off.
+    sofdm_misses: u8,
+    sofdm_off: u16,
 }
 
 impl Sender {
@@ -620,6 +729,9 @@ impl Sender {
             span_ms: f32::NAN,
             doppler_hz: f32::NAN,
             heard_snr_db: f32::NAN,
+            tone_span_ms: f32::NAN,
+            sofdm_misses: 0,
+            sofdm_off: 0,
             seq: 0,
             rv: 0,
             misses: 0,
@@ -664,6 +776,30 @@ impl Sender {
         };
     }
 
+    /// 500 profile: the delay span that a tone ACK or a tone turn burst gave.
+    pub fn note_tone_span(&mut self, span_ms: f32) {
+        self.tone_span_ms = if self.tone_span_ms.is_nan() { span_ms } else { 0.5 * self.tone_span_ms + 0.5 * span_ms };
+    }
+
+    /// 500 profile: a burst at a short-symbol OFDM level got through or not.
+    /// The delay span from the tones reads 0 ms for a second path at 2 ms
+    /// (measured), and three carriers cannot use such a channel. So after
+    /// `SOFDM_MISSES` bursts with no success, the sender stays at MFSK for
+    /// `SOFDM_OFF_BURSTS` bursts. Gives true when the level changed.
+    fn note_sofdm(&mut self, through: bool) -> bool {
+        if self.profile != Profile::P500 || self.level < first_sofdm(self.profile) {
+            return false;
+        }
+        self.sofdm_misses = if through { 0 } else { self.sofdm_misses + 1 };
+        if self.sofdm_misses < SOFDM_MISSES {
+            return false;
+        }
+        self.sofdm_misses = 0;
+        self.sofdm_off = SOFDM_OFF_BURSTS;
+        self.level = self.fit(self.level);
+        true
+    }
+
     /// The channel figures of an earlier sender (a connect starts a new one).
     pub fn keep_channel(&mut self, old: &Sender) {
         if old.span_ms.is_nan() {
@@ -676,11 +812,21 @@ impl Sender {
     /// A short-symbol OFDM level needs a short delay span. Else the MFSK
     /// level for the same SNR or less.
     fn fit(&self, level: usize) -> usize {
-        let span_ok = self.span_ms <= SOFDM_SPAN_MS && self.fixed_guard.unwrap_or(self.guard) != Guard::Long;
-        if level < FIRST_SOFDM || span_ok {
+        let span_ok = if self.profile == Profile::P500 {
+            // The 500 profile has the long guard at all times, and a tone ACK
+            // gives no path profile.
+            self.tone_span_ms <= NARROW_SOFDM_SPAN_MS && self.sofdm_off == 0
+        } else {
+            self.span_ms <= SOFDM_SPAN_MS && self.fixed_guard.unwrap_or(self.guard) != Guard::Long
+        };
+        let first = first_sofdm(self.profile);
+        if level < first || span_ok {
             return level;
         }
-        (FIRST_MFSK..FIRST_SOFDM).rev().find(|&l| LEVELS[l].snr_db <= LEVELS[level].snr_db).unwrap_or(FIRST_MFSK)
+        {
+            let set = levels(self.profile);
+            (FIRST_MFSK..first).rev().find(|&l| set[l].snr_db <= set[level].snr_db).unwrap_or(FIRST_MFSK)
+        }
     }
 
     /// The sender is at an MFSK level: the channel changes fast.
@@ -740,6 +886,7 @@ impl Sender {
 
     /// The next data burst. The queue must hold data.
     pub fn burst(&mut self) -> Vec<C32> {
+        self.sofdm_off = self.sofdm_off.saturating_sub(1);
         if !self.sent {
             self.framed = [None; LEVELS.len()];
             self.load();
@@ -764,11 +911,11 @@ impl Sender {
         };
         let code = code_of(guard, self.class, self.fast_ack, self.level, self.seq, self.rv);
         if let Some(m) = l.mfsk_guard(guard) {
-            let word = flutter_word(guard == Guard::Long, self.class, self.fast_ack, self.level, self.seq, self.rv);
+            let word = flutter_word(self.profile, guard == Guard::Long, self.class, self.fast_ack, self.level, self.seq, self.rv);
             return flutter_burst(self.profile, word, &m.modulate(&mixed));
         }
         if let Some(m) = l.sofdm() {
-            let word = flutter_word(false, self.class, self.fast_ack, self.level, self.seq, self.rv);
+            let word = flutter_word(self.profile, false, self.class, self.fast_ack, self.level, self.seq, self.rv);
             return flutter_burst(self.profile, word, &m.modulate(&mixed));
         }
         match l.fast_wave_guard(guard) {
@@ -794,6 +941,7 @@ impl Sender {
                 let count = self.framed[usize::from(a.got_level).min(LEVELS.len() - 1)].map_or(0, |x| x.0);
                 self.queue.drain(..count);
                 self.delivered_bytes += count;
+                self.note_sofdm(true);
                 self.seq = a.expect;
                 self.misses = 0;
                 self.sent = false;
@@ -809,6 +957,10 @@ impl Sender {
                 // sequence number, start it again at the level the receiver wants.
                 self.misses = 0;
                 self.rv += 1;
+                if !fixed_level && self.note_sofdm(false) {
+                    self.load();
+                    return false;
+                }
                 // A change of family goes at once: more bursts of the wrong
                 // family add nothing.
                 let family = (usize::from(a.level) >= FIRST_MFSK) != (self.level >= FIRST_MFSK);
@@ -823,15 +975,27 @@ impl Sender {
                 self.lost_acks += 1;
                 self.misses += 1;
                 self.rv += 1;
+                if !fixed_level && self.note_sofdm(false) {
+                    self.misses = 0;
+                    self.load();
+                    return false;
+                }
                 // Three cycles with no answer (Arclamp: then go to MFSK). A
                 // coherent level in the SNR range of MFSK goes to the lowest
                 // MFSK level. A level below that range goes one level down.
                 // The lowest MFSK level goes to the lowest level of all.
-                if self.misses >= 3 && !fixed_level && self.level > 0 {
+                let narrow = self.profile == Profile::P500;
+                if self.misses >= 3 && !fixed_level && (self.level > 0 || narrow) {
                     self.level = match self.level {
-                        // No flutter levels: the fastest level with the robust preamble.
-                        l if !has_flutter(self.profile) && l >= FIRST_SHORT => FIRST_SHORT - 1,
+                        // 500 profile: the lowest level has code periods of
+                        // 77 ms, and a flutter path gives it no burst at all.
+                        0 => FIRST_MFSK,
                         FIRST_MFSK => 0,
+                        // 500 profile: lost ACKs are no sign of a fast channel
+                        // there, and the way back up from MFSK is long (15 to
+                        // 20 % less on the 1 Hz channels, measured). Go to
+                        // the fastest level with the robust preamble.
+                        l if narrow && (FIRST_SHORT..FIRST_MFSK).contains(&l) => FIRST_SHORT - 1,
                         l if (MFSK_FROM_LEVEL..FIRST_MFSK).contains(&l) => FIRST_MFSK,
                         l => l - 1,
                     };
@@ -885,7 +1049,7 @@ fn data_codes(profile: Profile, short: bool, kind: u8) -> Vec<u32> {
                 == match levels(profile)[l].wave {
                     Wave::Dsss { .. } => 0,
                     Wave::Ofdm { .. } => 1,
-                    Wave::Mfsk { .. } | Wave::Sofdm => 2,
+                    Wave::Mfsk { .. } | Wave::Sofdm { .. } => 2,
                 }
     });
     // Only an OFDM burst has a guard field.
@@ -1021,6 +1185,10 @@ pub struct Receiver {
     got_level: u8,
     /// Level of the last burst that the receiver identified.
     last_level: usize,
+    /// 500 profile: the level of the last coherent burst, and if the tones of
+    /// an MFSK burst showed a fast channel since the flutter family came on.
+    coherent_level: usize,
+    tones_fast: bool,
     pub delivered: Vec<u8>,
     pub not_identified: usize,
     pub last: Option<DataReport>,
@@ -1054,6 +1222,8 @@ impl Receiver {
             margin_db: 1.0,
             got_level: 0,
             last_level: 0,
+            coherent_level: 0,
+            tones_fast: false,
             delivered: Vec::new(),
             not_identified: 0,
             last: None,
@@ -1067,15 +1237,27 @@ impl Receiver {
     /// The level for the next new data: the highest one that the SNR permits.
     fn want_level(&self) -> u8 {
         let snr = self.snr_db - self.margin_db;
-        if has_flutter(self.profile) && (self.flutter || flutter_limit(self.max_level)) {
-            let by_snr = (FIRST_MFSK..LEVELS.len()).rev().find(|&l| LEVELS[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
+        let narrow = self.profile == Profile::P500;
+        if self.flutter || flutter_limit(self.max_level, self.profile) {
+            let set = levels(self.profile);
+            // 500 profile: the sounding of a coherent burst can read a fast
+            // channel where there is none (measured on the 1.5 Hz channel
+            // `lm`: median 1.4 Hz, but some readings above the limit). So
+            // the short-symbol OFDM levels wait for an MFSK burst whose tones
+            // show a fast channel. The operator's limit needs no such proof.
+            let top = if narrow && !self.tones_fast && !flutter_limit(self.max_level, self.profile) { first_sofdm(self.profile) } else { set.len() };
+            let by_snr = (FIRST_MFSK..top).rev().find(|&l| set[l].snr_db <= snr).unwrap_or(FIRST_MFSK);
             return cap(by_snr, self.max_level, self.profile) as u8;
         }
         let by_snr = levels(self.profile)[..FIRST_MFSK].iter().rposition(|l| l.snr_db <= snr).unwrap_or(0);
         // Among the OFDM levels, go up one level at a time: the SNR figure of a
         // burst with a hard clip does not reach far up. From an MFSK level, start
         // not above the first OFDM level.
-        let last = if self.last_level >= FIRST_MFSK { FIRST_OFDM - 1 } else { self.last_level };
+        // 500 profile: a link that leaves the MFSK levels goes back to its last
+        // coherent level. The way up from the first OFDM level cost 15 to 20 %
+        // on the 1 Hz channels (measured).
+        let from_mfsk = if narrow { self.coherent_level.max(FIRST_OFDM - 1) } else { FIRST_OFDM - 1 };
+        let last = if self.last_level >= FIRST_MFSK { from_mfsk } else { self.last_level };
         cap(if last + 1 >= FIRST_OFDM { by_snr.min(last + 1) } else { by_snr }, self.max_level, self.profile) as u8
     }
 
@@ -1086,7 +1268,10 @@ impl Receiver {
 
     /// The ACK for the present state.
     pub fn reply(&self) -> Ack {
-        let level = if self.snr_db.is_nan() { 0 } else { self.want_level() };
+        // 500 profile, before the first burst that it can read: on a channel
+        // that changes fast, the lowest coherent level gives no burst at all.
+        let first = if self.profile == Profile::P500 && self.flutter { FIRST_MFSK as u8 } else { 0 };
+        let level = if self.snr_db.is_nan() { first } else { self.want_level() };
         Ack { expect: self.expect, level, got_level: self.got_level, turn: false }
     }
 
@@ -1105,7 +1290,17 @@ impl Receiver {
         self.doppler_hz = if self.doppler_hz.is_nan() { doppler_hz } else { 0.5 * self.doppler_hz + 0.5 * doppler_hz };
         // A link that went to MFSK after misses stays there while the spread
         // is above the lower figure.
-        self.flutter = has_flutter(self.profile) && (self.hold > 0 || self.doppler_hz > if self.flutter { FLUTTER_MISS_HZ.min(FLUTTER_OFF_HZ) } else { FLUTTER_ON_HZ });
+        let (on, off, _) = flutter_limits(self.profile);
+        let was = self.flutter;
+        self.flutter = self.hold > 0 || self.doppler_hz > if self.flutter { off } else { on };
+        // 500 profile: the off limit is above the on limit, so the family
+        // must stay until the tones of an MFSK burst give their reading.
+        if self.profile == Profile::P500 && self.flutter && !was {
+            self.hold = 1;
+        }
+        if !self.flutter {
+            self.tones_fast = false;
+        }
     }
 
     /// A burst that the receiver found but could not read. Two of them in
@@ -1121,7 +1316,7 @@ impl Receiver {
     /// As `note_miss`, for a burst that the receiver read but did not decode.
     fn miss(&mut self) {
         self.misses = self.misses.saturating_add(1);
-        if self.misses >= 2 && self.doppler_hz > FLUTTER_MISS_HZ && has_flutter(self.profile) {
+        if self.misses >= 2 && self.doppler_hz > flutter_limits(self.profile).2 {
             self.flutter = true;
         }
     }
@@ -1131,7 +1326,8 @@ impl Receiver {
     /// MFSK levels for the next `FLUTTER_HOLD` data bursts at least.
     pub fn force_flutter(&mut self) {
         self.flutter = true;
-        self.hold = FLUTTER_HOLD;
+        // 500 profile: a burst is about two times as long, so half the count.
+        self.hold = if self.profile == Profile::P500 { FLUTTER_HOLD / 2 } else { FLUTTER_HOLD };
     }
 
     /// Doppler spread from the tones of the last MFSK burst, Hz.
@@ -1156,8 +1352,8 @@ impl Receiver {
         // one of the level that it asked for first. A burst counts as found with
         // the wrong preamble too; the scrambling sequence then does not show.
         // An MFSK burst has the tone pattern, not a preamble.
-        if has_flutter(self.profile)
-            && let Ok(f) = hop::find(rx)
+        if let Ok(f) = hop::find(self.profile == Profile::P500, rx)
+            && !f.ack
             && let Tried::Data { fast } = self.try_flutter(rx, &f)
         {
             return Some((self.reply(), fast));
@@ -1199,10 +1395,10 @@ impl Receiver {
     pub fn try_flutter(&mut self, rx: &[C32], f: &hop::Found) -> Tried {
         let w = u32::from(f.word);
         let (level, guard) = match w >> 7 & 7 {
-            7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
+            7 => (first_sofdm(self.profile) + (w >> 10 & 1) as usize, Guard::Medium),
             c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
         };
-        if w >> 11 != 0 || level >= LEVELS.len() {
+        if w >> 11 != 0 || level >= levels(self.profile).len() {
             return Tried::No;
         }
         let fast = w >> 4 & 1 != 0;
@@ -1219,7 +1415,16 @@ impl Receiver {
             self.force_flutter();
         }
         self.note_snr(f.snr_db);
+        // 500 profile: the first reading from the tones takes the place of
+        // the readings from the soundings, which have a different scale.
+        let mfsk = level < first_sofdm(self.profile);
+        if self.profile == Profile::P500 && mfsk && !self.tones_fast {
+            self.doppler_hz = self.fade_hz;
+        }
         self.note_doppler(self.fade_hz);
+        if self.flutter && mfsk && self.doppler_hz > flutter_limits(self.profile).1 {
+            self.tones_fast = true;
+        }
         Tried::Data { fast }
     }
 
@@ -1272,6 +1477,9 @@ impl Receiver {
         let (level, seq, rv) = ((code >> 4 & 31) as usize, (code >> 2 & 3) as u8, (code & 3) as u8);
         let l = levels(self.profile).get(level)?;
         self.last_level = level;
+        if level < FIRST_MFSK {
+            self.coherent_level = level;
+        }
         let frame = Frame::new(l.frame, l.frame_bits());
         let total = frame.code_bits().1;
         let class = (code >> 10 & 3) as u8;
@@ -1468,15 +1676,15 @@ pub struct Looker {
 
 impl Looker {
     pub fn look(self, rx: &[C32]) -> Option<Live> {
-        if has_flutter(self.profile)
-            && let Ok(f) = hop::find(rx)
+        if let Ok(f) = hop::find(self.profile == Profile::P500, rx)
+            && !f.ack
         {
             let w = u32::from(f.word);
             if w >> 11 != 0 {
                 return None;
             }
             let (level, guard) = match w >> 7 & 7 {
-                7 => (FIRST_SOFDM + (w >> 10 & 1) as usize, Guard::Medium),
+                7 => (first_sofdm(self.profile) + (w >> 10 & 1) as usize, Guard::Medium),
                 c => (FIRST_MFSK + c as usize, if w >> 10 & 1 == 1 { Guard::Long } else { Guard::Medium }),
             };
             let l = levels(self.profile).get(level)?;
@@ -1611,7 +1819,10 @@ mod tests {
     fn the_narrow_bursts_stay_in_500_hz() {
         let p = Profile::P500;
         let rates: Vec<f64> = levels(p).iter().map(|l| l.net_rate(p)).collect();
-        assert!(rates.windows(2).all(|w| w[1] > w[0]), "{rates:?}");
+        // The coherent levels go up in rate, and so do the flutter levels
+        // that have the same waveform.
+        assert!(rates[..FIRST_MFSK].windows(2).all(|w| w[1] > w[0]), "{rates:?}");
+        assert!(rates[first_sofdm(p)..].windows(2).all(|w| w[1] > w[0]), "{rates:?}");
         assert_eq!(cap(NO_LIMIT, LEVELS.len() - 1, p), NO_LIMIT);
         for level in 0..levels(p).len() {
             let mut tx = Sender::new(p, level);

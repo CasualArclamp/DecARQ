@@ -1640,7 +1640,8 @@ Each burst of the link then has that width.
 
 ### Levels
 
-The table has 15 levels. The rates are net rates from the simulator
+The table has 15 coherent levels and 5 flutter levels (see "Flutter levels
+in the 500 Hz width"). The rates are net rates from the simulator
 (`decarq levels --profile 500`). The SNR is in 2400 Hz, as for all figures.
 
 | Level | Waveform | Payload, bit/s | Select at, dB |
@@ -1652,9 +1653,6 @@ The table has 15 levels. The rates are net rates from the simulator
 | 9, 10 | OFDM 16QAM, 32QAM | 674, 844 | 1, 4 |
 | 11 to 13 | OFDM 64QAM | 987, 1348, 1620 | 6, 9, 11.5 |
 | 14, 15 | OFDM 256QAM | 1802, 2168 | 13.5, 16.5 |
-
-There are no flutter levels (MFSK, OFDM-S) in this width. On a flutter path,
-use 2400 Hz.
 
 - DSSS uses 400 chip/s with a roll-off of 0.25: 500 Hz (derived).
 - OFDM has 21 carriers, 23.4 Hz apart, with the long guard (8 ms).
@@ -1700,6 +1698,89 @@ called station with 2400 Hz selected) took these mean times:
 
 Two station windows on audio cables sent 12 000 bytes in 81 s with no repeat.
 The 2400 Hz width took 17 s.
+
+### Flutter levels in the 500 Hz width
+
+Arclamp: "looks like we do need a flutter mode for 500HZ". Before, the link
+gave 0 to 1 bit/s on the 25 Hz channel `flutter` at each SNR, and 0 bit/s on
+`hd` (measured, v0.1.12). A code period of this width is 77.5 ms, and the
+channel changes in less time than that.
+
+| Level | Waveform | Payload, bit/s | No repeats on `flutter` from, dB |
+|---|---|---|---|
+| 16 | MFSK 8x2, 1 frame of 1024 bits | 42 | -6 or lower |
+| 17 | MFSK 8x2, 1 frame of 512 bits | 91 | -2.5 |
+| 18 | MFSK 8x2, 2 frames of 512 bits | 91 | -2 |
+| 19 | OFDM-S QPSK, rate 1/2 | 268 | 2 |
+| 20 | OFDM-S QPSK, rate 2/3 | 359 | 8 |
+
+The parts, each with its own figures for this width:
+
+- **Tone preamble.** 4 tones, 125 Hz apart, with a tone period of 8 ms. 64 symbols give the timing and the offset; the receiver needs 39 hits (false alarm 1.3e-9 for each try, derived from the binomial tail). The header word follows as 32 symbols of GF(16). The head is 1.71 s long.
+- **MFSK.** 8 tones, 62.5 Hz apart, with a tone period of 16 ms and a guard of 4 ms (level 16: 5.3 ms; 6 ms with the long guard). Two tones go out at a time.
+- **OFDM-S.** Symbols of 10.7 ms with a guard of 1.3 ms, and 5 carriers that are 93.75 Hz apart. Each symbol has a pilot.
+- **Tone ACK.** The coherent ACK has code periods of 77.5 ms, and it fails on a fast channel. In the flutter family the ACK and the turn burst are a tone pattern of their own with a word of 14 bits (1.7 s).
+- **Band.** The power more than 330 Hz from the centre is -102 dB or less for these levels (measured, the test `the_narrow_bursts_stay_in_500_hz`).
+
+Candidates that are not levels (measured):
+
+- OFDM-S with 3 carriers of 187.5 Hz carries 9 % more and works 0.8 dB lower. But 4 % of its power (-14 dB) was outside 500 Hz.
+- MFSK with one tone at a time (29 bit/s from -6 dB). Its tones read 3 to 7 Hz on a steady path, so they do not tell if the channel is fast.
+- MFSK with 4 tones, and one long LDPC frame: no more than the levels above.
+
+How the link selects the family:
+
+- The receiver enters the family when the soundings read a Doppler spread above 3.5 Hz, or when 3 coherent bursts in sequence get no answer at level 1.
+- An MFSK burst then gives its own reading from the tones. In 12 bursts at 10 dB, the tones read 0 to 5.4 Hz on the channels up to 1.5 Hz, and 6.3 Hz or more on the 10 Hz channels (measured, the test `the_narrow_tones_tell_a_fast_channel`). The receiver stays in the family above 5.5 Hz.
+- OFDM-S needs a fast reading from the tones first. The soundings on the 1.5 Hz channel `lm` have a median of 1.4 Hz at 8 dB, but some are above the limit. Without this rule the link lost 15 to 20 % there.
+- OFDM-S also needs one path. The tone pattern gives the delay span: 0 ms on one path, 2.6 to 3.9 ms on `hd`. Above 1.5 ms, or after 3 lost OFDM-S bursts, the link uses the MFSK levels for 40 bursts.
+- A link that leaves the family goes back to its last coherent level.
+
+`decarq arq --profile 500`, 900 s for each figure, seed 9, bit/s:
+
+| Channel | Version | -6 dB | 2 dB | 10 dB | 18 dB | 26 dB |
+|---|---|---|---|---|---|---|
+| `flutter` (25 Hz, one path) | v0.1.12 | 0 | 0 | 1 | 1 | 0 |
+| `flutter` | now | 23 | 99 | 184 | 200 | 200 |
+| `hd` (30 Hz, 7 ms) | v0.1.12 | 0 | 0 | 0 | 0 | 0 |
+| `hd` | now | 23 | 45 | 47 | 47 | 47 |
+| `hm` (10 Hz, 3 ms) | v0.1.12 | 4 | 14 | 14 | 15 | 13 |
+| `hm` | now | 22 | 43 | 42 | 44 | 44 |
+| `ld` (10 Hz, 6 ms) | v0.1.12 | 5 | 10 | 9 | 10 | 9 |
+| `ld` | now | 23 | 47 | 47 | 46 | 46 |
+| `fast` (5 Hz, 0.5 ms) | v0.1.12 | 31 | 117 | 109 | 117 | 123 |
+| `fast` | now | 29 | 97 | 95 | 117 | 112 |
+| `mm` | v0.1.12 | 38 | 135 | 456 | 729 | 913 |
+| `mm` | now | 38 | 139 | 443 | 729 | 891 |
+| `lm` (1.5 Hz, 2 ms) | v0.1.12 | 22 | 79 | 426 | 555 | 664 |
+| `lm` | now | 22 | 87 | 376 | 573 | 617 |
+
+`awgn`, `mq` and `nvis` are the same within 3 %, but `mq` at -6 dB gives 36
+in place of 38 bit/s. On `lm` and `md` one seed moves a figure by 15 %. The
+mean of four other seeds at 18 and 26 dB is 553 and 655 bit/s on `lm` (v0.1.12:
+588 and 661), and 659 and 772 bit/s on `md` (v0.1.12: 621 and 804).
+
+Open: on `fast` at 2 and 10 dB the link is 13 to 17 % slower than v0.1.12. The
+tones read 4.0 to 6.6 Hz there, on the two sides of the limit.
+
+Full sessions (`decarq stream --profile 500`, 1500 and 800 bytes, 6 runs each)
+were all complete and right. The mean times:
+
+- `flutter` at 10 dB: 200 s. `hd` at 6 dB: 424 s.
+- `hm` at 10 and 2 dB: 501 and 472 s. `ld` at 10 dB: 434 s.
+- `mq` at 12 and 20 dB, `mm` at 6 dB, `lm` at 14 dB: 62, 46, 83 and 77 s (v0.1.12: 62, 46, 83 and 81 s).
+
+Two station windows on audio cables, with the limit at a flutter level:
+
+- Level 20: 3000 bytes in 130 s, 0 wrong, no repeat.
+- Level 18: 800 bytes in 141 s, 0 wrong, no repeat.
+
+The 2400 Hz width did not change: `flutter` and `hd` give the same figures as
+v0.1.12 at each SNR (measured).
+
+A station with v0.1.12 or older does not read the new bursts. On a steady
+path the two versions work together, because the link stays on the coherent
+levels there. Not tested on a radio.
 
 ### False paths in the short preamble
 

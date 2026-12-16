@@ -36,7 +36,7 @@ fn call_s() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let c = Control { kind: Kind::Connect, level: 0, to: "AB1CDE".into(), from: "AB1CDE".into() };
-        let longest = [c.burst(Profile::P2400).len(), c.burst(Profile::P500).len(), c.burst_flutter(Profile::P2400).len()].into_iter().max().unwrap_or(0);
+        let longest = [c.burst(Profile::P2400).len(), c.burst(Profile::P500).len(), c.burst_flutter(Profile::P2400).len(), c.burst_flutter(Profile::P500).len()].into_iter().max().unwrap_or(0);
         longest as f64 / FS
     })
 }
@@ -357,7 +357,8 @@ mod tests {
         }
         let first = first.expect("the listener saw the preamble");
         println!("busy from {first:.1} to {last:.1} s, {looks} looks, call {:.2} s", call_s());
-        assert!(last - first < call_s() + 1.5 && looks <= 14, "{first} {last} {looks}");
+        // The listener lets go 1 s after the length of a call, at a look.
+        assert!(last - first < call_s() + 2.0 && looks <= 14, "{first} {last} {looks}");
     }
 
     /// A call in the 500 Hz width. The other station has the 2400 Hz width

@@ -23,14 +23,23 @@ pub struct Mfsk {
     pub guard: usize,
     /// Tones on at the same time: one in each group. 1 for the plain levels.
     pub groups: usize,
+    /// The tones fill 500 Hz, not 2400 Hz (the 500 profile).
+    pub narrow: bool,
 }
-
-/// Width that the tones fill, Hz.
-const WIDTH_HZ: f64 = 2400.0;
 
 impl Mfsk {
     pub const fn new(tones: usize, guard: usize) -> Mfsk {
-        Mfsk { tones, guard, groups: 1 }
+        Mfsk { tones, guard, groups: 1, narrow: false }
+    }
+
+    /// As [`Mfsk::new`], with the tones in 500 Hz.
+    pub const fn narrow(tones: usize, guard: usize) -> Mfsk {
+        Mfsk { tones, guard, groups: 1, narrow: true }
+    }
+
+    /// Width that the tones fill, Hz.
+    fn width_hz(&self) -> f64 {
+        if self.narrow { 500.0 } else { 2400.0 }
     }
 
     /// Bits of each symbol.
@@ -84,7 +93,7 @@ impl Mfsk {
     }
 
     pub fn spacing_hz(&self) -> f64 {
-        WIDTH_HZ / self.tones as f64
+        self.width_hz() / self.tones as f64
     }
 
     /// Samples of one tone period: 1 / spacing.
@@ -253,7 +262,7 @@ mod tests {
     fn the_display_points_sit_on_their_bands() {
         let mut rng = Rng::new(9);
         for groups in [1, 4] {
-            let m = Mfsk { tones: 16, guard: 48, groups };
+            let m = Mfsk { tones: 16, guard: 48, groups, narrow: false };
             let bits: Vec<u8> = (0..800).map(|_| rng.bit()).collect();
             let points = m.points(&m.modulate(&bits), bits.len(), 3000);
             assert_eq!(points.len(), bits.len(), "{groups}");
@@ -265,12 +274,44 @@ mod tests {
     fn the_bits_come_back_with_no_noise() {
         let mut rng = Rng::new(8);
         for (tones, groups) in [(16, 1), (32, 1), (16, 2), (16, 4), (32, 4)] {
-            let m = Mfsk { tones, guard: 48, groups };
+            let m = Mfsk { tones, guard: 48, groups, narrow: false };
             let bits: Vec<u8> = (0..600).map(|_| rng.bit()).collect();
             let tx = m.modulate(&bits);
             assert!((decarq_core::power(&tx) - 1.0).abs() < 0.05, "{tones} {groups}");
             let llr = m.demodulate(&tx, bits.len());
             assert!(bits.iter().zip(&llr).all(|(&b, &l)| (b == 0) == (l > 0.0)), "{tones} {groups}");
+        }
+    }
+
+    /// The narrow tones with no noise, and what they read on each channel.
+    #[test]
+    fn the_narrow_tones_tell_a_fast_channel() {
+        let mut rng = Rng::new(8);
+        for (tones, groups) in [(8, 1), (8, 2), (4, 1)] {
+            let m = Mfsk { tones, guard: 48, groups, narrow: true };
+            let bits: Vec<u8> = (0..600).map(|_| rng.bit()).collect();
+            let tx = m.modulate(&bits);
+            let llr = m.demodulate(&tx, bits.len());
+            assert!(bits.iter().zip(&llr).all(|(&b, &l)| (b == 0) == (l > 0.0)), "{tones} {groups}");
+        }
+        for m in [Mfsk { tones: 8, guard: 48, groups: 2, narrow: true }, Mfsk { tones: 8, guard: 48, groups: 1, narrow: true }] {
+            let bits: Vec<u8> = (0..if m.groups == 2 { 1024 } else { 512 }).map(|_| rng.bit()).collect();
+            let tx = crate::fast::band_filter_narrow(&m.modulate(&bits));
+            for (key, snr) in [("awgn", 6.0), ("mq", 10.0), ("mm", 10.0), ("md", 10.0), ("lm", 10.0), ("lm", 24.0), ("fast", 10.0), ("hm", 10.0), ("ld", 10.0), ("flutter", 0.0), ("flutter", 10.0), ("hd", 0.0), ("hd", 10.0)] {
+                let model = decarq_chan::model(key).unwrap();
+                let mut readings: Vec<f32> = (0..12).map(|seed| m.fade_hz(&decarq_chan::pass(&tx, &model, snr, 0.0, 300 + seed), bits.len())).collect();
+                readings.sort_by(f32::total_cmp);
+                println!("{} groups, {key} {snr} dB: {readings:.1?}", m.groups);
+                // Two tones at a time are the levels of the link. The
+                // medians are 0 to 2.9 Hz for 1.5 Hz or less and 8.7 Hz or
+                // more for 10 Hz (measured).
+                let median = readings[6];
+                match (m.groups, key) {
+                    (2, "awgn" | "mq" | "mm" | "md" | "lm") => assert!(median < 4.5, "{key} {median}"),
+                    (2, "hm" | "ld") => assert!(median > 6.5, "{key} {median}"),
+                    _ => {}
+                }
+            }
         }
     }
 }

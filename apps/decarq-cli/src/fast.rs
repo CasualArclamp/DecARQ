@@ -181,17 +181,30 @@ pub const MFSK_LEVELS: [(usize, usize, usize, FrameType, usize); 8] = [
 
 /// `decarq mfsk`: frame error rate of the MFSK levels, one frame in a burst,
 /// with the burst timing given.
-pub fn mfsk(model: &Model, frames: usize) {
+/// Candidates for the 500 profile: 4 tones are 125 Hz apart, 8 tones 62.5 Hz.
+pub const NARROW_MFSK_LEVELS: [(usize, usize, usize, FrameType, usize); 8] = [
+    (4, 48, 1, FrameType::Long, 2048),
+    (4, 64, 1, FrameType::Long, 2048),
+    (4, 96, 1, FrameType::Long, 2048),
+    (8, 48, 1, FrameType::Long, 2048),
+    (8, 64, 1, FrameType::Long, 2048),
+    (8, 96, 1, FrameType::Long, 2048),
+    (8, 48, 2, FrameType::Long, 2048),
+    (4, 48, 1, FrameType::Long, 1536),
+];
+
+pub fn mfsk(model: &Model, frames: usize, narrow: bool) {
     use decarq_phy::mfsk::Mfsk;
+    let levels: &[(usize, usize, usize, FrameType, usize)] = if narrow { &NARROW_MFSK_LEVELS } else { &MFSK_LEVELS };
     println!("{}, {frames} frames for each point", model.name);
     println!("level  tones  interval Hz  symbol ms  frame  rate  bit/s  SNR for 10 % dB  Eb/N0 dB  points (SNR:FER)");
     let rows: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = MFSK_LEVELS
+        let handles: Vec<_> = levels
             .iter()
             .enumerate()
             .map(|(i, &(tones, guard, groups, ty, n))| {
                 s.spawn(move || {
-                    let m = Mfsk { tones, guard, groups };
+                    let m = Mfsk { tones, guard, groups, narrow };
                     let frame = Frame::new(ty, n);
                     let order = shuffle(n);
                     let fer = |snr_db: f32| -> f64 {
@@ -202,6 +215,9 @@ pub fn mfsk(model: &Model, frames: usize) {
                                 let code = frame.encode(&payload);
                                 let bits: Vec<u8> = order.iter().map(|&j| code[j]).collect();
                                 let mut tx = m.modulate(&bits);
+                                if narrow {
+                                    tx = decarq_phy::fast::band_filter_narrow(&tx);
+                                }
                                 let p = power(&tx);
                                 tx.extend(std::iter::repeat_n(C32::ZERO, 1200));
                                 let mut chan = Channel::new(model, 7000 + f as u64);

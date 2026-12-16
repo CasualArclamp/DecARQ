@@ -15,62 +15,148 @@
 //! the tone powers of each of the 4096 words and takes the best one.
 
 use crate::fast::fft;
-use crate::mfsk::Mfsk;
 use decarq_core::{C32, FS, Rng, SNR_BW_HZ};
 use std::f64::consts::TAU;
 
-/// The tones of the pattern and of the header: 16 tones, 150 Hz apart, a guard
-/// of 5.3 ms and a tone period of 6.7 ms.
-pub const HEAD: Mfsk = Mfsk::new(16, 64);
-/// Symbols in the pattern: 0.576 s.
-pub const SYNC_SYMBOLS: usize = 48;
-/// Bits of the header word, and its symbols: 0.384 s.
+/// The tones of the pattern and of the header word.
+///
+/// - 2400 profile: 16 tones, 150 Hz apart, a guard of 5.3 ms and a tone period
+///   of 6.7 ms. The pattern has 48 symbols (0.576 s), the word 32 (0.384 s).
+/// - 500 profile: 4 tones, 125 Hz apart, the same guard and a tone period of
+///   8 ms. The pattern has 64 symbols (0.853 s). Each of the 32 symbols of the
+///   word is two tones (0.853 s): the high and the low two bits.
+#[derive(Clone, Copy)]
+struct Shape {
+    tones: usize,
+    spacing_hz: f64,
+    /// Samples of a tone period and of a symbol.
+    period: usize,
+    symbol: usize,
+    sync_symbols: usize,
+    /// The pattern counts as found when its tone is the strongest one in this
+    /// many of its symbols. In noise each symbol is right with the
+    /// probability 1 / tones. 2400 profile: 18 or more of 48 has the
+    /// probability 2.5e-10; 500 profile: 39 or more of 64 has 1.3e-9
+    /// (derived, binomial tail). A search of 10 s has about 1e5 positions
+    /// and offsets. The CRC of the header word then removes 65535 of 65536
+    /// of those.
+    min_hits: usize,
+    /// Tones of one symbol of the word.
+    parts: usize,
+    /// The search covers this many bins each side: +-117 Hz and +-94 Hz.
+    shifts: isize,
+}
+
+const WIDE: Shape = Shape { tones: 16, spacing_hz: 150.0, period: 80, symbol: 144, sync_symbols: 48, min_hits: 18, parts: 1, shifts: 5 };
+const NARROW: Shape = Shape { tones: 4, spacing_hz: 125.0, period: 96, symbol: 160, sync_symbols: 64, min_hits: 39, parts: 2, shifts: 4 };
+
+fn shape(narrow: bool) -> Shape {
+    if narrow { NARROW } else { WIDE }
+}
+
+/// Bits of the header word, and its symbols.
 pub const WORD_BITS: usize = 12;
+/// Bits of the word of an ACK or a turn burst.
+pub const ACK_WORD_BITS: usize = 14;
+/// As `WORD_HITS`, for the 16384 words of an ACK or a turn burst. In noise a
+/// word has 11 or more of 32 with the probability 1.9e-6 (derived, binomial
+/// tail): 0.03 for all words, after a pattern that noise does not give.
+const ACK_WORD_HITS: usize = 11;
 const WORD_SYMBOLS: usize = 32;
-/// The word counts as right when its tone is the strongest of the 16 in this
+/// The word counts as right when its symbol is the strongest of the 16 in this
 /// many of its 32 symbols (draft).
 const WORD_HITS: usize = 9;
-const TONES: usize = 16;
-const PERIOD: usize = 80;
-const SYMBOL: usize = 144;
-const GUARD: usize = SYMBOL - PERIOD;
 /// The search looks at a tone period each `STEP` samples (1.3 ms).
 const STEP: usize = 16;
 /// FFT length of the search: bins of 23.4 Hz.
 const NFFT: usize = 512;
-/// The search covers this many bins each side: +-117 Hz.
-const SHIFTS: isize = 5;
-/// The pattern counts as found when its tone is the strongest of the 16 in
-/// this many of the 48 symbols. In noise each symbol is right with the
-/// probability 1 / 16: 18 or more of 48 has the probability 1.6e-9 (derived,
-/// binomial tail), and a search of 10 s has about 1e5 positions and offsets.
-/// The CRC of the header word then removes 65535 of 65536 of those.
-const MIN_HITS: usize = 18;
+
+/// The delay span measurement: the step of the start position, samples; the
+/// part of the top power that counts as full; and how much wider than the
+/// guard the range is on one path. A tone period that starts n samples
+/// outside the symbol has the power (1 - n / 96)^2: 0.85 at 7.5 samples, on
+/// each side (derived).
+const SPAN_STEP: usize = 4;
+const SPAN_LEVEL: f32 = 0.85;
+const SPAN_EDGES: usize = 15;
 
 /// Samples of the pattern and of the header word.
-pub const HEAD_LEN: usize = (SYNC_SYMBOLS + WORD_SYMBOLS) * SYMBOL;
-
-fn tone_hz(k: usize) -> f64 {
-    (k as f64 - (TONES - 1) as f64 / 2.0) * 2400.0 / TONES as f64
+pub fn head_len(narrow: bool) -> usize {
+    let s = shape(narrow);
+    (s.sync_symbols + WORD_SYMBOLS * s.parts) * s.symbol
 }
 
-/// The tone of each symbol: a fixed random sequence in which a tone and the
-/// next one are 3 or more tones apart.
-fn pattern() -> [usize; SYNC_SYMBOLS] {
-    let mut rng = Rng::new(0x5C0_57A5);
-    let mut out = [0usize; SYNC_SYMBOLS];
-    let mut last = usize::MAX;
-    for v in out.iter_mut() {
-        loop {
-            let k = (rng.next_u64() >> 32) as usize % TONES;
-            if last == usize::MAX || k.abs_diff(last) >= 3 {
-                *v = k;
-                last = k;
-                break;
+impl Shape {
+    fn guard(&self) -> usize {
+        self.symbol - self.period
+    }
+
+    fn tone_hz(&self, k: usize) -> f64 {
+        (k as f64 - (self.tones - 1) as f64 / 2.0) * self.spacing_hz
+    }
+
+    /// The tone of each symbol: a fixed random sequence. With 16 tones, a tone
+    /// and the next one are 3 or more tones apart; with 4 tones they are not
+    /// the same.
+    fn pattern(&self) -> Vec<usize> {
+        self.pattern_of(0x5C0_57A5)
+    }
+
+    /// The pattern of an ACK or a turn burst (500 profile only).
+    fn ack_pattern(&self) -> Vec<usize> {
+        self.pattern_of(0xACC_7031)
+    }
+
+    fn pattern_of(&self, seed: u64) -> Vec<usize> {
+        let mut rng = Rng::new(seed);
+        let apart = if self.tones >= 16 { 3 } else { 1 };
+        let mut out = vec![0usize; self.sync_symbols];
+        let mut last = usize::MAX;
+        for v in out.iter_mut() {
+            loop {
+                let k = (rng.next_u64() >> 32) as usize % self.tones;
+                if last == usize::MAX || k.abs_diff(last) >= apart {
+                    *v = k;
+                    last = k;
+                    break;
+                }
             }
         }
+        out
     }
-    out
+
+    /// A fixed value for each symbol of the word, so no word is one steady tone.
+    fn mask(&self) -> Vec<usize> {
+        if self.parts == 1 {
+            return self.pattern()[..WORD_SYMBOLS].to_vec();
+        }
+        let mut rng = Rng::new(0x3A5_C0DE);
+        (0..WORD_SYMBOLS).map(|_| (rng.next_u64() >> 32) as usize % 16).collect()
+    }
+
+    /// The 32 symbols of a header word, each 0 to 15. Symbols 0 to 15: the
+    /// polynomial with the three parts of the word as its coefficients, at each
+    /// element of GF(16). Symbols 16 to 31: the same with the coefficients in a
+    /// different order. Two polynomials of degree 2 agree at 2 points or fewer.
+    ///
+    /// The word of an ACK or a turn burst has 14 bits: a fourth coefficient
+    /// with the two bits above bit 11. Its polynomials have degree 3.
+    fn word_symbols(&self, word: u16, mask: &[usize]) -> [usize; WORD_SYMBOLS] {
+        let a = [usize::from(word >> 8 & 15), usize::from(word >> 4 & 15), usize::from(word & 15), usize::from(word >> 12 & 15)];
+        let mut out = [0usize; WORD_SYMBOLS];
+        for (j, v) in out.iter_mut().enumerate() {
+            let x = j % 16;
+            let c = if j < 16 { [a[0], a[1], a[2], a[3]] } else { [a[2], a[0], a[1], a[3]] };
+            let x2 = gf_mul(x, x);
+            *v = c[0] ^ gf_mul(c[1], x) ^ gf_mul(c[2], x2) ^ gf_mul(c[3], gf_mul(x2, x)) ^ mask[j];
+        }
+        out
+    }
+
+    /// The tones of a symbol of the word.
+    fn tones_of(&self, v: usize) -> [usize; 2] {
+        if self.parts == 1 { [v, 0] } else { [v >> 2, v & 3] }
+    }
 }
 
 /// Product in GF(16) with the polynomial x^4 + x + 1.
@@ -89,31 +175,29 @@ fn gf_mul(a: usize, b: usize) -> usize {
     r
 }
 
-/// The 32 tones of a header word. Symbols 0 to 15: the polynomial with the
-/// three parts of the word as its coefficients, at each element of GF(16).
-/// Symbols 16 to 31: the same with the coefficients in a different order. Two
-/// polynomials of degree 2 agree at 2 points or fewer. A fixed tone is added
-/// to each symbol, so no word is one steady tone.
-fn word_tones(word: u16) -> [usize; WORD_SYMBOLS] {
-    let a = [usize::from(word >> 8 & 15), usize::from(word >> 4 & 15), usize::from(word & 15)];
-    let mask = pattern();
-    let mut out = [0usize; WORD_SYMBOLS];
-    for (j, v) in out.iter_mut().enumerate() {
-        let x = j % 16;
-        let c = if j < 16 { [a[0], a[1], a[2]] } else { [a[2], a[0], a[1]] };
-        *v = c[0] ^ gf_mul(c[1], x) ^ gf_mul(c[2], gf_mul(x, x)) ^ mask[j];
-    }
-    out
-}
-
 /// The pattern and the header word, at unit amplitude. The body of the burst
 /// comes directly after it.
-pub fn head(word: u16) -> Vec<C32> {
-    let mut out = Vec::with_capacity(HEAD_LEN);
+pub fn head(narrow: bool, word: u16) -> Vec<C32> {
+    head_of(narrow, word & 0xFFF, false)
+}
+
+/// The burst of an ACK or a turn offer on a channel that changes fast, in the
+/// 500 profile: a pattern of its own and a word of [`ACK_WORD_BITS`] bits.
+/// There the coherent ACK has code periods of 77 ms, and a Doppler spread of
+/// 25 Hz does not hold its phase that long.
+pub fn ack_head(word: u16) -> Vec<C32> {
+    head_of(true, word & ((1 << ACK_WORD_BITS) - 1), true)
+}
+
+fn head_of(narrow: bool, word: u16, ack: bool) -> Vec<C32> {
+    let sh = shape(narrow);
+    let mut out = Vec::with_capacity(head_len(narrow));
     let mut phase = 0f64;
-    for k in pattern().into_iter().chain(word_tones(word)) {
-        let step = TAU * tone_hz(k) / FS;
-        for _ in 0..SYMBOL {
+    let word_tones = sh.word_symbols(word, &sh.mask()).into_iter().flat_map(|v| sh.tones_of(v).into_iter().take(sh.parts));
+    let pattern = if ack { sh.ack_pattern() } else { sh.pattern() };
+    for k in pattern.into_iter().chain(word_tones) {
+        let step = TAU * sh.tone_hz(k) / FS;
+        for _ in 0..sh.symbol {
             out.push(C32::new(phase.cos() as f32, phase.sin() as f32));
             phase = (phase + step) % TAU;
         }
@@ -134,6 +218,13 @@ pub struct Found {
     pub snr_db: f32,
     /// Symbols of the pattern in which its tone was the strongest one.
     pub hits: usize,
+    /// The burst has the pattern of an ACK or a turn burst: the word has
+    /// [`ACK_WORD_BITS`] bits and there is no body.
+    pub ack: bool,
+    /// 500 profile: the delay span, ms, from the width of the range of start
+    /// positions at which the tones of the pattern keep their power. 0 in the
+    /// 2400 profile, where the coherent ACK gives the delay span.
+    pub span_ms: f32,
 }
 
 /// The samples from `start` with the offset taken off.
@@ -149,19 +240,27 @@ pub fn derotate(rx: &[C32], start: usize, len: usize, offset_hz: f32) -> Vec<C32
         .collect()
 }
 
+/// The power of the tone at `hz` in the tone period that starts at `at`.
+fn tone_power(rx: &[C32], at: usize, period: usize, hz: f64) -> Option<f32> {
+    let step = -TAU * hz / FS;
+    Some(rx.get(at..at + period)?.iter().enumerate().map(|(n, s)| s * C32::new((step * n as f64).cos() as f32, (step * n as f64).sin() as f32)).sum::<C32>().norm_sqr())
+}
+
 /// Looks for the pattern in `rx`. `Err(n)`: the pattern is there, but the
 /// header word needs `n` samples; `Err(0)`: no pattern, or the header word
 /// does not decode.
-pub fn find(rx: &[C32]) -> Result<Found, usize> {
-    let positions = if rx.len() < PERIOD { 0 } else { (rx.len() - PERIOD) / STEP + 1 };
-    let per_symbol = SYMBOL / STEP;
-    if positions < SYNC_SYMBOLS * per_symbol {
+pub fn find(narrow: bool, rx: &[C32]) -> Result<Found, usize> {
+    let sh = shape(narrow);
+    let (period, symbol, guard, tones, sync) = (sh.period, sh.symbol, sh.guard(), sh.tones, sh.sync_symbols);
+    let positions = if rx.len() < period { 0 } else { (rx.len() - period) / STEP + 1 };
+    let per_symbol = symbol / STEP;
+    if positions < sync * per_symbol {
         return Err(0);
     }
     // Bin of each tone at shift 0, and the bins of the band for the noise.
     let bin = |hz: f64, shift: isize| -> usize { ((hz * NFFT as f64 / FS).round() as isize + shift).rem_euclid(NFFT as isize) as usize };
-    let shifts = (2 * SHIFTS + 1) as usize;
-    // At each position and shift: the strongest of the 16 tones and its power.
+    let shifts = (2 * sh.shifts + 1) as usize;
+    // At each position and shift: the strongest of the tones and its power.
     let mut best = vec![(0u8, 0f32); positions * shifts];
     let mut floor = vec![0f32; positions];
     let band: Vec<usize> = (-51isize..=51).map(|k| k.rem_euclid(NFFT as isize) as usize).collect();
@@ -169,28 +268,33 @@ pub fn find(rx: &[C32]) -> Result<Found, usize> {
     let mut sorted = vec![0f32; band.len()];
     for p in 0..positions {
         x.iter_mut().for_each(|v| *v = C32::ZERO);
-        x[..PERIOD].copy_from_slice(&rx[p * STEP..p * STEP + PERIOD]);
+        x[..period].copy_from_slice(&rx[p * STEP..p * STEP + period]);
         fft(&mut x, false);
         for (d, slot) in best[p * shifts..(p + 1) * shifts].iter_mut().enumerate() {
-            let shift = d as isize - SHIFTS;
-            *slot = (0..TONES).map(|k| (k as u8, x[bin(tone_hz(k), shift)].norm_sqr())).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            let shift = d as isize - sh.shifts;
+            *slot = (0..tones).map(|k| (k as u8, x[bin(sh.tone_hz(k), shift)].norm_sqr())).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         }
-        // The median of the bins of the band is the noise, with a tone or not:
-        // a tone fills about 7 of the 103 bins. The median of an exponential
-        // variable is ln 2 times its mean.
-        for (s, &b) in sorted.iter_mut().zip(&band) {
-            *s = x[b].norm_sqr();
+        // 2400 profile: the median of the bins of the band is the noise, with
+        // a tone or not: a tone fills about 7 of the 103 bins. The median of
+        // an exponential variable is ln 2 times its mean.
+        if !narrow {
+            for (s, &b) in sorted.iter_mut().zip(&band) {
+                *s = x[b].norm_sqr();
+            }
+            sorted.sort_by(f32::total_cmp);
+            floor[p] = sorted[sorted.len() / 2] / std::f32::consts::LN_2;
         }
-        sorted.sort_by(f32::total_cmp);
-        floor[p] = sorted[sorted.len() / 2] / std::f32::consts::LN_2;
     }
     // Each start position and shift: hits, and the power of the pattern tones.
-    let pat = pattern();
-    let starts = positions - (SYNC_SYMBOLS - 1) * per_symbol - GUARD / STEP;
-    let score = |t: usize, d: usize| -> (usize, f32) {
+    let starts = positions - (sync - 1) * per_symbol - guard / STEP;
+    let mut patterns = vec![(sh.pattern(), false)];
+    if narrow {
+        patterns.push((sh.ack_pattern(), true));
+    }
+    let score_of = |pat: &[usize], t: usize, d: usize| -> (usize, f32) {
         let (mut hits, mut sum) = (0, 0f32);
         for (m, &k) in pat.iter().enumerate() {
-            let (tone, power) = best[(t + GUARD / STEP + m * per_symbol) * shifts + d];
+            let (tone, power) = best[(t + guard / STEP + m * per_symbol) * shifts + d];
             if usize::from(tone) == k {
                 hits += 1;
                 sum += power;
@@ -198,19 +302,23 @@ pub fn find(rx: &[C32]) -> Result<Found, usize> {
         }
         (hits, sum)
     };
-    let mut top = (0usize, 0f32, 0usize, 0usize);
-    for t in 0..starts {
-        for d in 0..shifts {
-            let (hits, sum) = score(t, d);
-            if hits >= MIN_HITS && sum > top.1 {
-                top = (hits, sum, t, d);
+    let mut top = (0usize, 0f32, 0usize, 0usize, 0usize);
+    for (which, (pat, _)) in patterns.iter().enumerate() {
+        for t in 0..starts {
+            for d in 0..shifts {
+                let (hits, sum) = score_of(pat, t, d);
+                if hits >= sh.min_hits && sum > top.1 {
+                    top = (hits, sum, t, d, which);
+                }
             }
         }
     }
-    let (hits, sum, t, d) = top;
-    if hits < MIN_HITS {
+    let (hits, sum, t, d, which) = top;
+    if hits < sh.min_hits {
         return Err(0);
     }
+    let (pat, ack) = (&patterns[which].0, patterns[which].1);
+    let score = |t: usize, d: usize| score_of(pat, t, d);
     // With a guard, some positions in sequence are good. The last one is the
     // start on the first path; one step before it is safe.
     let mut last = t;
@@ -226,61 +334,97 @@ pub fn find(rx: &[C32]) -> Result<Found, usize> {
     } else {
         0.0
     };
-    let coarse = ((d as isize - SHIFTS) as f32 + fine) * (FS / NFFT as f64) as f32;
+    let coarse = ((d as isize - sh.shifts) as f32 + fine) * (FS / NFFT as f64) as f32;
     // A finer search on the tones of the pattern, 2 Hz apart.
-    let tone_power = |hz: f64| -> f32 {
-        pat.iter()
-            .enumerate()
-            .filter_map(|(m, &k)| {
-                let at = start + m * SYMBOL + GUARD;
-                let step = -TAU * (tone_hz(k) + hz) / FS;
-                Some(rx.get(at..at + PERIOD)?.iter().enumerate().map(|(n, s)| s * C32::new((step * n as f64).cos() as f32, (step * n as f64).sin() as f32)).sum::<C32>().norm_sqr())
-            })
-            .sum()
-    };
-    let offset_hz = (-8..=8).map(|i| coarse + 2.0 * i as f32).max_by(|&a, &b| tone_power(f64::from(a)).total_cmp(&tone_power(f64::from(b)))).unwrap();
+    let pattern_power = |hz: f64| -> f32 { pat.iter().enumerate().filter_map(|(m, &k)| tone_power(rx, start + m * symbol + guard, period, sh.tone_hz(k) + hz)).sum() };
+    let offset_hz = (-8..=8).map(|i| coarse + 2.0 * i as f32).max_by(|&a, &b| pattern_power(f64::from(a)).total_cmp(&pattern_power(f64::from(b)))).unwrap();
     // The SNR. A tone of power Ps gives PERIOD^2 * Ps in its bin, and noise of
     // variance v a sample gives PERIOD * v. The noise in 2400 Hz is v / 5.
-    let noise = (0..SYNC_SYMBOLS).map(|m| floor[t + GUARD / STEP + m * per_symbol]).sum::<f32>() / SYNC_SYMBOLS as f32;
-    let tone = (sum / hits as f32 - noise).max(1e-3 * noise);
-    let snr_db = 10.0 * (tone / PERIOD as f32 / noise.max(1e-30) * (FS / SNR_BW_HZ) as f32).log10();
+    let (tone, noise) = if narrow {
+        // 500 profile: the band has no room for a median. The noise is the
+        // power of the three tones that the pattern does not send; they are
+        // orthogonal to its tone.
+        let (mut on, mut off, mut n) = (0f32, 0f32, 0usize);
+        for (m, &k) in pat.iter().enumerate() {
+            let at = start + m * symbol + guard;
+            let Some(p) = tone_power(rx, at, period, sh.tone_hz(k) + f64::from(offset_hz)) else { continue };
+            on += p;
+            off += (0..tones).filter(|&j| j != k).filter_map(|j| tone_power(rx, at, period, sh.tone_hz(j) + f64::from(offset_hz))).sum::<f32>() / (tones - 1) as f32;
+            n += 1;
+        }
+        let noise = off / n.max(1) as f32;
+        ((on / n.max(1) as f32 - noise).max(1e-3 * noise), noise)
+    } else {
+        let noise = (0..sync).map(|m| floor[t + guard / STEP + m * per_symbol]).sum::<f32>() / sync as f32;
+        ((sum / hits as f32 - noise).max(1e-3 * noise), noise)
+    };
+    let snr_db = 10.0 * (tone / period as f32 / noise.max(1e-30) * (FS / SNR_BW_HZ) as f32).log10();
+    // The delay span. On one path, a tone period keeps all of its power while
+    // it is inside the symbol: a range of start positions as long as the
+    // guard. A second path makes the range shorter by its delay.
+    let span_ms = if narrow {
+        let power_at = |shift: isize| -> f32 {
+            pat.iter()
+                .enumerate()
+                .filter_map(|(m, &k)| {
+                    let at = usize::try_from((start + m * symbol + guard) as isize + shift).ok()?;
+                    tone_power(rx, at, period, sh.tone_hz(k) + f64::from(offset_hz))
+                })
+                .sum::<f32>()
+                - sync as f32 * noise
+        };
+        let curve: Vec<f32> = (-(guard as isize) - 48..=64).step_by(SPAN_STEP).map(power_at).collect();
+        let peak = curve.iter().copied().fold(0.0, f32::max);
+        let wide = curve.iter().filter(|&&v| v >= SPAN_LEVEL * peak).count() * SPAN_STEP;
+        (guard + SPAN_EDGES).saturating_sub(wide) as f32 / FS as f32 * 1e3
+    } else {
+        0.0
+    };
     // The header word.
-    let word_at = start + SYNC_SYMBOLS * SYMBOL;
-    let body = start + HEAD_LEN;
+    let word_at = start + sync * symbol;
+    let body = start + head_len(narrow);
     if body > rx.len() {
         return Err(body);
     }
     let part = derotate(rx, word_at, body - word_at, offset_hz);
-    // The power of each tone in each symbol of the word.
-    let power: Vec<[f32; TONES]> = (0..WORD_SYMBOLS)
+    // The power of each of the 16 values in each symbol of the word.
+    let power: Vec<[f32; 16]> = (0..WORD_SYMBOLS)
         .map(|m| {
-            let x = &part[m * SYMBOL + GUARD..(m + 1) * SYMBOL];
-            let mut p = [0f32; TONES];
-            for (k, v) in p.iter_mut().enumerate() {
-                let step = -TAU * tone_hz(k) / FS;
-                *v = x.iter().enumerate().map(|(n, s)| s * C32::new((step * n as f64).cos() as f32, (step * n as f64).sin() as f32)).sum::<C32>().norm_sqr();
+            let tones_at = |part_no: usize| -> Vec<f32> { (0..tones).map(|k| tone_power(&part, (m * sh.parts + part_no) * symbol + guard, period, sh.tone_hz(k)).unwrap_or(0.0)).collect() };
+            let first = tones_at(0);
+            let mut p = [0f32; 16];
+            if sh.parts == 1 {
+                p.copy_from_slice(&first);
+            } else {
+                let second = tones_at(1);
+                for (v, slot) in p.iter_mut().enumerate() {
+                    let [a, b] = sh.tones_of(v);
+                    *slot = first[a] + second[b];
+                }
             }
             p
         })
         .collect();
-    let strongest: Vec<usize> = power.iter().map(|p| (0..TONES).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap()).collect();
-    let (word, tones) = (0..1u16 << WORD_BITS)
-        .map(|w| (w, word_tones(w)))
+    let strongest: Vec<usize> = power.iter().map(|p| (0..16).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap()).collect();
+    let mask = sh.mask();
+    let (word, symbols) = (0..1u16 << if ack { ACK_WORD_BITS } else { WORD_BITS })
+        .map(|w| (w, sh.word_symbols(w, &mask)))
         .max_by(|a, b| {
             let sum = |t: &[usize; WORD_SYMBOLS]| t.iter().zip(&power).map(|(&k, p)| p[k]).sum::<f32>();
             sum(&a.1).total_cmp(&sum(&b.1))
         })
         .unwrap();
-    if tones.iter().zip(&strongest).filter(|(a, b)| a == b).count() < WORD_HITS {
+    if symbols.iter().zip(&strongest).filter(|(a, b)| a == b).count() < if ack { ACK_WORD_HITS } else { WORD_HITS } {
         return Err(0);
     }
-    Ok(Found { word, body, offset_hz, snr_db, hits })
+    Ok(Found { word, body, offset_hz, snr_db, hits, ack, span_ms })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fast::band_filter;
+    use crate::mfsk::Mfsk;
     use decarq_chan::pass;
 
     const BODY: Mfsk = Mfsk::new(16, 48);
@@ -291,7 +435,7 @@ mod tests {
     }
 
     fn burst(word: u16) -> Vec<C32> {
-        let mut tx = head(word);
+        let mut tx = head(false, word);
         tx.extend(BODY.modulate(&body_bits()));
         band_filter(&tx)
     }
@@ -306,7 +450,7 @@ mod tests {
             let mut good = 0;
             for seed in 0..10 {
                 let rx = pass(&tx, &model, snr, 37.0, 100 + seed);
-                if let Ok(f) = find(&rx) {
+                if let Ok(f) = find(false, &rx) {
                     assert_eq!(f.word, 0xA53, "{key}");
                     // A Doppler spread of 25 Hz moves the tones of a short burst.
                     assert!((f.offset_hz - 37.0).abs() < if key == "awgn" { 15.0 } else { 25.0 }, "{key} {}", f.offset_hz);
@@ -324,6 +468,90 @@ mod tests {
         }
     }
 
+    /// The 500 Hz pattern and word at a low SNR, with an offset of 37 Hz, and
+    /// the SNR that the search reads on white noise.
+    #[test]
+    fn the_narrow_pattern_is_found_on_flutter_channels() {
+        use crate::fast::band_filter_narrow;
+        let body = Mfsk::narrow(8, 48);
+        let mut tx = head(true, 0xA53);
+        tx.extend(body.modulate(&body_bits()));
+        let tx = band_filter_narrow(&tx);
+        for (key, snr, least) in [("awgn", -8.0, 9), ("flutter", -6.0, 7), ("hd", -4.0, 6), ("flutter", 10.0, 10), ("awgn", 10.0, 10), ("awgn", 0.0, 10)] {
+            let model = decarq_chan::model(key).unwrap();
+            let (mut good, mut read) = (0, Vec::new());
+            for seed in 0..10 {
+                let rx = pass(&tx, &model, snr, 37.0, 100 + seed);
+                if let Ok(f) = find(true, &rx) {
+                    assert_eq!(f.word, 0xA53, "{key}");
+                    assert!((f.offset_hz - 37.0).abs() < if key == "awgn" { 15.0 } else { 25.0 }, "{key} {}", f.offset_hz);
+                    if snr > 0.0 {
+                        let bits = body_bits();
+                        let part = derotate(&rx, f.body, body.burst_len(bits.len()), f.offset_hz);
+                        let wrong = bits.iter().zip(body.demodulate(&part, bits.len())).filter(|&(&b, l)| (b == 0) != (l > 0.0)).count();
+                        assert!(wrong <= if key == "awgn" { 0 } else { 40 }, "{key}: {wrong} wrong bits");
+                    }
+                    read.push(f.snr_db);
+                    good += 1;
+                }
+            }
+            let mean = read.iter().sum::<f32>() / read.len().max(1) as f32;
+            println!("{key} {snr} dB: found {good} of 10, reads {mean:.1} dB");
+            assert!(good >= least, "{key} {snr}: {good}");
+            if key == "awgn" {
+                assert!((mean - snr).abs() < 2.0, "{key} {snr}: reads {mean}");
+            }
+        }
+        // The ACK burst: its own pattern and a word of 14 bits.
+        let ack = band_filter_narrow(&ack_head(0x2B6D));
+        for (key, snr, least) in [("awgn", -8.0, 9), ("flutter", -6.0, 8), ("hd", -4.0, 7), ("flutter", 10.0, 10)] {
+            let model = decarq_chan::model(key).unwrap();
+            let mut good = 0;
+            for seed in 0..10 {
+                if let Ok(f) = find(true, &pass(&ack, &model, snr, -20.0, 200 + seed)) {
+                    assert!(f.ack && f.word == 0x2B6D, "{key}: {f:?}");
+                    good += 1;
+                }
+            }
+            println!("ACK {key} {snr} dB: found {good} of 10");
+            assert!(good >= least, "{key} {snr}: {good}");
+        }
+        assert!(!find(true, &pass(&tx, &decarq_chan::model("awgn").unwrap(), 10.0, 0.0, 1)).unwrap().ack);
+        // The delay span from the ACK burst.
+        for (key, snr) in [("awgn", 0.0), ("awgn", 12.0), ("flutter", 0.0), ("flutter", 12.0), ("fast", 6.0), ("mq", 6.0), ("mm", 6.0), ("md", 6.0), ("hm", 6.0), ("hd", 0.0), ("hd", 12.0)] {
+            let model = decarq_chan::model(key).unwrap();
+            let mut spans: Vec<f32> = (0..12).filter_map(|seed| find(true, &pass(&ack, &model, snr, 10.0, 400 + seed)).ok()).map(|f| f.span_ms).collect();
+            spans.sort_by(f32::total_cmp);
+            println!("span {key} {snr} dB: {spans:.1?}");
+        }
+        // Noise, a wide head and a narrow MFSK body do not give the pattern.
+        let mut rng = Rng::new(3);
+        let noise: Vec<C32> = (0..120_000).map(|_| rng.gauss()).collect();
+        assert!(find(true, &noise).is_err());
+        assert!(find(true, &head(false, 5)).is_err());
+        assert!(find(false, &head(true, 5)).is_err());
+        let bits: Vec<u8> = (0..4000).map(|_| rng.bit()).collect();
+        assert!(find(true, &body.modulate(&bits)).is_err());
+        // The burst has less than -50 dB of its power outside +-330 Hz.
+        let n = 4096;
+        let (mut out, mut all) = (0f64, 0f64);
+        for block in tx.chunks_exact(n) {
+            let mut y: Vec<C32> = block.iter().enumerate().map(|(i, v)| v * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())).collect();
+            fft(&mut y, false);
+            for (k, v) in y.iter().enumerate() {
+                let hz = (if k < n / 2 { k as f32 } else { k as f32 - n as f32 }) * 12_000.0 / n as f32;
+                all += f64::from(v.norm_sqr());
+                if hz.abs() > 330.0 {
+                    out += f64::from(v.norm_sqr());
+                }
+            }
+        }
+        let db = 10.0 * (out / all).log10();
+        let crest = 10.0 * (tx.iter().map(|v| v.norm_sqr()).fold(0.0, f32::max) / decarq_core::power(&tx)).log10();
+        println!("outside {db:.1} dB, crest {crest:.1} dB");
+        assert!(db < -50.0, "{db}");
+    }
+
     /// The Doppler reading from the tones: low on a steady path, high on the
     /// flutter channels. The link uses 10 and 12 Hz as its limits.
     #[test]
@@ -331,8 +559,8 @@ mod tests {
         let mut rng = Rng::new(4);
         let bits: Vec<u8> = (0..2048).map(|_| rng.bit()).collect();
         // The plain level, and four tone groups with the long guard.
-        for body in [BODY, Mfsk { tones: 16, guard: 96, groups: 4 }] {
-            let mut tx = head(1);
+        for body in [BODY, Mfsk { tones: 16, guard: 96, groups: 4, narrow: false }] {
+            let mut tx = head(false, 1);
             tx.extend(body.modulate(&bits));
             let tx = band_filter(&tx);
             for (key, snr, fast) in [("awgn", -4.0, false), ("awgn", 2.0, false), ("awgn", 12.0, false), ("mm", 6.0, false), ("flutter", 0.0, true), ("flutter", 12.0, true), ("hd", 6.0, true), ("hd", 12.0, true)] {
@@ -340,7 +568,7 @@ mod tests {
                 let mut readings = Vec::new();
                 for seed in 0..8 {
                     let rx = pass(&tx, &model, snr, 0.0, 300 + seed);
-                    if let Ok(f) = find(&rx) {
+                    if let Ok(f) = find(false, &rx) {
                         let part = derotate(&rx, f.body, body.burst_len(bits.len()), f.offset_hz);
                         readings.push(body.fade_hz(&part, bits.len()));
                     }
@@ -381,10 +609,10 @@ mod tests {
     fn noise_and_other_bursts_do_not_give_the_pattern() {
         let mut rng = Rng::new(3);
         let noise: Vec<C32> = (0..120_000).map(|_| rng.gauss()).collect();
-        assert!(find(&noise).is_err());
+        assert!(find(false, &noise).is_err());
         // A long MFSK body: tones, but not in the order of the pattern.
         let bits: Vec<u8> = (0..16_000).map(|_| rng.bit()).collect();
         let body = Mfsk::new(16, 64).modulate(&bits);
-        assert!(find(&body).is_err());
+        assert!(find(false, &body).is_err());
     }
 }
