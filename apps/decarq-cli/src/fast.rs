@@ -165,46 +165,60 @@ pub fn compare(model: &Model, frames: usize, clip: Option<f32>, only: Option<&st
     }
 }
 
-/// The draft MFSK levels: tones, guard in samples, frame type, code bits.
-/// (tones, guard, groups, frame, code bits). The first three are the levels
-/// in the link; the others are candidates for a strong flutter path.
-pub const MFSK_LEVELS: [(usize, usize, usize, FrameType, usize); 8] = [
-    (16, 48, 1, FrameType::Long, 2048),
-    (16, 48, 4, FrameType::Long, 1280),
-    (16, 96, 1, FrameType::Long, 2048),
-    (16, 96, 2, FrameType::Long, 2048),
-    (16, 96, 4, FrameType::Long, 2048),
-    (16, 96, 4, FrameType::Long, 1536),
-    (16, 144, 4, FrameType::Long, 2048),
-    (16, 144, 2, FrameType::Long, 2048),
+/// MFSK shapes for `decarq mfsk`: (tones, guard in samples, groups, tone
+/// sets, frame, code bits). The rows with 16 tones and one set are the
+/// shapes of the levels in the link. The others are candidates: tone sets
+/// (Arclamp: "DSSS MFSK") and 32 tones.
+type Shape = (usize, usize, usize, usize, FrameType, usize);
+pub const MFSK_LEVELS: [Shape; 16] = [
+    (16, 48, 1, 1, FrameType::Long, 2048),
+    (16, 0, 1, 2, FrameType::Long, 2048),
+    (32, 64, 1, 1, FrameType::Long, 2048),
+    (32, 48, 1, 1, FrameType::Long, 2048),
+    (32, 0, 1, 2, FrameType::Long, 2048),
+    (32, 32, 1, 2, FrameType::Long, 2048),
+    (16, 48, 2, 1, FrameType::Long, 2048),
+    (16, 0, 2, 2, FrameType::Long, 2048),
+    (32, 48, 2, 1, FrameType::Long, 2048),
+    (32, 0, 2, 2, FrameType::Long, 2048),
+    (32, 32, 2, 2, FrameType::Long, 2048),
+    (16, 48, 4, 1, FrameType::Long, 2048),
+    (32, 48, 4, 1, FrameType::Long, 2048),
+    (32, 0, 4, 2, FrameType::Long, 2048),
+    (32, 48, 8, 1, FrameType::Long, 2048),
+    (32, 96, 4, 1, FrameType::Long, 2048),
 ];
 
 /// `decarq mfsk`: frame error rate of the MFSK levels, one frame in a burst,
 /// with the burst timing given.
-/// Candidates for the 500 profile: 4 tones are 125 Hz apart, 8 tones 62.5 Hz.
-pub const NARROW_MFSK_LEVELS: [(usize, usize, usize, FrameType, usize); 8] = [
-    (4, 48, 1, FrameType::Long, 2048),
-    (4, 64, 1, FrameType::Long, 2048),
-    (4, 96, 1, FrameType::Long, 2048),
-    (8, 48, 1, FrameType::Long, 2048),
-    (8, 64, 1, FrameType::Long, 2048),
-    (8, 96, 1, FrameType::Long, 2048),
-    (8, 48, 2, FrameType::Long, 2048),
-    (4, 48, 1, FrameType::Long, 1536),
+/// Candidates for the 500 profile: 8 tones are 62.5 Hz apart, 16 tones
+/// 31.25 Hz. The first row is the shape of the levels in the link.
+pub const NARROW_MFSK_LEVELS: [Shape; 11] = [
+    (8, 48, 2, 1, FrameType::Long, 2048),
+    (8, 0, 2, 2, FrameType::Long, 2048),
+    (8, 24, 2, 2, FrameType::Long, 2048),
+    (8, 48, 1, 1, FrameType::Long, 2048),
+    (8, 0, 1, 2, FrameType::Long, 2048),
+    (8, 24, 1, 2, FrameType::Long, 2048),
+    (16, 48, 2, 1, FrameType::Long, 2048),
+    (16, 48, 4, 1, FrameType::Long, 2048),
+    (16, 0, 4, 2, FrameType::Long, 2048),
+    (8, 48, 4, 1, FrameType::Long, 2048),
+    (8, 96, 2, 1, FrameType::Long, 2048),
 ];
 
 pub fn mfsk(model: &Model, frames: usize, narrow: bool) {
     use decarq_phy::mfsk::Mfsk;
-    let levels: &[(usize, usize, usize, FrameType, usize)] = if narrow { &NARROW_MFSK_LEVELS } else { &MFSK_LEVELS };
+    let levels: &[Shape] = if narrow { &NARROW_MFSK_LEVELS } else { &MFSK_LEVELS };
     println!("{}, {frames} frames for each point", model.name);
     println!("level  tones  interval Hz  symbol ms  frame  rate  bit/s  SNR for 10 % dB  Eb/N0 dB  points (SNR:FER)");
     let rows: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = levels
             .iter()
             .enumerate()
-            .map(|(i, &(tones, guard, groups, ty, n))| {
+            .map(|(i, &(tones, guard, groups, sets, ty, n))| {
                 s.spawn(move || {
-                    let m = Mfsk { tones, guard, groups, narrow };
+                    let m = Mfsk { tones, guard, groups, narrow, sets };
                     let frame = Frame::new(ty, n);
                     let order = shuffle(n);
                     let fer = |snr_db: f32| -> f64 {
@@ -247,7 +261,7 @@ pub fn mfsk(model: &Model, frames: usize, narrow: bool) {
                     let rate = (ty.payload_bytes() * 8) as f64 / (n.div_ceil(m.bits()) as f64 / m.baud());
                     let pts: Vec<String> = points.iter().map(|p| format!("{:.0}:{:.2}", p.0, p.1)).collect();
                     format!(
-                        "F{}     {tones:3}x{groups}  {:11.0}  {:9.1}  {:5}  {:4.2}  {rate:5.0}  {:>15}  {:>8}  {}",
+                        "F{:<2}    {tones:3}x{groups} s{sets}  {:11.0}  {:9.1}  {:5}  {:4.2}  {rate:5.0}  {:>15}  {:>8}  {}",
                         i + 1,
                         m.spacing_hz(),
                         m.symbol_len() as f64 / FS * 1e3,

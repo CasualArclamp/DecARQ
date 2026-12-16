@@ -1847,6 +1847,86 @@ again, and the newer station then answers with the long form for 8 bursts.
 Open: on `hm` the link tries level 19 (OFDM-S), which needs repeats there,
 and 6 sessions had 8 bursts on top of another one (v0.1.13: 4).
 
+### DSSS-MFSK (measurement only)
+
+Arclamp: "replace the MFSK modes with the DSSS MFSK if better". Result: it is
+not better, and the MFSK levels stay as they are.
+
+A tone offset from a code alone changes nothing: the data bits are scrambled,
+so the tone before a symbol is random with or without the code. The form
+with a possible gain has tone sets. Tone k is in set k mod 2, and symbol s
+selects from set s mod 2 only, with an offset from a fixed code. The echo of
+the symbol before is then on tones that the symbol does not use, and the
+guard can be 0. Each symbol carries one bit less for each tone.
+
+`decarq mfsk`, 100 frames, rate 1/2, SNR for 10 % frame errors, dB:
+
+| Width | Shape | bit/s | `awgn` | `flutter` | `hd` | `hm` | `ld` |
+|---|---|---|---|---|---|---|---|
+| 2400 | 16 tones, guard 4 ms (levels 17, 18) | 182 | -4.2 | -1.1 | 2.6 | -1.7 | 0.6 |
+| 2400 | 16 tones, 2 sets, no guard | 218 | -4.5 | -2.2 | 1.5 | 0.0 | 1.4 |
+| 2400 | 32 tones, guard 4 ms | 140 | -6.2 | -3.8 | -2.2 | -4.1 | -2.4 |
+| 2400 | 32 tones, 2 sets, no guard | 145 | -8.1 | -4.2 | -0.4 | -3.2 | -2.1 |
+| 2400 | 32x2, guard 4 ms | 224 | -4.2 | -0.4 | 1.7 | -1.2 | -0.2 |
+| 2400 | 32x2, 2 sets, no guard | 218 | -4.6 | -2.1 | 3.9 | -0.5 | 1.6 |
+| 500 | 8x2, guard 4 ms (levels 17, 18) | 97 | -6.2 | -2.2 | 1.1 | -3.0 | -2.3 |
+| 500 | 8x2, 2 sets, no guard | 61 | -8.2 | -4.0 | 5.3 | -4.1 | -0.3 |
+| 500 | 8 tones, 2 sets, no guard | 61 | -10.2 | -6.2 | -3.3 | -6.2 | -4.3 |
+| 500 | 8 tones, guard 4 ms | 73 | -8.2 | -4.6 | -4.1 | -6.1 | -5.1 |
+
+- 2400 Hz: the sets gain 0.4 to 1.9 dB on one path (`awgn`, `flutter`). On two paths they lose 0.3 to 2.2 dB, because the second path of a symbol is in the next symbol and its power is lost.
+- 500 Hz: the guard is only 20 % of a symbol, so no guard gives little. The sets cost 37 % of the rate for about 2 dB.
+- Sets that are blocks of tones were the same or worse (16 dB on `hd` at 500 Hz).
+
+The modem keeps the option (`Mfsk::sets`) for the measurement tool.
+
+**A result that was not the question:** at 2400 Hz, 32 tones (75 Hz apart)
+with the same guard carry 23 % more than 16 tones at about the same SNR,
+because the guard is a smaller part of the symbol.
+
+| Shape | bit/s | `awgn` | `flutter` | `hd` | `hm` | `ld` |
+|---|---|---|---|---|---|---|
+| 16x2 (level 19) | 272 | -2.2 | 1.6 | no | 1.5 | 3.7 |
+| 32x4 | 335 | -2.2 | 1.8 | 5.1 | 1.6 | 1.9 |
+| 16x4 (levels 20 to 22) | 363 | -0.2 | 3.8 | no | 3.7 | 6.9 |
+| 32x8 | 447 | -0.2 | 5.1 | 8.7 | 3.8 | 5.4 |
+
+Open: no level uses 32 tones in groups. The crest factor with 8 tones at a
+time is not measured, and the tone Doppler limits of the link are for 16
+tones. At 500 Hz, 16 tones (31 Hz apart) fail on `flutter` and `hd`.
+
+### Differential OFDM (measurement only)
+
+Arclamp: "measure D-OFDM". Each carrier carries the phase step from the same
+carrier in the symbol before (QPSK). There are no pilots and no channel
+estimate, so the guard can be as long as the delay span. The symbol must be
+short against the fade time.
+
+`decarq ffofdm`, 60 frames, SNR for 10 % frame errors, dB ("no": not below
+10 % at 30 dB):
+
+| Width | Shape | Rate | bit/s | `awgn` | `flutter` | `hd` | `hm` | `ld` | `fast` |
+|---|---|---|---|---|---|---|---|---|---|
+| 2400 | OFDM-S with pilots (levels 23, 24) | 1/2 | 1250 | 3.5 | 5.9 | no | no | no | 7.1 |
+| 2400 | 5.3 ms + guard 4 ms | 1/2 | 1329 | 5.8 | no | no | 10.7 | no | 9.4 |
+| 2400 | 5.3 ms + guard 4 ms | 1/4 | 668 | 3.8 | 18.0 | no | 5.8 | no | 5.6 |
+| 2400 | 5.3 ms + guard 8 ms | 1/2 | 930 | 5.8 | no | no | 12.4 | 12.4 | 9.6 |
+| 2400 | 10.7 ms + guard 4 ms | 1/2 | 1610 | 5.8 | no | no | 15.7 | no | 9.6 |
+| 500 | OFDM-S with pilots (levels 19, 20) | 1/2 | 268 | -4.2 | 0.3 | no | no | no | -0.4 |
+| 500 | 10.7 ms + guard 4 ms | 1/2 | 328 | -2.2 | no | no | 5.8 | no | 1.9 |
+| 500 | 10.7 ms + guard 4 ms | 1/4 | 165 | -4.2 | no | no | -0.2 | 9.3 | -1.7 |
+| 500 | 10.7 ms + guard 6 ms | 1/2 | 289 | -2.2 | no | no | 8.4 | no | 1.9 |
+
+- **10 Hz with multipath (`hm`, `ld`):** this is where it gains. MFSK gives 363 bit/s at 2400 Hz and 97 bit/s at 500 Hz there. Differential OFDM gives 1329 bit/s from 10.7 dB on `hm` (3.7 times), 668 bit/s from 5.8 dB, and 930 bit/s from 12.4 dB on `ld`. At 500 Hz: 328 bit/s from 5.8 dB on `hm` (3.4 times).
+- **30 Hz with 7 ms (`hd`):** it fails with each shape. A symbol with a guard for 7 ms is longer than the time in which the channel keeps its phase. MFSK stays the only waveform there.
+- **25 Hz, one path (`flutter`):** it fails or needs 18 dB. The pilots of OFDM-S are better.
+- **5 Hz (`fast`):** about the same as OFDM-S with pilots.
+- At 500 Hz, the shapes with 5.3 ms symbols have three wide carriers and do not stay in the band. `ld` then has only the rate 1/4 at 9.3 dB.
+
+Open: no level uses it. A link needs the levels, a rule that tells a 10 Hz
+channel from a 30 Hz one (the tone Doppler reading), and the timing from
+the tone pattern.
+
 ### False paths in the short preamble
 
 The code of this width has 31 chips. The sign changes in the tail of the short

@@ -634,7 +634,7 @@ mod tests {
         let mut rng = Rng::new(4);
         let bits: Vec<u8> = (0..2048).map(|_| rng.bit()).collect();
         // The plain level, and four tone groups with the long guard.
-        for body in [BODY, Mfsk { tones: 16, guard: 96, groups: 4, narrow: false }] {
+        for body in [BODY, Mfsk { tones: 16, guard: 96, groups: 4, narrow: false, sets: 1 }] {
             let mut tx = head(false, 1);
             tx.extend(body.modulate(&bits));
             let tx = band_filter(&tx);

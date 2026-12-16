@@ -350,7 +350,7 @@ impl Level {
 
     pub fn mfsk(&self) -> Option<Mfsk> {
         match self.wave {
-            Wave::Mfsk { tones, guard, groups, narrow } => Some(Mfsk { tones, guard, groups, narrow }),
+            Wave::Mfsk { tones, guard, groups, narrow } => Some(Mfsk { tones, guard, groups, narrow, sets: 1 }),
             _ => None,
         }
     }

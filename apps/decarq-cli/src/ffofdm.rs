@@ -2,12 +2,17 @@
 //! (Arclamp: "is there something better than MFSK for flutter"). A measurement
 //! only; no level of the link uses it.
 //!
-//! Two receivers:
+//! Three receivers:
 //!
 //! - **Differential in frequency:** each carrier carries the phase step from
 //!   the carrier below it, QPSK. The receiver needs no channel estimate: it
 //!   uses only that the channel is about the same on two carriers next to each
 //!   other, in the same symbol.
+//! - **Differential in time** (Arclamp: "measure D-OFDM"): each carrier carries
+//!   the phase step from the same carrier in the symbol before, QPSK. The
+//!   first symbol is a reference. The receiver uses only that the channel is
+//!   about the same in two symbols, so the guard can be as long as the delay
+//!   span, but the symbol must be short against the fade time.
 //! - **Coherent with pilots:** QPSK, a pilot on each third carrier, which moves
 //!   by one carrier each symbol. The receiver interpolates the pilots in
 //!   frequency, then smooths over three symbols in time.
@@ -28,6 +33,8 @@ struct Shape {
     /// Carriers -half..=half.
     half: isize,
     differential: bool,
+    /// Differential in time, not in frequency.
+    time: bool,
 }
 
 impl Shape {
@@ -41,7 +48,9 @@ impl Shape {
 
     /// Data cells of symbol `s`.
     fn cells(&self, s: usize) -> usize {
-        if self.differential { self.carriers() - 1 } else { (0..self.carriers()).filter(|&j| !self.is_pilot(s, j)).count() }
+        if self.differential && self.time {
+            if s == 0 { 0 } else { self.carriers() }
+        } else if self.differential { self.carriers() - 1 } else { (0..self.carriers()).filter(|&j| !self.is_pilot(s, j)).count() }
     }
 
     fn bin(&self, j: usize) -> usize {
@@ -61,7 +70,7 @@ impl Shape {
     fn name(&self) -> String {
         format!(
             "{} n{} ({:.0} Hz, {:.1}+{:.1} ms)",
-            if self.differential { "DQPSK-f " } else { "QPSK+pil" },
+            if self.differential && self.time { "DQPSK-t " } else if self.differential { "DQPSK-f " } else { "QPSK+pil" },
             self.n,
             FS / self.n as f64,
             self.n as f64 / FS * 1e3,
@@ -78,11 +87,21 @@ impl Shape {
         let symbols = self.symbols_for(bits.len());
         let mut it = bits.iter().copied().chain(std::iter::repeat(0));
         let mut out = Vec::new();
+        // Differential in time: the cells of the symbol before. The reference
+        // symbol has fixed random QPSK cells, for a low crest factor.
+        let mut refs = Rng::new(0x71ED);
+        let mut last: Vec<C32> = (0..self.carriers()).map(|_| Self::qpsk(refs.bit(), refs.bit())).collect();
         for s in 0..symbols {
             let mut x = vec![C32::ZERO; self.n];
             let mut prev = C32::new(1.0, 0.0);
             for j in 0..self.carriers() {
-                let v = if self.differential {
+                let v = if self.differential && self.time {
+                    if s > 0 {
+                        // The step has the points 0, 90, 180 and 270 degrees.
+                        last[j] *= Self::qpsk(it.next().unwrap(), it.next().unwrap()) * C32::from_polar(1.0, -std::f32::consts::FRAC_PI_4);
+                    }
+                    last[j]
+                } else if self.differential {
                     if j > 0 {
                         prev *= Self::qpsk(it.next().unwrap(), it.next().unwrap());
                     }
@@ -95,8 +114,8 @@ impl Shape {
                 x[self.bin(j)] = v;
             }
             fft(&mut x, true);
-            out.extend_from_slice(&x[self.n - self.cp..]);
-            out.extend_from_slice(&x);
+            // The guard can be longer than the symbol: the samples repeat.
+            out.extend((0..self.n + self.cp).map(|t| x[(t + self.n * self.cp.div_ceil(self.n) - self.cp) % self.n]));
         }
         out
     }
@@ -124,7 +143,12 @@ impl Shape {
             .collect();
         let mut out = Vec::with_capacity(nbits);
         if self.differential {
-            let mut d: Vec<Vec<C32>> = grids.iter().map(|g| (1..g.len()).map(|j| g[j] * g[j - 1].conj()).collect()).collect();
+            let quarter = C32::from_polar(1.0, std::f32::consts::FRAC_PI_4);
+            let mut d: Vec<Vec<C32>> = if self.time {
+                grids.windows(2).map(|w| w[1].iter().zip(&w[0]).map(|(a, b)| a * b.conj() * quarter).collect()).collect()
+            } else {
+                grids.iter().map(|g| (1..g.len()).map(|j| g[j] * g[j - 1].conj()).collect()).collect()
+            };
             // A timing error turns each step by the same angle. The fourth
             // power removes the QPSK data; the mean of it gives 4 times the
             // angle, plus the 180 degrees of the 45-degree points.
@@ -232,22 +256,32 @@ fn shuffle(n: usize) -> Vec<usize> {
 }
 
 pub fn run(model: &Model, frames: usize, narrow: bool) {
-    let wide = [
-        (Shape { n: 64, cp: 16, half: 6, differential: true }, 2048),
-        (Shape { n: 64, cp: 16, half: 6, differential: true }, 1536),
-        (Shape { n: 64, cp: 16, half: 6, differential: false }, 2048),
-        (Shape { n: 64, cp: 16, half: 6, differential: false }, 1536),
-        (Shape { n: 128, cp: 24, half: 12, differential: true }, 2048),
-        (Shape { n: 128, cp: 24, half: 12, differential: false }, 2048),
+    let sh = |n: usize, cp: usize, half: isize, differential: bool, time: bool| Shape { n, cp, half, differential, time };
+    let wide = vec![
+        (sh(64, 16, 6, false, false), 2048),
+        (sh(64, 16, 6, true, false), 2048),
+        (sh(64, 16, 6, true, true), 2048),
+        (sh(64, 48, 6, true, true), 2048),
+        (sh(64, 48, 6, true, true), 4096),
+        (sh(64, 72, 6, true, true), 2048),
+        (sh(64, 96, 6, true, true), 2048),
+        (sh(32, 48, 3, true, true), 2048),
+        (sh(32, 16, 3, true, true), 2048),
+        (sh(128, 48, 12, true, true), 2048),
+        (sh(128, 96, 12, true, true), 2048),
     ];
     // Candidates for the 500 profile.
-    let thin = [
-        (Shape { n: 64, cp: 16, half: 1, differential: false }, 2048),
-        (Shape { n: 64, cp: 16, half: 1, differential: true }, 2048),
-        (Shape { n: 128, cp: 16, half: 2, differential: false }, 2048),
-        (Shape { n: 128, cp: 32, half: 2, differential: false }, 2048),
-        (Shape { n: 128, cp: 16, half: 2, differential: true }, 2048),
-        (Shape { n: 128, cp: 16, half: 2, differential: false }, 1536),
+    let thin = vec![
+        (sh(128, 16, 2, false, false), 2048),
+        (sh(128, 16, 2, true, true), 2048),
+        (sh(128, 48, 2, true, true), 2048),
+        (sh(128, 48, 2, true, true), 4096),
+        (sh(128, 72, 2, true, true), 2048),
+        (sh(128, 96, 2, true, true), 2048),
+        (sh(64, 16, 1, true, true), 2048),
+        (sh(64, 48, 1, true, true), 2048),
+        (sh(64, 96, 1, true, true), 2048),
+        (sh(256, 48, 4, true, true), 2048),
     ];
     let shapes = if narrow { thin } else { wide };
     let band_filter = if narrow { decarq_phy::fast::band_filter_narrow } else { band_filter };
@@ -331,12 +365,12 @@ mod tests {
     /// filter.
     #[test]
     fn the_bits_come_back_with_no_noise() {
-        for differential in [true, false] {
-            let s = Shape { n: 64, cp: 16, half: 6, differential };
+        for (differential, time) in [(true, false), (true, true), (false, false)] {
+            let s = Shape { n: 64, cp: 16, half: 6, differential, time };
             let mut rng = Rng::new(3);
             let bits: Vec<u8> = (0..2048).map(|_| (rng.next_u64() >> 40) as u8 & 1).collect();
             let llr = s.demodulate(&band_filter(&s.modulate(&bits)), bits.len());
-            assert!(bits.iter().zip(&llr).all(|(b, l)| (*b == 0) == (*l > 0.0)), "{differential}");
+            assert!(bits.iter().zip(&llr).all(|(b, l)| (*b == 0) == (*l > 0.0)), "{differential} {time}");
         }
     }
 }
