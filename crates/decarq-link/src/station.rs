@@ -1163,7 +1163,7 @@ mod tests {
     fn the_long_bursts_have_their_lengths() {
         for profile in [Profile::P2400, Profile::P500] {
             for level in 0..levels(profile).len() {
-                let most = crate::long_factor(profile, level);
+                let most = crate::long_factor_guard(profile, level, decarq_phy::fast::Guard::Medium);
                 let l = &levels(profile)[level];
                 let full = l.frames * l.frame.payload_bytes();
                 let mut tx = Sender::new(profile, level);
@@ -1174,8 +1174,8 @@ mod tests {
                     let ack = Ack { expect: (secs.len() & 3) as u8, level: level as u8, got_level: level as u8, turn: false };
                     assert!(tx.on_ack(Some((ack, 20.0)), true));
                 }
-                if most > 1 {
-                    println!("{} Hz level {}: {:.1} to {:.1} s", profile.name(), level + 1, secs[0], secs[5]);
+                if level >= crate::FIRST_MFSK || most > 1 {
+                    println!("{} Hz level {}: {:.2} to {:.2} s (x{most})", profile.name(), level + 1, secs[0], secs[5]);
                 }
                 assert!(secs[5] > (most as f64 - 0.5) * (secs[0] - 1.4), "{} Hz level {}", profile.name(), level + 1);
                 assert!(secs[5] + AIR_S < MAX_LONG_S, "{} Hz level {} is {:.2} s", profile.name(), level + 1, secs[5]);

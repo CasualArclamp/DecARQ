@@ -2170,11 +2170,99 @@ other, 3 sessions each, s). All were right, with no burst on top of another.
 A short session gains less than the throughput tables show: the first bursts
 have the usual length.
 
+#### Long bursts for MFSK and differential OFDM
+
+Arclamp: "add MFSK and D-OFDM".
+
+The MFSK levels and the differential OFDM levels have the same rule and the
+same size classes. Their limit is on the full burst: 13.2 s with the tone
+pattern (draft: `MAX_LONG_S` less 0.3 s). The tone pattern of the 500 Hz
+width is 1.7 s, so a limit on the data part only gave a burst of 13.75 s.
+
+Burst lengths with the tone pattern (from the same test, medium guard):
+
+| Width | Levels | Usual | Longest |
+|---|---|---|---|
+| 2400 Hz | 16 (MFSK) | 4.8 s | 12.4 s (3 times) |
+| 2400 Hz | 17 (MFSK) | 3.7 s | 9.2 s (3 times) |
+| 2400 Hz | 18, 20 (MFSK) | 6.4 s | 11.9 s (2 times) |
+| 2400 Hz | 19 (MFSK) | 4.6 s | 11.9 s (3 times) |
+| 2400 Hz | 21, 22 (MFSK) | 5.1, 6.1 s | 9.2, 11.2 s (2 times) |
+| 2400 Hz | 25, 26 (D-OFDM) | 5.4, 6.1 s | 9.8, 11.3 s (2 times) |
+| 500 Hz | 16, 18 (MFSK) | 7.3 s | 13.0 s (2 times) |
+| 500 Hz | 17 (MFSK) | 4.5 s | 10.2 s (3 times) |
+
+The levels 21 and 22 of the 500 Hz width (D-OFDM) have no long burst: the
+usual burst is 7.7 s, and two times the frames give 13.75 s.
+
+The long guard makes a burst longer, so the count of frames follows the guard
+of the burst. A long burst that the sender framed for the medium guard keeps
+that guard for its repeats.
+
+**Three more changes came from the measurements.**
+
+- The receiver smooths the SNR one time for each burst. A long burst now
+  counts as two or three. Without this, a link at the edge of two levels
+  stayed two times as long at the slow MFSK level (measured, 2400 Hz
+  `flutter` at 10 dB, mean of 3 runs: 991 bit/s before, 890 with long MFSK
+  bursts, 970 with this change).
+- The waits before a new try of an OFDM-S or a differential OFDM level are
+  counts of usual bursts. A long burst counts as two or three.
+- Level 19 of the 500 Hz width (OFDM-S) has the SNR figure 0.5 dB in place
+  of 1.5 dB. The receiver reads about 1.0 dB on `flutter` at 2 dB. There
+  level 18 alone gives 63 bit/s and level 19 alone gives 204 bit/s with no
+  repeats (measured, `decarq arq --level`). Before, the link was at level 19
+  there by chance: its long bursts gave few SNR readings, so it stayed.
+
+**Measured: throughput** (`decarq arq`, seed 9, bit/s; before is the build
+with long bursts for DSSS and OFDM-S only).
+
+| Width | Channel | | -6 dB | 2 dB | 10 dB | 18 dB | 26 dB |
+|---|---|---|---|---|---|---|---|
+| 2400 | `flutter` | before | 26 | 131 | 988 | 1126 | 1110 |
+| | | now | 40 | 183 | 972 | 1106 | 1118 |
+| 2400 | `hd` | before | 25 | 90 | 214 | 217 | 227 |
+| | | now | 29 | 104 | 245 | 266 | 273 |
+| 2400 | `hm` | before | 51 | 330 | 866 | 909 | 913 |
+| | | now | 51 | 340 | 665 | 1076 | 1058 |
+| 500 | `flutter` | before | 23 | 139 | 246 | 269 | 269 |
+| | | now | 29 | 179 | 249 | 269 | 269 |
+| 500 | `hd` | before | 23 | 44 | 49 | 49 | 49 |
+| | | now | 28 | 56 | 60 | 60 | 60 |
+
+No byte was wrong. `awgn` (the two widths), `fast` and 500 Hz `lm` did not
+change at these five SNR figures.
+
+The 665 bit/s on `hm` at 10 dB is scatter between runs. Three more seeds on
+`hm` gave these means: 355 to 439 bit/s at 6 dB, 763 to 858 at 10 dB and 840
+to 955 at 14 dB.
+
+500 Hz `flutter` with the seeds 5 and 6, from -4 to 6 dB in steps of 2 dB:
+
+| | -4 dB | -2 dB | 0 dB | 2 dB | 4 dB | 6 dB |
+|---|---|---|---|---|---|---|
+| before | 25, 25 | 43, 41 | 48, 45 | 154, 129 | 203, 188 | 199, 199 |
+| now | 30, 32 | 54, 51 | 61, 63 | 193, 168 | 203, 198 | 201, 201 |
+
+**Measured: sessions** (`decarq stream`, 1500 bytes one way and 3200 the
+other, 3 sessions each, s). All 18 were right, with no burst on top of
+another.
+
+| Width | Channel | Before | Now |
+|---|---|---|---|
+| 2400 | `flutter`, 10 dB | 120, 99, 112 | 104, 102, 112 |
+| 2400 | `hd`, 8 dB | 316, 290, 298 | 276, 323, 262 |
+| 2400 | `hm`, 10 dB | 129, 127, 80 | 112, 134, 80 |
+| 500 | `flutter`, 10 dB | 249, 279, 269 | 240, 251, 264 |
+| 500 | `flutter`, 2 dB | 658, 703, 724 | 408, 373, 406 |
+| 500 | `hd`, 6 dB | 816, 786, 837 | 676, 715, 668 |
+
 Open:
 
 - A station with v0.1.15 or older does not read a long burst.
-- The figures 12.5 s and two bursts are draft figures.
-- The MFSK levels and the differential OFDM levels have no long bursts.
+- The figures 12.5 s, 13.2 s and two bursts are draft figures.
+- The differential OFDM levels of the 500 Hz width have no long burst.
+- The SNR figures of the other flutter levels have no check against the SNR that the receiver reads.
 - No test on a radio.
 
 ### False paths in the short preamble

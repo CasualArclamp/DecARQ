@@ -181,7 +181,12 @@ pub const NARROW_LEVELS: [Level; 22] = [
     // repeats from 2 dB, and 1 repeat in 44 bursts at 8 dB, on the flutter
     // channel (measured). Two frames at the rate 1/2 are longer than
     // `MAX_BURST_S`.
-    narrow_sofdm(1, 2048, 1.5),
+    // The figure of the first level was 1.5 dB. The receiver reads about
+    // 1.0 dB on the flutter channel at 2 dB, so the link stayed at level 18
+    // there (64 bit/s) while level 19 gave 204 bit/s with no repeats
+    // (measured, `decarq arq --level`). With 0.5 dB the link gives 168 to
+    // 193 bit/s at 2 dB (measured, 2 runs).
+    narrow_sofdm(1, 2048, 0.5),
     narrow_sofdm(2, 1536, 6.5),
     // Differential OFDM at the rates 1/4 and 1/2: -0.2 and 5.8 dB for 10 %
     // frame errors on `hm` (measured, `decarq ffofdm --profile 500`).
@@ -435,19 +440,27 @@ const FAST_ACK_SNR_DB: f32 = 0.0;
 /// fixed count of chips. There the classes 2 and 3 are full bursts of two and
 /// three times the frames (Arclamp: "for consecutive good decodes there
 /// should be extra longe fromaes"), and class 1 is the burst that is not full.
-/// The short-symbol OFDM levels do the same (Arclamp: "do same with OFDM-S").
+/// The short-symbol OFDM levels do the same (Arclamp: "do same with OFDM-S"),
+/// and so do the MFSK and the differential OFDM levels (Arclamp: "add MFSK
+/// and D-OFDM").
 fn frames_of(l: &Level, class: u8) -> usize {
     match (l.wave, class) {
         (Wave::Ofdm { .. }, 1) => 1,
         (Wave::Ofdm { .. }, 2) => l.frames.div_ceil(2),
-        (Wave::Dsss { .. } | Wave::Sofdm { .. }, 2 | 3) => usize::from(class) * l.frames,
+        (w, 2 | 3) if long_wave(w) => usize::from(class) * l.frames,
         _ => l.frames,
     }
 }
 
+/// True: the levels of this modulation have long bursts. The coherent OFDM
+/// levels have none: their size classes are the short bursts.
+fn long_wave(wave: Wave) -> bool {
+    !matches!(wave, Wave::Ofdm { .. })
+}
+
 /// True: the burst starts with a 16-bit byte count.
 fn counted(l: &Level, class: u8) -> bool {
-    class != 0 && !matches!((l.wave, class), (Wave::Dsss { .. } | Wave::Sofdm { .. }, 2 | 3))
+    class != 0 && !(long_wave(l.wave) && class >= 2)
 }
 
 /// The data part of a long burst is not longer than this, s (draft). The
@@ -458,13 +471,34 @@ fn counted(l: &Level, class: u8) -> bool {
 /// prints the lengths of all levels.
 const LONG_BODY_S: f64 = 12.5;
 
-/// How many times the frames of a level a burst can have: 1 to 3.
+/// A long burst of an MFSK or a differential OFDM level is not longer than
+/// this with its tone pattern, s: `MAX_LONG_S` (13.5 s) less the allowance
+/// for the path (0.2 s) and 0.1 s for the end of the band filter (derived).
+/// The limit is on the full burst because the tone pattern of the 500
+/// profile is 1.7 s (measured).
+const LONG_TONE_S: f64 = 13.2;
+
+/// How many times the frames of a level a burst can have: 1 to 3. For an
+/// MFSK or a differential OFDM level this is the figure with the long guard,
+/// which is the smallest one.
 pub fn long_factor(profile: Profile, level: usize) -> usize {
+    long_factor_guard(profile, level, Guard::Long)
+}
+
+/// `long_factor` with the guard of the burst. Only the MFSK levels and the
+/// differential OFDM levels of the 2400 profile have a guard option.
+pub fn long_factor_guard(profile: Profile, level: usize, guard: Guard) -> usize {
     let l = &levels(profile)[level];
+    let tone = |body: usize| {
+        let (head, body) = (hop::head_len(profile == Profile::P500) as f64 / decarq_core::FS, body as f64 / decarq_core::FS);
+        (((LONG_TONE_S - head) / body) as usize).clamp(1, 3)
+    };
     let body = match l.wave {
         Wave::Dsss { sf, qpsk } => (l.burst_bits() * sf) as f64 / (profile.chip_rate() * if qpsk { 2.0 } else { 1.0 }),
         Wave::Sofdm { .. } => l.sofdm().unwrap().burst_len(l.burst_bits()) as f64 / decarq_core::FS,
-        _ => return 1,
+        Wave::Mfsk { .. } => return tone(l.mfsk_guard(guard).unwrap().burst_len(l.burst_bits())),
+        Wave::Dofdm { .. } => return tone(l.dofdm_guard(guard).unwrap().burst_len(l.burst_bits())),
+        Wave::Ofdm { .. } => return 1,
     };
     ((LONG_BODY_S / body) as usize).clamp(1, 3)
 }
@@ -1090,13 +1124,23 @@ impl Sender {
     /// A burst was not right: the next sequence number is a step shorter
     /// than the burst that went out.
     fn shorter(&mut self) {
-        let step = (long_factor(self.profile, self.level) - 1) as u8;
+        let step = (long_factor_guard(self.profile, self.level, self.tone_guard()) - 1) as u8;
         self.long = self.long.min(step).saturating_sub(1);
         self.good = 0;
     }
 
     pub fn repeat(&self) -> u8 {
         self.rv
+    }
+
+    /// The guard of the next burst at the present level.
+    fn tone_guard(&self) -> Guard {
+        match levels(self.profile)[self.level].wave {
+            Wave::Ofdm { .. } => self.fixed_guard.unwrap_or(self.guard),
+            // MFSK has the medium and the long guard only.
+            Wave::Mfsk { .. } | Wave::Dofdm { narrow: false } if self.fixed_guard.unwrap_or(self.guard) == Guard::Long => Guard::Long,
+            _ => Guard::Medium,
+        }
     }
 
     /// Frames at the present level, from the front of the queue. A burst that
@@ -1108,7 +1152,7 @@ impl Sender {
         let l = &levels(self.profile)[self.level];
         let size = l.frame.payload_bytes();
         let waiting = self.queue.len();
-        let most = (usize::from(self.long) + 1).min(long_factor(self.profile, self.level));
+        let most = (usize::from(self.long) + 1).min(long_factor_guard(self.profile, self.level, self.tone_guard()));
         let (count, class) = *self.framed[self.level].get_or_insert_with(|| {
             // A long burst is always full.
             if let Some(x) = (2..=most).rev().find(|&x| waiting >= x * l.frames * size) {
@@ -1117,7 +1161,7 @@ impl Sender {
             if waiting >= l.frames * size {
                 return (l.frames * size, 0);
             }
-            if matches!(l.wave, Wave::Dsss { .. } | Wave::Sofdm { .. }) {
+            if long_wave(l.wave) {
                 return (waiting.min(l.frames * size - 2), 1);
             }
             let class = (1..=3).find(|&c| waiting + 2 <= frames_of(l, c) * size).unwrap_or(3);
@@ -1138,8 +1182,6 @@ impl Sender {
 
     /// The next data burst. The queue must hold data.
     pub fn burst(&mut self) -> Vec<C32> {
-        self.sofdm_off = self.sofdm_off.saturating_sub(1);
-        self.dofdm_off = self.dofdm_off.saturating_sub(1);
         if self.level < first_dofdm(self.profile) {
             self.before_dofdm = self.level;
         }
@@ -1149,6 +1191,14 @@ impl Sender {
             self.sent = true;
         }
         let l = &levels(self.profile)[self.level];
+        // The waits before a new try of a short-symbol or a differential
+        // level are counts of usual bursts: a long burst counts as two or
+        // three. With one count for each burst, the long MFSK bursts made
+        // the wait two times as long (measured: 144 to 107 bit/s on the
+        // 500 Hz `flutter` channel at 2 dB, mean of 3 runs).
+        let units = (self.codes.len() / l.frames).max(1) as u16;
+        self.sofdm_off = self.sofdm_off.saturating_sub(units);
+        self.dofdm_off = self.dofdm_off.saturating_sub(units);
         let mut bits = Vec::with_capacity(self.codes.len() * l.frame_bits());
         for code in &self.codes {
             bits.extend(ring(self.rv, l.frame_bits(), code.len()).map(|i| code[i]));
@@ -1159,12 +1209,12 @@ impl Sender {
         if self.rv > 0 {
             self.repeats += 1;
         }
-        let guard = match l.wave {
-            Wave::Ofdm { .. } => self.fixed_guard.unwrap_or(self.guard),
-            // MFSK has the medium and the long guard only.
-            Wave::Mfsk { .. } | Wave::Dofdm { narrow: false } if self.fixed_guard.unwrap_or(self.guard) == Guard::Long => Guard::Long,
-            _ => Guard::Medium,
-        };
+        let mut guard = self.tone_guard();
+        // A long burst that the sender framed for the medium guard keeps that
+        // guard: with the long guard it would be longer than `MAX_LONG_S`.
+        if long_wave(l.wave) && self.class >= 2 && long_factor_guard(self.profile, self.level, guard) < usize::from(self.class) {
+            guard = Guard::Medium;
+        }
         let code = code_of(guard, self.class, self.fast_ack, self.level, self.seq, self.rv);
         if let Some(m) = l.mfsk_guard(guard) {
             let word = flutter_word(self.profile, guard == Guard::Long, self.class, self.fast_ack, self.level, self.seq, self.rv);
@@ -1812,7 +1862,12 @@ impl Receiver {
         if !self.flutter && !asked {
             self.force_flutter();
         }
-        self.note_snr(f.snr_db);
+        // A long burst counts as two or three: the smoothed SNR then follows
+        // the channel as fast in time as with the usual bursts.
+        let units = levels(self.profile).get(level).map_or(1, |l| frames_of(l, (w >> 5 & 3) as u8) / l.frames).max(1);
+        for _ in 0..units {
+            self.note_snr(f.snr_db);
+        }
         let hits = f.hits as f32 / hop::sync_symbols(self.profile == Profile::P500) as f32;
         self.tone_hits = if self.tone_hits == 0.0 { hits } else { 0.7 * self.tone_hits + 0.3 * hits };
         // 500 profile: the first reading from the tones takes the place of
@@ -2329,8 +2384,8 @@ mod tests {
     /// the receiver gives the bytes of each length out.
     #[test]
     fn good_bursts_make_the_next_bursts_longer() {
-        for (profile, level) in [(Profile::P2400, 2), (Profile::P2400, 4), (Profile::P500, 1), (Profile::P2400, first_sofdm(Profile::P2400)), (Profile::P500, first_sofdm(Profile::P500))] {
-            let most = long_factor(profile, level);
+        for (profile, level) in [(Profile::P2400, 2), (Profile::P2400, 4), (Profile::P500, 1), (Profile::P2400, first_sofdm(Profile::P2400)), (Profile::P500, first_sofdm(Profile::P500)), (Profile::P2400, FIRST_MFSK + 1), (Profile::P500, FIRST_MFSK + 1), (Profile::P2400, first_dofdm(Profile::P2400)), (Profile::P2400, first_dofdm(Profile::P2400) + 1)] {
+            let most = long_factor_guard(profile, level, Guard::Medium);
             assert!(most >= 2, "{profile:?} level {level}");
             let l = &levels(profile)[level];
             let full = l.frames * l.frame.payload_bytes();
