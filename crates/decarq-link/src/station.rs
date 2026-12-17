@@ -36,6 +36,11 @@ const AIR_S: f64 = 0.2;
 /// The longest data burst, s (a test checks it). An MFSK level with the 8 ms
 /// guard takes up to 8.5 s.
 pub const MAX_BURST_S: f64 = 9.0;
+/// The longest long burst, s (a test checks it). A turn can start with one.
+/// The station that gave the turn sees its preamble and then holds its next
+/// turn burst for `MAX_BURST_S` more (`due`), which is 18.4 s after its turn
+/// burst (derived), so it does not send on top of it.
+pub const MAX_LONG_S: f64 = 13.5;
 /// How long a station waits for an answer to its turn burst: the other station
 /// can answer with the longest data burst, and this station must not send
 /// while that burst is on the air.
@@ -1022,7 +1027,9 @@ impl Station {
                 self.tries = 0;
                 self.peer_wants_turn = ack.turn;
                 if self.tx.on_ack(Some((ack, snr)), false) {
-                    self.acked += 1;
+                    // A long burst counts as two or three: the turn comes
+                    // after the same time on the air as before.
+                    self.acked += self.tx.units;
                 }
                 self.rx.note_snr(snr);
                 self.deadline = Some(self.earliest);
@@ -1148,6 +1155,31 @@ mod tests {
             tx.push(&[7; 8192]);
             let secs = tx.burst().len() as f64 / FS;
             assert!(secs + AIR_S < MAX_BURST_S, "{} Hz level {} with {guard:?} is {secs:.2} s", profile.name(), level + 1);
+        }
+    }
+
+    /// The long bursts stay below `MAX_LONG_S`.
+    #[test]
+    fn the_long_bursts_have_their_lengths() {
+        for profile in [Profile::P2400, Profile::P500] {
+            for level in 0..levels(profile).len() {
+                let most = crate::long_factor(profile, level);
+                let l = &levels(profile)[level];
+                let full = l.frames * l.frame.payload_bytes();
+                let mut tx = Sender::new(profile, level);
+                tx.push(&vec![7; 40 * full]);
+                let mut secs = Vec::new();
+                for _ in 0..6 {
+                    secs.push(tx.burst().len() as f64 / FS);
+                    let ack = Ack { expect: (secs.len() & 3) as u8, level: level as u8, got_level: level as u8, turn: false };
+                    assert!(tx.on_ack(Some((ack, 20.0)), true));
+                }
+                if most > 1 {
+                    println!("{} Hz level {}: {:.1} to {:.1} s", profile.name(), level + 1, secs[0], secs[5]);
+                }
+                assert!(secs[5] > (most as f64 - 0.5) * (secs[0] - 1.4), "{} Hz level {}", profile.name(), level + 1);
+                assert!(secs[5] + AIR_S < MAX_LONG_S, "{} Hz level {} is {:.2} s", profile.name(), level + 1, secs[5]);
+            }
         }
     }
 }

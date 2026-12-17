@@ -2085,6 +2085,98 @@ Measured after the change, `decarq stream`, 1500 and 800 bytes, all right:
 Before the change, the mean of the 18 sessions on `hd` at 2400 Hz was 224 s.
 The 500 Hz sessions did not show the fault, but the same code was there.
 
+### Long bursts
+
+Arclamp: "due tio the low speed there si alot of overahead. for consecutive
+good decodes there should be extra longe fromaes like high speeds but for DSSS
+modes it doent look like there is. something liike a 5sec 10 sec and 15 sec
+burst". Then: "do same with OFDM-S".
+
+At level 2 of the 2400 Hz width, a cycle is 6.7 s and the data part is 3.1 s
+(measured on a session log): 46 % of the time carries data. The rest is the
+preamble, the ACK and the two switch times.
+
+A DSSS burst or an OFDM-S burst can now have two or three times the frames of
+its level. The cycle with three times the frames is 12.8 s for 9.2 s of data:
+72 %.
+
+Burst lengths with the preamble (from the test
+`the_long_bursts_have_their_lengths`):
+
+| Width | Levels | Usual | Longest |
+|---|---|---|---|
+| 2400 Hz | 1 to 3 (DSSS) | 4.1 s | 10.2 s (3 times) |
+| 2400 Hz | 4 to 6 (DSSS) | 4.5 s | 12.7 s (3 times) |
+| 2400 Hz | 23, 24 (OFDM-S) | 3.3 s | 8.1 s (3 times) |
+| 500 Hz | 1 to 3 (DSSS) | 6.4 s | 11.5 s (2 times) |
+| 500 Hz | 4, 5 (DSSS) | 6.1, 5.5 s | 11.2, 9.9 s (2 times) |
+| 500 Hz | 19 (OFDM-S) | 5.4 s | 12.8 s (3 times) |
+| 500 Hz | 20 (OFDM-S) | 7.2 s | 12.8 s (2 times) |
+
+The data part of a long burst is 12.5 s or less (draft). Level 6 of the
+500 Hz width has no long burst: its data part is 7.7 s.
+
+**The rule** (Arclamp: "on a fail its should step down a mode then if that
+good wait one cycle then step back up"):
+
+- Two first bursts that are right in sequence make the next burst one step longer.
+- A burst that is not right, or one with no ACK, makes the next sequence number one step shorter.
+- A repeat has the length of the burst that it repeats, so the receiver can add its soft bits.
+- A long burst is always full. A queue that does not fill it gives the usual bursts.
+- The step stays when the turn changes.
+- For the turn, a long burst counts as two or three bursts. The turn changes after the same time on the air as before.
+
+**In the header.** The size class has 2 bits. A DSSS burst and an OFDM-S
+burst did not use the classes 2 and 3. Now class 2 is a full burst of two
+times the frames and class 3 one of three times. The lists of sequence
+numbers did not grow, so the receiver does no more work to find a burst.
+
+**Measured: throughput** (`decarq arq`, seed 9, bit/s, v0.1.15 then now).
+
+| Width | Channel | -14 dB | -10 dB | -6 dB | -2 dB | 2 dB |
+|---|---|---|---|---|---|---|
+| 2400 | `awgn` | 13, 19 | 35, 53 | 135, 189 | 297, 395 | 676, 833 |
+| 2400 | `lm` | 2, 2 | 12, 15 | 41, 56 | 148, 166 | 408, 401 |
+| 2400 | `mm` | 2, 2 | 12, 18 | 47, 70 | 150, 192 | 331, 455 |
+| 2400 | `md` | 3, 3 | 11, 19 | 59, 59 | 150, 199 | 344, 539 |
+| 500 | `awgn` | 12, 13 | 49, 62 | 137, 150 | 208, 208 | 413, 413 |
+| 500 | `lm` | 1, 1 | 9, 10 | 22, 25 | 40, 48 | 87, 87 |
+| 500 | `mm` | 2, 2 | 11, 14 | 38, 42 | 63, 63 | 139, 139 |
+| 500 | `md` | 1, 1 | 10, 10 | 22, 26 | 46, 55 | 112, 111 |
+
+| Width | Channel | -6 dB | 2 dB | 10 dB | 18 dB | 26 dB |
+|---|---|---|---|---|---|---|
+| 2400 | `flutter` | 26, 26 | 131, 131 | 674, 988 | 752, 1126 | 711, 1110 |
+| 500 | `flutter` | 23, 23 | 99, 139 | 207, 246 | 219, 269 | 219, 269 |
+| 2400 | `fast` | 24, 37 | 250, 278 | 1661, 1661 | 2662, 2662 | 4076, 4076 |
+| 2400 | `hm` | 35, 51 | 286, 330 | 866, 866 | 909, 909 | 913, 913 |
+
+No byte was wrong. These runs had the build before the step stayed through a
+change of turn; `decarq arq` has no change of turn, so that makes no
+difference there.
+
+**Measured: sessions** (`decarq stream`, 1500 bytes one way and 3200 the
+other, 3 sessions each, s). All were right, with no burst on top of another.
+
+| Width | Channel | v0.1.15 | Now |
+|---|---|---|---|
+| 2400 | `awgn`, -8 dB | 501, 540 (2 sessions) | 449, 505, 488 |
+| 2400 | `lm`, -4 dB | 533, 405 (2 sessions) | 309, 401, 316 |
+| 2400 | `flutter`, 10 dB | 130, 145, 152 | 120, 99, 112 |
+| 500 | `flutter`, 10 dB | 297, 327, 299 | 249, 279, 269 |
+| 2400 | `hd`, 8 dB | not measured | 316, 290, 298 |
+| 500 | `awgn`, -10 dB | not measured | 660, 660, 664 |
+
+A short session gains less than the throughput tables show: the first bursts
+have the usual length.
+
+Open:
+
+- A station with v0.1.15 or older does not read a long burst.
+- The figures 12.5 s and two bursts are draft figures.
+- The MFSK levels and the differential OFDM levels have no long bursts.
+- No test on a radio.
+
 ### False paths in the short preamble
 
 The code of this width has 31 chips. The sign changes in the tail of the short

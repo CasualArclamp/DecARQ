@@ -5,7 +5,7 @@
 //! seconds of samples and lets the station look at them again each time more
 //! samples come in, until the station can read a burst.
 
-use crate::station::{Control, Kind, MAX_BURST_S, Seen, State, Station};
+use crate::station::{Control, Kind, MAX_LONG_S, Seen, State, Station};
 use decarq_core::Profile;
 use decarq_core::{C32, FS};
 
@@ -128,14 +128,14 @@ impl Listener {
             }
             Seen::Preamble => {
                 // Not more than the longest burst, if the header was read wrong.
-                self.wait_for = st.need().min(self.buf.len() + (MAX_BURST_S * FS) as usize);
+                self.wait_for = st.need().min(self.buf.len() + (MAX_LONG_S * FS) as usize);
                 // A burst of unknown length makes each look longer. The looks
                 // must not take more time than the audio, or the audio waits.
                 let idle = st.state == State::Idle;
                 self.gap = if idle { ((took / CALL_LOAD * FS) as usize).clamp(LOOK_CALL, LOOK_MAX) } else { ((took / BURST_LOAD * FS) as usize).clamp(LOOK, LOOK_MAX) };
                 // An idle station can read a call only, and a call is shorter
                 // than the longest data burst.
-                let longest = if idle { call_s() + 1.0 } else { MAX_BURST_S + 0.5 };
+                let longest = if idle { call_s() + 1.0 } else { MAX_LONG_S + 0.5 };
                 let since = *self.since.get_or_insert(now);
                 // The longest burst is over: the station cannot read this one.
                 // The next one can be in the buffer already, so its samples stay.

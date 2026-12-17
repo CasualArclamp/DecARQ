@@ -432,14 +432,48 @@ const FAST_ACK_SNR_DB: f32 = 0.0;
 /// classes 1 to 3 is not full: its first two bytes are the byte count. On an
 /// OFDM level it then has one frame, half of the frames or all frames. A DSSS
 /// burst always has all frames: the receiver finds its sequence number in a
-/// fixed count of chips.
+/// fixed count of chips. There the classes 2 and 3 are full bursts of two and
+/// three times the frames (Arclamp: "for consecutive good decodes there
+/// should be extra longe fromaes"), and class 1 is the burst that is not full.
+/// The short-symbol OFDM levels do the same (Arclamp: "do same with OFDM-S").
 fn frames_of(l: &Level, class: u8) -> usize {
     match (l.wave, class) {
         (Wave::Ofdm { .. }, 1) => 1,
         (Wave::Ofdm { .. }, 2) => l.frames.div_ceil(2),
+        (Wave::Dsss { .. } | Wave::Sofdm { .. }, 2 | 3) => usize::from(class) * l.frames,
         _ => l.frames,
     }
 }
+
+/// True: the burst starts with a 16-bit byte count.
+fn counted(l: &Level, class: u8) -> bool {
+    class != 0 && !matches!((l.wave, class), (Wave::Dsss { .. } | Wave::Sofdm { .. }, 2 | 3))
+}
+
+/// The data part of a long burst is not longer than this, s (draft). The
+/// 2400 profile then has DSSS bursts of 3.1, 6.1 and 9.2 s at the levels 1
+/// to 3 and of 4.1, 8.2 and 12.3 s at the levels 4 to 6 (derived). The 500
+/// profile has 5.1 and 10.2 s at the levels 1 to 4, 4.5 and 9.0 s at level
+/// 5, and 7.7 s only at level 6. The test `the_long_bursts_have_their_lengths`
+/// prints the lengths of all levels.
+const LONG_BODY_S: f64 = 12.5;
+
+/// How many times the frames of a level a burst can have: 1 to 3.
+pub fn long_factor(profile: Profile, level: usize) -> usize {
+    let l = &levels(profile)[level];
+    let body = match l.wave {
+        Wave::Dsss { sf, qpsk } => (l.burst_bits() * sf) as f64 / (profile.chip_rate() * if qpsk { 2.0 } else { 1.0 }),
+        Wave::Sofdm { .. } => l.sofdm().unwrap().burst_len(l.burst_bits()) as f64 / decarq_core::FS,
+        _ => return 1,
+    };
+    ((LONG_BODY_S / body) as usize).clamp(1, 3)
+}
+
+/// First bursts that must be right in sequence before the next burst is one
+/// step longer. A burst that is not right makes the next one a step shorter
+/// (Arclamp: "on a fail its should step down a mode then if that good wait
+/// one cycle then step back up").
+const LONG_AFTER: u8 = 2;
 
 impl Level {
     /// Code bits of one frame in one burst.
@@ -838,6 +872,13 @@ pub struct Sender {
     /// it: the bytes of the queue in the burst, and if the burst has a count.
     framed: [Option<(usize, u8)>; LEVELS.len()],
     class: u8,
+    /// The length step of the DSSS and OFDM-S bursts: 0 to 2 for one to three times the
+    /// frames of the level. `good` counts the first bursts that were right
+    /// in sequence since the last step.
+    long: u8,
+    good: u8,
+    /// How many times the frames of its level the last confirmed burst had.
+    pub units: u32,
     /// A burst of the present sequence number went out.
     sent: bool,
     /// The whole code of each frame of the present sequence number.
@@ -896,6 +937,9 @@ impl Sender {
             queue: Vec::new(),
             framed: [None; LEVELS.len()],
             class: 0,
+            long: 0,
+            good: 0,
+            units: 1,
             sent: false,
             codes: Vec::new(),
             delivered_bytes: 0,
@@ -1043,6 +1087,14 @@ impl Sender {
         }
     }
 
+    /// A burst was not right: the next sequence number is a step shorter
+    /// than the burst that went out.
+    fn shorter(&mut self) {
+        let step = (long_factor(self.profile, self.level) - 1) as u8;
+        self.long = self.long.min(step).saturating_sub(1);
+        self.good = 0;
+    }
+
     pub fn repeat(&self) -> u8 {
         self.rv
     }
@@ -1056,16 +1108,24 @@ impl Sender {
         let l = &levels(self.profile)[self.level];
         let size = l.frame.payload_bytes();
         let waiting = self.queue.len();
+        let most = (usize::from(self.long) + 1).min(long_factor(self.profile, self.level));
         let (count, class) = *self.framed[self.level].get_or_insert_with(|| {
+            // A long burst is always full.
+            if let Some(x) = (2..=most).rev().find(|&x| waiting >= x * l.frames * size) {
+                return (x * l.frames * size, x as u8);
+            }
             if waiting >= l.frames * size {
                 return (l.frames * size, 0);
+            }
+            if matches!(l.wave, Wave::Dsss { .. } | Wave::Sofdm { .. }) {
+                return (waiting.min(l.frames * size - 2), 1);
             }
             let class = (1..=3).find(|&c| waiting + 2 <= frames_of(l, c) * size).unwrap_or(3);
             (waiting.min(frames_of(l, class) * size - 2), class)
         });
         let room = frames_of(l, class) * size;
         let mut bytes = Vec::with_capacity(room);
-        if class != 0 {
+        if counted(l, class) {
             bytes.extend_from_slice(&(count as u16).to_le_bytes());
         }
         bytes.extend_from_slice(&self.queue[..count]);
@@ -1148,6 +1208,15 @@ impl Sender {
                 let count = self.framed[usize::from(a.got_level).min(LEVELS.len() - 1)].map_or(0, |x| x.0);
                 self.queue.drain(..count);
                 self.delivered_bytes += count;
+                let l = &levels(self.profile)[usize::from(a.got_level).min(levels(self.profile).len() - 1)];
+                self.units = self.framed[usize::from(a.got_level).min(LEVELS.len() - 1)].map_or(1, |x| (frames_of(l, x.1) / l.frames).max(1) as u32);
+                if self.rv == 0 {
+                    self.good += 1;
+                    if self.good >= LONG_AFTER {
+                        self.long = (self.long + 1).min(2);
+                        self.good = 0;
+                    }
+                }
                 self.note_sofdm(true);
                 self.seq = a.expect;
                 self.misses = 0;
@@ -1164,6 +1233,7 @@ impl Sender {
                 // sequence number, start it again at the level the receiver wants.
                 self.misses = 0;
                 self.rv += 1;
+                self.shorter();
                 if !fixed_level && self.note_sofdm(false) {
                     self.load();
                     return false;
@@ -1182,6 +1252,7 @@ impl Sender {
                 self.lost_acks += 1;
                 self.misses += 1;
                 self.rv += 1;
+                self.shorter();
                 if !fixed_level && self.note_sofdm(false) {
                     self.misses = 0;
                     self.load();
@@ -2001,7 +2072,7 @@ impl Receiver {
         }
         if all {
             let bytes: Vec<u8> = self.done.drain(..).flatten().flatten().collect();
-            if class != 0 {
+            if counted(l, class) {
                 // A burst that is not full: the byte count, then the bytes.
                 let count = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
                 self.delivered.extend_from_slice(bytes.get(2..2 + count).unwrap_or(&[]));
@@ -2251,6 +2322,67 @@ mod tests {
             assert!(matches!(rx.try_flutter(&again[..part], &f), Tried::Wait), "{profile:?}");
             assert!(rx.need > part && rx.need.abs_diff(end) < 240, "{profile:?}: need {} end {end}", rx.need);
         }
+    }
+
+    /// The long bursts: two first bursts that are right make the next burst
+    /// a step longer, a burst that is not right makes it a step shorter, and
+    /// the receiver gives the bytes of each length out.
+    #[test]
+    fn good_bursts_make_the_next_bursts_longer() {
+        for (profile, level) in [(Profile::P2400, 2), (Profile::P2400, 4), (Profile::P500, 1), (Profile::P2400, first_sofdm(Profile::P2400)), (Profile::P500, first_sofdm(Profile::P500))] {
+            let most = long_factor(profile, level);
+            assert!(most >= 2, "{profile:?} level {level}");
+            let l = &levels(profile)[level];
+            let full = l.frames * l.frame.payload_bytes();
+            let mut tx = Sender::new(profile, level);
+            let mut rx = Receiver::new(profile);
+            let data: Vec<u8> = (0..40 * full).map(|i| stream_byte(3, i)).collect();
+            tx.push(&data);
+            let pad = |b: Vec<C32>| [vec![C32::ZERO; 1200], b, vec![C32::ZERO; 1200]].concat();
+            // The factor of each burst: 1, 1, 2, 2, 3, 3 with three steps.
+            let mut factors = Vec::new();
+            for n in 0..7 {
+                let before = tx.delivered_bytes;
+                let burst = tx.burst();
+                if n == 6 {
+                    // The ACK of this burst does not get through: the sender
+                    // sends it again, and the burst after it is a step shorter.
+                    rx.on_burst(&pad(burst)).unwrap();
+                    assert!(!tx.on_ack(None, true));
+                    let again = tx.burst();
+                    let (ack, _) = rx.on_burst(&pad(again)).unwrap();
+                    assert!(tx.on_ack(Some((ack, 20.0)), true));
+                } else {
+                    let (ack, _) = rx.on_burst(&pad(burst)).unwrap();
+                    assert!(tx.on_ack(Some((ack, 20.0)), true), "{profile:?} level {level} burst {n}");
+                }
+                factors.push((tx.delivered_bytes - before) / full);
+            }
+            let want: Vec<usize> = [1, 1, 2, 2, 3, 3, 3].iter().map(|&x: &usize| x.min(most)).collect();
+            assert_eq!(factors, want, "{profile:?} level {level}");
+            tx.burst();
+            assert_eq!(tx.framed[level].unwrap().0 / full, (most - 1).max(1), "{profile:?} level {level}");
+            assert_eq!(rx.delivered[..], data[..rx.delivered.len()]);
+            assert_eq!(rx.delivered.len(), tx.delivered_bytes);
+        }
+    }
+
+    /// A queue that does not fill a long burst gives the usual bursts.
+    #[test]
+    fn a_long_burst_is_always_full() {
+        let (profile, level) = (Profile::P2400, 2);
+        let l = &levels(profile)[level];
+        let full = l.frames * l.frame.payload_bytes();
+        let mut tx = Sender::new(profile, level);
+        tx.long = 2;
+        tx.push(&vec![1u8; 2 * full + 5]);
+        let good = |tx: &mut Sender| {
+            tx.burst();
+            let before = tx.delivered_bytes;
+            assert!(tx.on_ack(Some((Ack { expect: (tx.seq + 1) & 3, level: level as u8, got_level: level as u8, turn: false }, 20.0)), true));
+            tx.delivered_bytes - before
+        };
+        assert_eq!([good(&mut tx), good(&mut tx)], [2 * full, 5]);
     }
 
     /// A limit at any level is a rate limit for the two families.
