@@ -994,9 +994,14 @@ impl Sender {
         let mix = |old: f32, new: f32| if old.is_nan() { new } else { 0.5 * old + 0.5 * new };
         self.span_ms = mix(self.span_ms, strong_span_ms(s));
         self.heard_snr_db = mix(self.heard_snr_db, s.snr_db);
-        let fast = self.span_ms < SHORT_SPAN_MS && self.heard_snr_db > SHORT_SNR_DB;
         let _ = short;
         self.doppler_hz = if self.doppler_hz.is_nan() { s.doppler_hz } else { 0.75 * self.doppler_hz + 0.25 * s.doppler_hz };
+        self.select_guard();
+    }
+
+    /// The guard option for the channel figures that the sender has.
+    fn select_guard(&mut self) {
+        let fast = self.span_ms < SHORT_SPAN_MS && self.heard_snr_db > SHORT_SNR_DB;
         self.guard = match self.guard {
             _ if self.fixed_guard.is_some() => self.fixed_guard.unwrap(),
             // The 500 profile: the long guard has the most carriers (21 x 23.4
@@ -1061,6 +1066,12 @@ impl Sender {
             return;
         }
         (self.guard, self.fixed_guard, self.span_ms, self.doppler_hz, self.heard_snr_db) = (old.guard, old.fixed_guard, old.span_ms, old.doppler_hz, old.heard_snr_db);
+        // The earlier sender can be of the other width, and the guard rule
+        // is not the same there. A link of the 500 profile with tone ACKs
+        // gets no sounding, so the medium guard of a 2400 Hz link stayed for
+        // the full link (seen by Arclamp in the test window: 500 Hz, OFDM
+        // 64QAM, "guard medium, 4 ms").
+        self.select_guard();
     }
 
     /// The level of the flutter family for a level that the receiver asked
@@ -2420,6 +2431,28 @@ mod tests {
             assert_eq!(rx.delivered[..], data[..rx.delivered.len()]);
             assert_eq!(rx.delivered.len(), tx.delivered_bytes);
         }
+    }
+
+    /// A sender of the 500 profile that takes the channel figures of a
+    /// 2400 Hz sender has the long guard, and the other way it has the
+    /// medium guard on a channel with a short delay span.
+    #[test]
+    fn the_guard_of_the_other_width_does_not_stay() {
+        let mut wide = Sender::new(Profile::P2400, 0);
+        (wide.span_ms, wide.doppler_hz, wide.heard_snr_db) = (0.2, 0.3, 20.0);
+        wide.select_guard();
+        assert_eq!(wide.guard, Guard::Medium);
+        let mut narrow = Sender::new(Profile::P500, 0);
+        narrow.keep_channel(&wide);
+        assert_eq!(narrow.guard, Guard::Long);
+        let mut again = Sender::new(Profile::P2400, 0);
+        again.keep_channel(&narrow);
+        assert_eq!(again.guard, Guard::Medium);
+        // An option that the operator fixed stays.
+        wide.fixed_guard = Some(Guard::Short);
+        let mut fixed = Sender::new(Profile::P500, 0);
+        fixed.keep_channel(&wide);
+        assert_eq!(fixed.fixed_guard, Some(Guard::Short));
     }
 
     /// A queue that does not fill a long burst gives the usual bursts.

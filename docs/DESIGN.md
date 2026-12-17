@@ -2265,6 +2265,27 @@ Open:
 - The SNR figures of the other flutter levels have no check against the SNR that the receiver reads.
 - No test on a radio.
 
+### The guard of the other width
+
+Arclamp saw a 500 Hz link in the test window with OFDM 64QAM and "guard
+medium, 4 ms". The rule for the 500 Hz width is the long guard.
+
+The sender selects the guard at each coherent burst that it hears. There is
+no negotiation: the guard is in the header of each burst.
+
+The cause:
+
+- A connect starts a new sender, and it took the guard of the sender before it.
+- That sender was of the 2400 Hz width, with the medium guard.
+- On a 500 Hz link the ACKs are tone bursts. A tone burst gives no sounding, so the sender did not select the guard again.
+
+The medium guard then stayed for the full link. The new sender now takes the
+channel figures only and applies the guard rule of its own width. The test
+`the_guard_of_the_other_width_does_not_stay` fails without this change.
+
+The signal did not change. No measurement of the throughput: the long guard
+of the 500 Hz width has its measurement in the section "The 500 Hz width".
+
 ### False paths in the short preamble
 
 The code of this width has 31 chips. The sign changes in the tail of the short
